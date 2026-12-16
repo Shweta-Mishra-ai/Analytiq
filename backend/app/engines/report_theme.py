@@ -62,6 +62,9 @@ DOMAIN_LABELS = {
     "ecommerce": "E-COMMERCE ANALYTICS",
     "sales":     "SALES PERFORMANCE ANALYTICS",
     "finance":   "FINANCIAL ANALYTICS",
+    # A marketing file's cover said "BUSINESS ANALYTICS": the domain was
+    # detected but had no label, so it fell back to the general one.
+    "marketing": "MARKETING ANALYTICS",
     "general":   "BUSINESS ANALYTICS",
 }
 

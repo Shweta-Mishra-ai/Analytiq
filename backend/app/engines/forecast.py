@@ -57,6 +57,14 @@ class Forecast:
     n_months: int = 0                # test months in the backtest
     aggregate: str = "total"         # "total" or "average" per month
     sentences: List[str] = field(default_factory=list)
+    # Months fitted at their expected level as one-offs: (month, actual,
+    # expected, "record" when one record made the latest month's excess,
+    # "isolated" when the next month was back to normal).
+    one_offs: List[Tuple[pd.Timestamp, float, float, str]] = field(default_factory=list)
+    # The scorecard's name for the measure ("Revenue", "Deal value",
+    # "Spend") when it is the scorecard's own: the headline then says
+    # "revenue ('Sales')", the word the key message above it uses.
+    label: Optional[str] = None
 
 
 # ── methods: each takes the history (np.ndarray) and returns HORIZON values ──
@@ -197,11 +205,20 @@ def _mape(tests) -> float:
 
 def monthly_series(df: pd.DataFrame) -> Optional[Tuple[str, str, pd.Series]]:
     """(measure, aggregation, monthly series over complete months), or None."""
+    found = _monthly_source(df)
+    return found[:3] if found else None
+
+
+def _monthly_source(df: pd.DataFrame):
+    """(measure, aggregation, monthly series, rows a month, data, date
+    column, the scorecard's label for the measure or None) over complete
+    months, or None."""
     from app.engines.chart_exporter import is_additive
     from app.engines.domains.general_depth import _complete_months
     from app.engines.scorecard import build_scorecard
     sc = build_scorecard(df)
     measure, date_col = sc.revenue_col, sc.date_col
+    label = sc.revenue_label if measure and date_col else None
     if not measure or not date_col:
         from app.engines.chart_exporter import _event_date, _measures
         date_col = _event_date(df)
@@ -219,20 +236,55 @@ def monthly_series(df: pd.DataFrame) -> Optional[Tuple[str, str, pd.Series]]:
     idx = pd.date_range(monthly.index[0], monthly.index[-1], freq=monthly.index.freq or "ME")
     if len(idx) != len(monthly):
         return None
-    return measure, ("total" if is_additive(measure) else "average"), monthly
+    return (measure, ("total" if is_additive(measure) else "average"), monthly, rows,
+            data, date_col, label)
+
+
+def _one_offs(data, measure, date_col, monthly, rows) -> List[Tuple[int, float, str]]:
+    """(index, expected value, why) for months to fit as one-offs.
+
+    A month far out of line (the report's own unusual-month test) is a
+    one-off when the month after it is back near normal, or, for the latest
+    month, when one record supplies at least half of its excess. One 400,000
+    order in December was carried forward as "Jan 2026: 480,172" for a
+    business that takes 65,000 a month. A move that persists is a shift and
+    is left in; so is a season, which the test compares year on year."""
+    from app.engines.domains.general_depth import UNUSUAL_MIN_ROWS, _unusual
+    vals = monthly.to_numpy(dtype=float)
+    if len(vals) < 9 or (vals <= 0).any() or float(rows.median()) < UNUSUAL_MIN_ROWS:
+        return []
+    flagged, _tested, _cut = _unusual(vals, len(vals) >= 24)
+    dates = pd.to_datetime(data[date_col], errors="coerce")
+    out = []
+    for i, dev, _z in flagged:
+        expected = float(vals[i] / np.exp(dev))
+        if i < len(vals) - 1:
+            if abs(np.log(vals[i + 1] / expected)) > abs(dev) / 2:
+                continue                       # it lasted: a shift, not a one-off
+            out.append((i, expected, "isolated"))
+        elif dev > 0:
+            month = monthly.index[i].to_period("M")
+            in_month = pd.to_numeric(data.loc[dates.dt.to_period("M") == month, measure],
+                                     errors="coerce").dropna()
+            if len(in_month) and float(in_month.max()) >= 0.5 * (vals[i] - expected):
+                out.append((i, expected, "record"))
+    return out
 
 
 def forecast(df: pd.DataFrame) -> Optional[Forecast]:
-    found = monthly_series(df)
+    found = _monthly_source(df)
     if not found:
         return None
-    measure, agg, monthly = found
+    measure, agg, monthly, rows, data, date_col, label = found
     # Totals are forecast per day and multiplied back by the days in each
     # month: February's three fewer days are a 10% dip that is the
     # calendar, not a trend. Errors in % are the same either way.
     days = monthly.index.days_in_month.to_numpy(dtype=float) if agg == "total" \
         else np.ones(len(monthly))
     y = monthly.to_numpy(dtype=float) / days
+    one_offs = _one_offs(data, measure, date_col, monthly, rows) if agg == "total" else []
+    for i, expected, _why in one_offs:
+        y[i] = expected / days[i]
     scores = {}
     methods = _methods(len(y))
     start = _first_origin(len(y), methods)
@@ -254,8 +306,10 @@ def forecast(df: pd.DataFrame) -> Optional[Forecast]:
     floor = 0.0 if (y >= 0).all() else None
     out = Forecast(measure=measure, method=name, error_pct=err, naive_error_pct=naive_err,
                    n_tests=len(tests), n_months=sum(1 for h, _, _ in tests if h == 0),
-                   aggregate=agg,
-                   history=[(m, float(v)) for m, v in monthly.items()])
+                   aggregate=agg, label=label,
+                   history=[(m, float(v)) for m, v in monthly.items()],
+                   one_offs=[(monthly.index[i], float(monthly.iloc[i]), e, why)
+                             for i, e, why in one_offs])
     last = monthly.index[-1]
     for h in range(HORIZON):
         month = last + pd.offsets.MonthEnd(h + 1)
@@ -293,6 +347,12 @@ def _sentences(f: Forecast) -> List[str]:
                  "holding last month's level{}.".format(
                      f.method, f.n_months, f.error_pct, f.naive_error_pct,
                      "" if better >= 1 else " — little better, so treat the trend as tentative"))
+    for month, actual, expected, why in f.one_offs:
+        s.append(("{} ({}) came mostly from one record, so the forecast treats it as a "
+                  "one-off and uses about {} for that month." if why == "record" else
+                  "{} ({}) was far from the months before and after it, so the forecast "
+                  "treats it as a one-off and uses about {} for that month.").format(
+                      month_year(month), fmt(actual), fmt(expected)))
     if f.n_months >= MIN_RANGE_TESTS:
         s.append("8 in 10 of its past forecasts fell within the range given; it assumes the "
                  "next months behave like the history, so a promotion, price change or "
@@ -313,12 +373,20 @@ def forecast_message(df: pd.DataFrame):
     f = forecast(df)
     if f is None:
         return None
+    # No range on the three-month total: the monthly ranges are each 8 in
+    # 10, and adding their ends does not give an 8-in-10 range for the sum.
     total = sum(p.value for p in f.points)
-    lo, hi = sum(p.low for p in f.points), sum(p.high for p in f.points)
-    title = ("Next three months: about {} in '{}' ({} to {})".format(
-        fmt(total), f.measure, month_year(f.points[0].month), month_year(f.points[-1].month))
-        if f.aggregate == "total" else
-        "Next three months: '{}' around {} a month".format(f.measure, fmt(total / 3)))
+    start, end = month_year(f.points[0].month), month_year(f.points[-1].month)
+    if f.aggregate == "total" and f.label:
+        # The key message above says "Revenue fell"; a headline about
+        # 'Sales' left the reader to work out that it is the same figure.
+        title = "Next three months: about {} in {} ('{}'), {} to {}".format(
+            fmt(total), f.label.lower(), f.measure, start, end)
+    elif f.aggregate == "total":
+        title = "Next three months: about {} in '{}' ({} to {})".format(
+            fmt(total), f.measure, start, end)
+    else:
+        title = "Next three months: '{}' around {} a month".format(f.measure, fmt(total / 3))
     detail = " ".join(f.sentences)
     return Message(
         title=title, detail=detail,

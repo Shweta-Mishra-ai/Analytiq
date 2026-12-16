@@ -14,12 +14,15 @@ from typing import Dict, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
+from app.engines.outliers import HEAVY_SKEW  # noqa: E402
+
 
 # ══════════════════════════════════════════════════════════
 #  DATA CLASSES
 # ══════════════════════════════════════════════════════════
 
 from app.services.dtypes import text_columns
+from app.services.wording import agree, count
 
 
 @dataclass
@@ -232,12 +235,11 @@ def _profile_column(df: pd.DataFrame, col: str) -> ColumnProfile:
                 q75 = round(q75_v, 6)
                 iqr = q75_v - q25_v
 
-                # Outlier detection — IQR method
+                # Outliers by the one rule every section uses (skew-adjusted
+                # fences; a common level is never an outlier).
                 if iqr > 0:
-                    lo = q25_v - 1.5 * iqr
-                    hi = q75_v + 1.5 * iqr
-                    outlier_mask  = (arr < lo) | (arr > hi)
-                    outlier_count = int(outlier_mask.sum())
+                    from app.engines import outliers as _outliers
+                    outlier_count = _outliers.count(pd.Series(arr))
                     has_outliers  = outlier_count > 0
                     outlier_pct   = round(outlier_count / max(n, 1) * 100, 1)
 
@@ -346,6 +348,45 @@ def _profile_column(df: pd.DataFrame, col: str) -> ColumnProfile:
 #  RECOMMENDATIONS ENGINE
 # ══════════════════════════════════════════════════════════
 
+def _missing_measures(df: pd.DataFrame) -> List[str]:
+    """One line for each measure missing on 10% or more of rows, naming the
+    group the gaps concentrate in when that is beyond chance."""
+    from scipy.stats import chi2_contingency
+    from app.engines.domains.base import is_id_column
+    from app.services.dtypes import text_columns
+    out = []
+    groups = [c for c in text_columns(df)
+              if 2 <= df[c].nunique() <= 30 and not is_id_column(c, df[c])]
+    for col in df.select_dtypes(include="number").columns:
+        if pd.api.types.is_bool_dtype(df[col]) or is_id_column(col, df[col]):
+            continue
+        miss = df[col].isna()
+        rate = float(miss.mean())
+        if rate < 0.10 or rate >= 1:
+            continue
+        line = "'{}' is missing on {:.0f}% of rows".format(col, rate * 100)
+        best = None
+        for g in groups:
+            table = pd.crosstab(df[g], miss)
+            if table.shape[1] < 2 or table.shape[0] < 2:
+                continue
+            try:
+                p_value = float(chi2_contingency(table)[1])
+            except ValueError:
+                continue
+            by = miss.groupby(df[g]).mean()
+            top = by.idxmax()
+            rest = float(miss[df[g] != top].mean())
+            if p_value < 0.01 and by[top] >= 2 * max(rest, 1e-9) and (df[g] == top).sum() >= 30:
+                if best is None or p_value < best[0]:
+                    best = (p_value, g, top, float(by[top]), rest)
+        if best:
+            line += " — {:.0f}% of rows with '{}' = '{}', against {:.0f}% of the rest".format(
+                best[3] * 100, best[1], best[2], best[4] * 100)
+        out.append(line + "; figures for it cover only the rows that have a value.")
+    return out[:3]
+
+
 def _generate_recommendations(
     profiles:     List[ColumnProfile],
     dup_rows:     int,
@@ -403,8 +444,12 @@ def _generate_recommendations(
             impute_cols.append((p.name, p.missing_pct, p.inferred_type))
         if p.has_outliers and p.outlier_pct > 5:
             outlier_cols.append((p.name, p.outlier_count, p.outlier_pct))
-        if p.skewness and abs(p.skewness) > 2:
-            skew_cols.append((p.name, p.skewness))
+        # A scale or a set of levels (discount steps, ratings) is left out:
+        # its median can sit on one level and hide the rest.
+        if (p.skewness and abs(p.skewness) > HEAVY_SKEW and p.unique_count > 12
+                and p.mean is not None and p.median is not None
+                and not (p.is_constant or p.is_id_like)):
+            skew_cols.append(p)
 
     for col, pct in id_gaps[:3]:
         recs.append(
@@ -415,10 +460,11 @@ def _generate_recommendations(
 
     # Constant columns
     if const_cols:
+        k = len(const_cols)
         recs.append(
-            "{} column(s) hold a single value ({}) and add nothing to the "
-            "analysis.".format(
-                len(const_cols), ", ".join(const_cols[:3]))
+            "{} {} a single value ({}) and {} nothing to the analysis.".format(
+                count(k, "column"), agree(k, "holds", "hold"),
+                ", ".join(const_cols[:3]), agree(k, "adds", "add"))
         )
 
     # High missing — recommend drop
@@ -429,43 +475,62 @@ def _generate_recommendations(
         )
 
     # Missing — recommend imputation
-    numeric_impute = [(c,p) for c,p,t in impute_cols if t == "numeric"]
+    # Amounts are never filled in (the cleaner leaves them blank, and a
+    # line above says so); only other numbers get the median advice.
+    from app.engines.chart_exporter import is_additive
+    numeric_impute = [(c,p) for c,p,t in impute_cols if t == "numeric" and not is_additive(c)]
     cat_impute     = [(c,p) for c,p,t in impute_cols if t != "numeric"]
 
     if numeric_impute:
+        k = len(numeric_impute)
         recs.append(
-            "{} numeric column(s) have gaps — {}. If they are filled, use the "
-            "median, which outliers do not distort.".format(
-                len(numeric_impute),
-                ", ".join(["'{}' ({:.0f}%)".format(c,p) for c,p in numeric_impute[:3]]))
+            "{} {} gaps — {}. If {} filled, use the median, which outliers do "
+            "not distort.".format(
+                count(k, "numeric column"), agree(k, "has", "have"),
+                ", ".join(["'{}' ({:.0f}%)".format(c,p) for c,p in numeric_impute[:3]]),
+                agree(k, "it is", "they are"))
         )
 
     if cat_impute:
+        k = len(cat_impute)
         recs.append(
-            "{} text column(s) have gaps — {}. Fill them with an explicit "
-            "'Unknown' rather than the most common value.".format(
-                len(cat_impute),
-                ", ".join(["'{}' ({:.0f}%)".format(c,p) for c,p in cat_impute[:3]]))
+            "{} {} gaps — {}. Fill {} with an explicit 'Unknown' rather than the "
+            "most common value.".format(
+                count(k, "text column"), agree(k, "has", "have"),
+                ", ".join(["'{}' ({:.0f}%)".format(c,p) for c,p in cat_impute[:3]]),
+                agree(k, "it", "them"))
         )
 
     # Outliers
-    if outlier_cols:
+    if len(outlier_cols) == 1:
+        col, cnt, pct = outlier_cols[0]
+        recs.append(
+            "'{}' has {:,} unusual values ({:.1f}% of rows), far outside the rest "
+            "of the column. Check whether they are entry errors or genuine "
+            "extremes before removing any.".format(col, cnt, pct))
+    elif outlier_cols:
         top_out = max(outlier_cols, key=lambda x: x[2])
         recs.append(
-            "{} column(s) contain notable outliers; most in '{}' ({:,} values, "
-            "{:.1f}%). Check whether they are entry errors or genuine extremes "
-            "before removing any.".format(
-                len(outlier_cols), top_out[0], top_out[1], top_out[2])
-        )
+            "{} columns have many unusual values; most in '{}' ({:,} values, "
+            "{:.1f}% of rows). Check whether they are entry errors or genuine "
+            "extremes before removing any.".format(
+                len(outlier_cols), top_out[0], top_out[1], top_out[2]))
 
-    # Skewness
-    if skew_cols:
-        recs.append(
-            "{} column(s) are heavily skewed — {}. Report their median rather "
-            "than the mean.".format(
-                len(skew_cols),
-                " · ".join(["'{}' (skew={:.1f})".format(c,s) for c,s in skew_cols[:3]]))
-        )
+    # Skewness: what it does to the average, in the column's own figures.
+    from app.engines.chart_exporter import fmt
+    for p in sorted(skew_cols, key=lambda p: -abs(p.skewness))[:2]:
+        if p.skewness > 0:
+            recs.append(
+                "'{}' is heavily right-skewed: a few large values lift its average "
+                "({}) well above the typical record (median {}), so quote the "
+                "median for a typical record; totals are unaffected.".format(
+                    p.name, fmt(p.mean), fmt(p.median)))
+        else:
+            recs.append(
+                "'{}' is heavily left-skewed: a few small values pull its average "
+                "({}) well below the typical record (median {}), so quote the "
+                "median for a typical record; totals are unaffected.".format(
+                    p.name, fmt(p.mean), fmt(p.median)))
 
     # ID columns
     if id_cols:
@@ -488,6 +553,23 @@ def _generate_recommendations(
 # ══════════════════════════════════════════════════════════
 #  MAIN PROFILER
 # ══════════════════════════════════════════════════════════
+
+# The one quality grade scale. The health report used to grade the same
+# score on its own scale (A+ to D, other cut-offs), so a file was "Grade A"
+# in the main report and "Grade A+" in the health report sent with it.
+QUALITY_GRADES = ((90, "A", "Excellent"), (75, "B", "Good"),
+                  (60, "C", "Fair"), (45, "D", "Needs Work"), (0, "F", "Poor"))
+
+
+def quality_grade(score: float) -> str:
+    """The letter grade for a 0-100 data-quality score."""
+    return next(g for floor, g, _ in QUALITY_GRADES if score >= floor)
+
+
+def quality_label(grade: str) -> str:
+    """The word that goes with a grade letter: "A" is "Excellent"."""
+    return next((label for _, g, label in QUALITY_GRADES if g == grade), "")
+
 
 def profile_dataset(df: pd.DataFrame) -> DatasetProfile:
     """
@@ -538,17 +620,7 @@ def profile_dataset(df: pd.DataFrame) -> DatasetProfile:
     col_health   = sum(p.quality_score for p in col_profiles) / max(len(col_profiles), 1)
     overall      = round(completeness*0.60 + dedup_score*0.30 + col_health*0.10, 1)
 
-    # ── Grade ─────────────────────────────────────────────
-    if overall >= 90:
-        grade = "A"
-    elif overall >= 75:
-        grade = "B"
-    elif overall >= 60:
-        grade = "C"
-    elif overall >= 45:
-        grade = "D"
-    else:
-        grade = "F"
+    grade = quality_grade(overall)
 
     # ── Categorize columns ────────────────────────────────
     id_cols          = [p.name for p in col_profiles if p.is_id_like]
@@ -559,6 +631,10 @@ def profile_dataset(df: pd.DataFrame) -> DatasetProfile:
     # ── Recommendations ───────────────────────────────────
     recs     = _generate_recommendations(
         col_profiles, dup_rows, missing_cells, total_cells, len(df))
+    # A measure missing on many rows, said first: its totals and averages
+    # cover only part of the data. "87.6% of cells are filled" hid a profit
+    # column missing on 37% of rows and on 92% of one region's.
+    recs = _missing_measures(df) + recs
     n_issues = len([p for p in col_profiles if p.quality_issues])
 
     return DatasetProfile(

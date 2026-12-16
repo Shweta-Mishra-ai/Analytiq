@@ -139,6 +139,8 @@ def _shape_when_needed():
         # Code (the cleaning SQL) is never translated.
         if isinstance(text, str) and not str(getattr(style, "name", "")).endswith("mono"):
             text = translate_markup(text)
+        if isinstance(text, str):
+            text = wrap_scripts(text)
         if style is not None and not getattr(style, "shaping", 0) \
                 and isinstance(text, str) and _DEVANAGARI.search(text):
             from reportlab.lib.styles import ParagraphStyle
@@ -287,6 +289,27 @@ def translate_markup(text: str) -> str:
         done = i18n.tr(unescape(part))
         out.append(script_markup(escape(done)) if done != unescape(part) else part)
     return re.sub("\x00(\\d+)\x00", lambda m: kept[int(m.group(1))], "".join(out))
+
+
+def wrap_scripts(text: str) -> str:
+    """Paragraph markup with every run of Hindi, Arabic or CJK text in a
+    font that has it, leaving runs already wrapped as they are.
+
+    A paragraph got the script font only if its text had been through
+    `script_markup` (via the builders' `_clean_text`) or had been
+    translated here. Hindi written by the code itself and passed straight
+    in, such as a figure "1.3 मिलियन" from `fmt`, has no Latin letters, so
+    translation skipped it and the report's Latin font drew boxes."""
+    if not _SCRIPTS or not _RUN.search(text):
+        return text
+    kept: list = []
+
+    def keep(m):
+        kept.append(m.group(0))
+        return "\x00%d\x00" % (len(kept) - 1)
+
+    text = script_markup(_WRAPPED.sub(keep, text))
+    return re.sub("\x00(\\d+)\x00", lambda m: kept[int(m.group(1))], text)
 
 
 def script_markup(text: str) -> str:

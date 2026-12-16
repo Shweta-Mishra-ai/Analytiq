@@ -21,6 +21,7 @@ Layout rules, because each was broken before:
 import logging
 import io
 import os
+import re
 from datetime import datetime
 
 import numpy as np
@@ -45,22 +46,14 @@ from app.engines.pdf_fonts import (FONT_BOLD, FONT_ITALIC, FONT_REG, draw_mixed,
                                     mixed_width, script_markup)
 logger = logging.getLogger(__name__)
 
+from app.services.stat_guards import p_eq  # noqa: E402
+
 W, H = A4
 CW_DEFAULT = W - 36 * mm   # content width (18mm each side)
 
 
 # Colours are shared with the charts so a report reads as one document.
 from app.engines.report_theme import DOMAIN_THEMES, THEMES  # noqa: E402,F401
-
-# SHRM/Gallup/Mercer benchmarks for HR domain
-HR_BENCHMARKS = [
-    ["Attrition Rate",         "—",    "10–15%",      "<10%",          "SHRM 2024"],
-    ["Employee Satisfaction",  "—",    "0.70 (70%+)", "0.80+",         "Gallup/Mercer"],
-    ["Replacement Cost/EE",    "—",    "50–200% sal", "6–9 mo salary", "SHRM/Gallup"],
-    ["Mgr-Driven Satisfaction","—",    "70%",         "Manager train", "Gallup 2024"],
-    ["Preventable Exits",      "—",    "52%",         "Proactive 1:1", "Gallup 2024"],
-]
-
 
 # ══════════════════════════════════════════════════════════
 #  COLOUR HELPERS
@@ -565,19 +558,29 @@ def _basis_box(story, s, T, config):
     appendix it was pushed onto a page of its own whenever the appendix ran
     a few lines long."""
     story.append(Spacer(1, 10*mm))
+    # Each sentence is translated on its own, with the names passed as
+    # values. Left to the paragraph translator, the text was cut into
+    # sentences at every full stop, so "Prepared by S. Mishra, who …" was
+    # split at the initial and came out half in English.
+    sentences = [
+        tr("Prepared for {client:t} on {date}.",
+           client=config.get("client_name") or "Client", date=date_text(datetime.now())),
+        tr("All figures derive solely from the dataset supplied for this engagement "
+           "and describe the period it covers."),
+        tr("Statistical association is reported where present; it does not "
+           "establish causation."),
+        tr("Any external reference range cited is indicative and should be validated "
+           "against the organisation's own sector and prior periods before it informs "
+           "a decision."),
+        tr("Recommendations assume the data is complete and accurate as supplied."),
+    ]
+    who = _prepared_by(config)
+    if who:
+        sentences.append(tr("Prepared by {who}, who is responsible for the analysis "
+                            "and the conclusions drawn from it.", who=who))
     disc = Table([[Paragraph(
-        "<b>Basis of preparation</b><br/>"
-        "Prepared for {} on {}. All figures derive solely from the dataset "
-        "supplied for this engagement and describe the period it covers. "
-        "Statistical association is reported where present; it does not "
-        "establish causation. Any external reference range cited is "
-        "indicative and should be validated against the organisation's own "
-        "sector and prior periods before it informs a decision. "
-        "Recommendations assume the data is complete and accurate as "
-        "supplied.{}{}".format(
-            _clean(config.get("client_name", "Client")),
-            date_text(datetime.now()),
-            _prepared_by_line(config),
+        "<b>{}</b><br/>{}{}".format(
+            _clean(tr("Basis of preparation")), _clean(" ".join(sentences)),
             # Each note on a line of its own: a separate run, so it is
             # translated as the sentence it is rather than as a fragment
             # of the paragraph around it.
@@ -662,6 +665,9 @@ class _ReportDoc(BaseDocTemplate):
 #  EXECUTIVE SUMMARY
 # ══════════════════════════════════════════════════════════
 
+# Below this many rows the summary carries a small-sample caveat.
+SMALL_SAMPLE = 100
+
 # Findings about the shape of a column's values: useful to an analyst, not
 # what a reader of the summary acts on. They crowded the summary's five
 # lines while the main business finding sat on a later page.
@@ -675,7 +681,8 @@ def _business_first(findings):
     return [f for f in findings if f not in shape] + shape
 
 
-def _exec_summary(story, s, T, summary, findings, risks, opps, CW, scorecard=None):
+def _exec_summary(story, s, T, summary, findings, risks, opps, CW, scorecard=None,
+                  n_rows=None):
     """Key messages first, then the scorecard, then the supporting findings.
 
     A consulting summary states the size and direction of the business and
@@ -683,6 +690,13 @@ def _exec_summary(story, s, T, summary, findings, risks, opps, CW, scorecard=Non
     figure; the statistical findings support them. Without a revenue-like
     measure there is no scorecard and the summary is the analysis's own."""
     _sec(story, s, T, "Executive Summary")
+    if n_rows is not None and n_rows < SMALL_SAMPLE:
+        # Forty rows cannot carry the comparisons a report makes between
+        # periods and groups; the reader is told before the first figure.
+        story.append(Paragraph(_clean(tr(
+            "Based on {n} records: differences between periods or groups of this size "
+            "are mostly within chance, so read the figures as a description of these "
+            "records rather than as trends.", n="{:,}".format(n_rows))), s["note"]))
     msgs = list(getattr(scorecard, "messages", []) or [])
     if msgs:
         story.append(Paragraph(_clean(tr("Key messages")), s["h3"]))
@@ -756,6 +770,13 @@ def _scorecard_table(story, s, T, sc, CW):
     else:
         _gtable(story, T, ["Measure", "Value"],
                 [[tr(m.label), fmt_value(m)] for m in sc.metrics], [CW*0.6, CW*0.4])
+    defs = getattr(sc, "definitions", []) or []
+    if defs:
+        # One sentence per measure, each translated on its own: a column
+        # name with a full stop in it would split the joined text wrongly.
+        story.append(Paragraph(_clean(" ".join(tr(d) for d in defs)), s["note"]))
+    for note in getattr(sc, "notes", []) or []:
+        story.append(Paragraph(_clean(tr(note)), s["note"]))
     story.append(Spacer(1, 4*mm))
 
 
@@ -1105,7 +1126,7 @@ def _has_reference_ranges(domain, df) -> bool:
                                                  lookup_benchmark)
     if df is None or str(domain or "").lower() not in DOMAIN_BENCHMARKS:
         return False
-    return any(lookup_benchmark(str(domain).lower(), str(c)) is not None
+    return any(lookup_benchmark(str(domain).lower(), str(c), published_only=True) is not None
                for c in df.columns)
 
 
@@ -1149,7 +1170,7 @@ def _benchmark_section(story, s, T, domain, CW, df=None):
 
     rows = []
     for c in df.columns:
-        bm = lookup_benchmark(domain, str(c))
+        bm = lookup_benchmark(domain, str(c), published_only=True)
         if bm is None:
             continue
         value = _num_mean(df[c])
@@ -1214,12 +1235,16 @@ def _attrition_page(story, s, T, attrition, CW):
     # A "highest department" is only worth a headline figure when the
     # departments really differ; otherwise it is whichever one chance put on top.
     top_dept = max(dept.items(), key=lambda kv: kv[1]) if dept and dept_differs else None
+    # SHRM's 2022 all-industry average, the comparison the attrition findings
+    # use; a "10–15% planning band" was printed here that no current SHRM
+    # figure supports.
+    from app.engines.domains.hr import SHRM_TOTAL, SHRM_VOLUNTARY
     kpis = [
         {"label": "ATTRITION RATE", "value": "{:.1f}%".format(attrition.rate),
          "sub": "{:,} of {:,} left".format(attrition.n_left, attrition.n_total),
-         "color": T["negative"] if attrition.rate > 15 else T["primary"]},
-        {"label": "PLANNING BAND", "value": "10–15%",
-         "sub": "indicative; varies by sector"},
+         "color": T["negative"] if attrition.rate > SHRM_TOTAL else T["primary"]},
+        {"label": "SHRM 2022 AVERAGE", "value": "{:.0f}%".format(SHRM_TOTAL),
+         "sub": "US, all industries; {:.0f}% voluntary".format(SHRM_VOLUNTARY)},
     ]
     if getattr(attrition, "satisfaction_col", None):
         # Shown only when there is a satisfaction column: without one the
@@ -1253,15 +1278,20 @@ def _attrition_page(story, s, T, attrition, CW):
     if dept_atr:
         story.append(Paragraph("Attrition by Department", s["h3"]))
         sorted_d = sorted(dept_atr.items(), key=lambda x: x[1], reverse=True)
+        # Each department against this organisation's own rate: the
+        # comparison the chi-square test below is about.
+        overall = float(attrition.rate)
         rows = [[str(dept), "{:.1f}%".format(rate),
-                 "above band" if rate > 15 else "within band" if rate >= 10 else "below band"]
+                 "{:+.1f} pts".format(rate - overall) if abs(rate - overall) >= 0.05
+                 else "at the company rate"]
                 for dept, rate in sorted_d]
-        _gtable(story, T, ["Department", "Rate", "Against the 10–15% band"],
+        _gtable(story, T, ["Department", "Rate",
+                           "Against the company rate ({:.1f}%)".format(overall)],
                 rows, [CW*0.50, CW*0.20, CW*0.30])
         if dept_p is not None:
             story.append(Paragraph(
                 "Departments differ in attrition by more than chance (chi-square "
-                "p={:.3f}).".format(dept_p) if dept_differs else
+                "p{}).".format(p_eq(dept_p)) if dept_differs else
                 "The differences between departments are within what chance alone "
                 "produces (chi-square p={:.2f}); the ranking should not be relied "
                 "on.".format(dept_p), s["note"]))
@@ -1304,8 +1334,12 @@ def _dataset_overview(story, s, T, df, profile, CW):
         _gtable(story, T, ["Measure", "Count", "Mean", "Median", "Min", "25th pct",
                            "75th pct", "Max"], rows,
                 [CW * x for x in (0.24, 0.10, 0.11, 0.11, 0.11, 0.11, 0.11, 0.11)])
+        # A scale or a set of levels is left out: a discount column's
+        # median is 0, which describes no typical record at all.
+        from app.engines.outliers import HEAVY_SKEW, is_discrete
         skewed = [str(c) for c in num_cols[:10]
-                  if abs(float(pd.to_numeric(df[c], errors="coerce").skew() or 0)) > 1]
+                  if abs(float(pd.to_numeric(df[c], errors="coerce").skew() or 0)) > HEAVY_SKEW
+                  and not is_discrete(df[c])]
         if skewed:
             story.append(Paragraph(
                 "{} {} skewed, so the median describes a typical record better "
@@ -1333,29 +1367,40 @@ def _stats_section(story, s, T, stats_report, CW):
                      (getattr(cs, "skew_label", "") or "—").capitalize(),
                      str(getattr(cs, "outlier_count_iqr", 0))])
     if rows:
-        _gtable(story, T, ["Measure", "Distribution", "Shape", "Outliers (1.5×IQR)"],
+        _gtable(story, T, ["Measure", "Distribution", "Shape", "Unusual values"],
                 rows, [CW * x for x in (0.30, 0.20, 0.32, 0.18)])
+        story.append(Paragraph(
+            "Unusual values lie outside Tukey's fences adjusted for skew (Appendix A); "
+            "a value many records share, such as a discount level, is not counted.",
+            s["note"]))
 
-    # Correlations
+    # Correlations: the rank coefficient, as the exhibit plots it, with
+    # its p adjusted for the number of pairs tested.
     from app.engines.story_engine import _is_tautological_pair
+    from app.services.stat_guards import FDR_Q
     corrs = getattr(stats_report, "correlations", [])
     sig   = [c for c in corrs
-             if getattr(c, "is_significant", False)
-             and abs(getattr(c, "pearson_r", 0)) >= 0.15
+             if getattr(c, "spearman_p", 1.0) < FDR_Q
+             and abs(getattr(c, "spearman_r", 0)) >= 0.15
              and not _is_tautological_pair(str(c.col_a), str(c.col_b))]
+    sig.sort(key=lambda c: -abs(c.spearman_r))
     if sig:
         story.append(Spacer(1, 2*mm))
         story.append(Paragraph("Measures that move together", s["h3"]))
-        rows = [[str(c.col_a), str(c.col_b), "{:.2f}".format(c.pearson_r),
-                 "{:.3f}".format(getattr(c, "p_value", 0)), c.strength.capitalize(),
-                 "{:.0f}%".format(c.pearson_r ** 2 * 100)]
+
+        def _strength(r):
+            r = abs(r)
+            return "Strong" if r >= 0.7 else "Moderate" if r >= 0.4 else "Weak"
+        rows = [[str(c.col_a), str(c.col_b), "{:.2f}".format(c.spearman_r),
+                 p_eq(c.spearman_p).lstrip("="), _strength(c.spearman_r)]
                 for c in sig[:6]]
         _gtable(story, T,
-                ["Measure", "With", "r", "p", "Strength", "Variance shared"],
-                rows, [CW*x for x in [0.24, 0.24, 0.10, 0.10, 0.16, 0.16]])
+                ["Measure", "With", "Rank r", "Adjusted p", "Strength"],
+                rows, [CW*x for x in [0.28, 0.28, 0.13, 0.15, 0.16]])
         story.append(Paragraph(
-            "Two measures that move together are associated; that does not show "
-            "that one drives the other.", s["note"]))
+            "Spearman rank correlation, the measure the exhibits use, with p adjusted "
+            "for the number of pairs tested. Two measures that move together are "
+            "associated; that does not show that one drives the other.", s["note"]))
 
 
 # ══════════════════════════════════════════════════════════
@@ -1392,12 +1437,19 @@ def _bi_section(story, s, T, bi_report, CW):
         for c in sig_c[:3]:
             story.append(Paragraph("• " + _clean(c.interpretation), s["bl"]))
 
-    # Key insights
-    ki = getattr(bi_report, "key_insights", [])
-    if ki:
+    # Key insights not already on the page: the first is the brief above,
+    # and the cohort ones restate "Segments that differ" in other words.
+    ki = list(getattr(bi_report, "key_insights", []) or [])
+    kinds = list(getattr(bi_report, "key_insight_kinds", []) or [])
+    kinds += [""] * (len(ki) - len(kinds))
+    shown = {" ".join(str(brief).split())} if brief else set()
+    rest = [ins for ins, kind in zip(ki, kinds)
+            if " ".join(str(ins).split()) not in shown
+            and not (kind == "cohort" and sig_c)]
+    if rest:
         story.append(Spacer(1, 2*mm))
         story.append(Paragraph("Observations", s["h3"]))
-        for ins in ki[:5]:
+        for ins in rest[:5]:
             story.append(Paragraph("• " + _clean(str(ins)), s["bl"]))
 
 
@@ -1423,7 +1475,9 @@ def _ml_section(story, s, T, ml_report, CW):
         score = tr("{score}% accuracy on held-out rows",
                    score="{:.1f}".format(best.test_score * 100))
     _narrative_box(story, s, T, tr(
-        "{model:t} predicting '{target}' from {n} column(s), {rows} rows: {score}.",
+        "{model:t} predicting '{target}' from {n} column, {rows} rows: {score}."
+        if ml_report.n_features == 1 else
+        "{model:t} predicting '{target}' from {n} columns, {rows} rows: {score}.",
         model=best.name, target=target, n=ml_report.n_features,
         rows="{:,}".format(ml_report.n_rows_used), score=score))
 
@@ -1524,13 +1578,30 @@ def _charts_section(story, s, T, chart_data, CW, source: str = ""):
 #  RECOMMENDATIONS
 # ══════════════════════════════════════════════════════════
 
-def _recommendations(story, s, T, actions, CW, scorecard=None):
+_STEP_NUMBER = re.compile(r"(?:^|\s+)\d{1,2}\.\s+")
+# Topics a key message and a finding can both be about; the key message's
+# step already covers the topic.
+_STEP_TOPICS = ("discount", "return", "margin")
+
+
+def _first_step(action: str) -> str:
+    """The first of "1. Export …  2. Contact …", or the whole action."""
+    steps = [p.strip() for p in _STEP_NUMBER.split(str(action or "")) if p.strip()]
+    return steps[0] if steps else ""
+
+
+def _share_priority(share: float) -> str:
+    return "High" if share >= 0.20 else "Medium" if share >= 0.05 else "Low"
+
+
+def _recommendations(story, s, T, actions, CW, scorecard=None, insights=None):
     """One table: what to do, the finding it rests on, and its priority.
 
     Priority is set by the share of revenue a finding concerns (High at
-    20% or more, Medium at 5%); a step that rests on a finding without a
-    revenue figure is marked "Assess" rather than given a rank it has not
-    earned."""
+    20% or more, Medium at 5%); a step from a finding without a revenue
+    figure keeps that finding's rating, and one with no finding behind it
+    is marked "Assess" rather than given a rank it has not earned."""
+    from app.engines.insight_guard import guard_insights
     from app.engines.scorecard import priority
     _sec(story, s, T, "Recommendations")
     rows = []
@@ -1539,6 +1610,25 @@ def _recommendations(story, s, T, actions, CW, scorecard=None):
     for m in msgs:
         rows.append((tr(m.action), tr(m.title), priority(m, total)))
     seen = {r[0] for r in rows}
+    # The first step of each finding rated Medium or above. A HIGH finding
+    # (107 lapsed customers, 15% of revenue) had its steps on page 4 and no
+    # row here, so a reader working from this table never saw it.
+    taken = {t for m in msgs for t in _STEP_TOPICS if t in m.title.lower()}
+    for ins in guard_insights(list(insights or [])).kept:
+        sev = str(getattr(ins, "severity", "")).lower()
+        if sev not in ("critical", "high", "warning", "medium"):
+            continue
+        title = str(getattr(ins, "title", ""))
+        if any(t in title.lower() for t in taken):
+            continue
+        step = _first_step(getattr(ins, "action", ""))
+        if not step or step in seen:
+            continue
+        share = getattr(ins, "revenue_share", None)
+        pri = (_share_priority(share) if share is not None
+               else "High" if sev in ("critical", "high") else "Medium")
+        rows.append((step, title, pri))
+        seen.add(step)
     for a in actions[:9]:
         text = str(a)
         for tag in ("[CRITICAL] ", "[SHORT TERM] ", "[LONG TERM] "):
@@ -1564,8 +1654,10 @@ def _recommendations(story, s, T, actions, CW, scorecard=None):
     _gtable(story, T, table[0], table[1:], [CW*0.06, CW*0.46, CW*0.34, CW*0.14])
     story.append(Spacer(1, 2*mm))
     story.append(Paragraph(
-        "Priority reflects the share of revenue each finding concerns: High at 20% or "
-        "more, Medium at 5% or more. Each step follows from this dataset alone; check "
+        "Priority reflects the share of revenue each finding concerns (for a change "
+        "between periods, the share of the earlier period's revenue): High at 20% or "
+        "more, Medium at 5% or more; a step from a finding with no revenue figure keeps "
+        "that finding's rating. Each step follows from this dataset alone; check "
         "it against what the data cannot show before acting on it.", s["note"]))
 
 
@@ -1573,22 +1665,19 @@ def _recommendations(story, s, T, actions, CW, scorecard=None):
 #  APPENDIX
 # ══════════════════════════════════════════════════════════
 
-def _prepared_by_line(config: dict) -> str:
-    """Who prepared the report, for the basis of preparation.
+def _prepared_by(config: dict) -> str:
+    """Who prepared the report, for the basis of preparation ("" for no one).
 
     A review deliverable is signed by the person or firm accountable for
     it. What produced the document is not the reader's concern and is
     named nowhere — the analyst's or consultancy's name is what belongs
     here, and it is the client's or freelancer's to set.
     """
-    who = str(config.get("prepared_by") or "").strip()
-    if not who:
-        return ""
-    return " Prepared by {}, who is responsible for the analysis and the " \
-           "conclusions drawn from it.".format(_clean(who))
+    return " ".join(str(config.get("prepared_by") or "").split())
 
 
-def _appendix(story, s, T, config, CW, domain: str = "general"):
+def _appendix(story, s, T, config, CW, domain: str = "general", df=None,
+              attrition=None):
     _sec(story, s, T, "Appendix: Method and Sources")
 
     # This section is what a reviewing analyst reads to decide whether to
@@ -1608,25 +1697,33 @@ def _appendix(story, s, T, config, CW, domain: str = "general"):
         "never summarised with a statistic that presumes normality.",
         s["body"]))
     story.append(Paragraph(
-        "<b>Association.</b> Pearson's r is used where both variables are "
-        "approximately normal; Spearman's rank correlation otherwise. "
-        "Correlations are reported with their p-value and sample size. "
+        # What the tables and exhibits print: Spearman, always. This said
+        # Pearson was used for normal data, which no table did.
+        "<b>Association.</b> Correlation is measured with Spearman's rank "
+        "coefficient throughout: it assumes no particular distribution and "
+        "is not driven by a few extreme values. Each coefficient is reported "
+        "with its p-value adjusted for the number of pairs tested. "
         "Pairs that are mechanically related (a rate against its own "
         "numerator, a duplicated column) are excluded rather than presented "
         "as findings.",
         s["body"]))
     story.append(Paragraph(
-        "<b>Group differences.</b> Two-group comparisons use Welch's t-test "
-        "where the normality condition holds and Mann-Whitney U where it does "
-        "not; comparisons across three or more groups use one-way ANOVA or "
-        "Kruskal-Wallis on the same basis. Categorical association uses "
-        "Chi-square with an expected-frequency check.",
+        "<b>Group differences.</b> Findings compare groups with rank-based "
+        "tests, which assume no particular distribution: Mann-Whitney U for "
+        "two groups and Kruskal-Wallis for three or more. The segment "
+        "comparisons under Business Intelligence use Welch's t-test or one-way "
+        "ANOVA where the largest group passes a normality check, and "
+        "Kruskal-Wallis otherwise. Where several comparisons are made, their "
+        "p-values are adjusted for the number made. Categorical association "
+        "uses Chi-square with an expected-frequency check.",
         s["body"]))
     story.append(Paragraph(
-        "<b>Outliers.</b> Flagged by the 1.5×IQR rule and cross-checked with "
-        "the modified Z-score (Iglewicz &amp; Hoaglin), which is robust to "
-        "skew. Outliers are reported, never silently removed — an extreme "
-        "value is frequently the finding rather than an error.",
+        "<b>Outliers.</b> Flagged outside Tukey's 1.5×IQR fences, with the fence "
+        "on the long-tail side widened for skew using the medcouple (Hubert "
+        "&amp; Vandervieren, 2008), so the long tail of an amount is not "
+        "mistaken for errors. A value that many records share, such as a "
+        "discount level, is never flagged. Outliers are reported, never silently "
+        "removed — an extreme value is frequently the finding rather than an error.",
         s["body"]))
     story.append(Paragraph(
         "<b>Missing and duplicate records.</b> Completeness is measured per "
@@ -1670,16 +1767,65 @@ def _appendix(story, s, T, config, CW, domain: str = "general"):
     # finance conventions and an HR report cites HR bodies — the previous
     # single list put SHRM and Gallup in the footer of every report
     # regardless of what it was about.
+    # A source is listed only when the report quotes a figure from it, under
+    # the publication the figure comes from. Every HR report used to list
+    # SHRM, Gallup and Mercer, and every e-commerce report Baymard, whether
+    # or not any of their figures appeared.
     _bp = blueprint_for(domain)
-    _sources = list(_bp.references) or [
-        "No external benchmark set applies to this dataset's domain. All "
-        "comparisons in this report are internal — each metric is measured "
-        "against its own distribution within the supplied data."]
+    cited = _cited_sources(domain, df, attrition)
     story.append(Paragraph("C. Reference Ranges & Sources", s["h3"]))
-    for src in _sources:
-        story.append(Paragraph("• " + src, s["bl"]))
-    if _bp.reference_note:
+    if cited:
+        story.append(Paragraph(
+            "Figures this report takes from outside the dataset:", s["body"]))
+        for src in cited:
+            story.append(Paragraph("• " + _clean(src), s["bl"]))
+    conventions = [r for r in _bp.references
+                   if not r.startswith("All comparisons in this report are internal")]
+    if conventions:
+        story.append(Paragraph("Conventions applied:", s["body"]))
+        for src in conventions:
+            story.append(Paragraph("• " + src, s["bl"]))
+    story.append(Paragraph(
+        "Every other comparison in this report is internal: each figure is measured "
+        "against this dataset's own records and periods." if cited else
+        "No figure in this report comes from outside the dataset: every comparison "
+        "is internal, each figure measured against this dataset's own records and "
+        "periods.", s["body"]))
+    if cited and _bp.reference_note:
         story.append(Paragraph(_bp.reference_note, s["note"]))
+
+
+def _cited_sources(domain, df, attrition) -> list:
+    """One line for each outside publication the report quotes a figure
+    from, saying what the figure was used for: the attrition page's
+    comparisons and the published ranges shown against this dataset's
+    columns. A source quoted twice is listed once, for its first use."""
+    lines, seen = [], set()
+    if attrition is not None:
+        from app.engines.domains.hr import SHRM_TOTAL, SHRM_VOLUNTARY
+        seen.add("SHRM Benchmarking: Human Capital Report, 2022")
+        lines.append(
+            "SHRM Benchmarking: Human Capital Report, 2022 — average annual turnover "
+            "across US industries ({:.0f}% in all, {:.0f}% voluntary), against which "
+            "the attrition rate is compared.".format(SHRM_TOTAL, SHRM_VOLUNTARY))
+        if "Gallup" in (getattr(attrition, "cost_estimate", "") or ""):
+            # Cited by address: the article's title ("...Costs U.S.
+            # Businesses...") would be split at "U.S." as two sentences.
+            lines.append(
+                "Gallup, on the cost of replacing an employee (one-half to two times "
+                "annual salary), used for the cost of attrition: {}.".format(_GALLUP_TURNOVER))
+    if df is not None and _has_reference_ranges(domain, df):
+        from app.engines.industry_benchmarks import lookup_benchmark
+        for c in df.columns:
+            bm = lookup_benchmark(str(domain).lower(), str(c), published_only=True)
+            if bm is not None and bm.source not in seen:
+                seen.add(bm.source)
+                lines.append("{} — the published range shown for '{}'.".format(bm.source, c))
+    return lines
+
+
+_GALLUP_TURNOVER = ("https://www.gallup.com/workplace/247391/"
+                    "fixable-problem-costs-businesses-trillion.aspx")
 
 
 
@@ -1798,17 +1944,18 @@ def build_pdf(
     story.append(PageBreak())
 
     _exec_summary(story, s, T, executive_summary,
-                  findings, risks, opportunities, CW, scorecard=scorecard)
+                  findings, risks, opportunities, CW, scorecard=scorecard,
+                  n_rows=len(df))
     _dq_note(story, s, T, df, profile, CW)
-    if cleaning_summary:
-        _data_prep_section(story, s, T, cleaning_summary, CW,
-                           table=config.get("source_table") or "source_table")
-    if _has_reference_ranges(domain, df):
-        _benchmark_section(story, s, T, domain, CW, df=df)
+    # Findings come straight after the summary and the data-quality note; the
+    # step-by-step preparation and its SQL are reference material and sit at
+    # the back (they pushed the findings to page 6 of a ten-page report).
     _top_insights(story, s, T, top_insights, CW, domain=domain)
     if attrition:
         _attrition_page(story, s, T, attrition, CW)
     _charts_section(story, s, T, chart_data, CW, source=_source_line(df, config))
+    if _has_reference_ranges(domain, df):
+        _benchmark_section(story, s, T, domain, CW, df=df)
     _dataset_overview(story, s, T, df, profile, CW)
     if stats_report:
         _stats_section(story, s, T, stats_report, CW)
@@ -1816,9 +1963,13 @@ def build_pdf(
         _bi_section(story, s, T, bi_report, CW)
     if getattr(ml_report, "best_model", None) is not None:
         _ml_section(story, s, T, ml_report, CW)
-    _recommendations(story, s, T, recommendations, CW, scorecard=scorecard)
+    _recommendations(story, s, T, recommendations, CW, scorecard=scorecard,
+                     insights=top_insights)
+    if cleaning_summary:
+        _data_prep_section(story, s, T, cleaning_summary, CW,
+                           table=config.get("source_table") or "source_table")
     # No forced break: a short "Next Steps" was left alone on its page.
-    _appendix(story, s, T, config, CW, domain=domain)
+    _appendix(story, s, T, config, CW, domain=domain, df=df, attrition=attrition)
 
     # ── Build PDF ─────────────────────────────────────────
     # Two passes: the first finds where each section starts, the second

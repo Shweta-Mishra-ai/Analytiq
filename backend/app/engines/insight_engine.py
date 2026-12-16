@@ -37,13 +37,9 @@ def generate_insights(df: pd.DataFrame) -> List[Dict]:
     cat_cols  = [c for c in text_columns(df) if not is_id_column(c, df[c])]
     date_cols = df.select_dtypes(include="datetime").columns.tolist()
 
-    # ── 1. Dataset size ───────────────────────────────────
-    insights.append({
-        "title": f"Dataset has {len(df):,} rows and {len(df.columns)} columns",
-        "body":  f"{len(num_cols)} numeric, {len(cat_cols)} categorical, {len(date_cols)} datetime columns.",
-        "type":  "info",
-        "icon":  "📋"
-    })
+    # The size of the file is not an insight; it was the first card of every
+    # list ("Dataset has 1,300 rows and 5 columns"). The upload page and the
+    # report's data note state it.
 
     # ── 2. Numeric variability and trend ──────────────────
     # "Over time" needs a time axis. This used to compare the first and

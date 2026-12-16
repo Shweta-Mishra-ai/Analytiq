@@ -38,9 +38,12 @@ def messy_df():
     amount[8:11] = 50_000.0                      # extreme outliers
     region = rng.choice(["North", "South", "East"], n).astype(object)
     region[:12] = None
+    rating = rng.normal(3.8, 0.6, n).round(1)    # a measure that is not added up
+    rating[20:26] = np.nan
     df = pd.DataFrame({
         "  order id  ": range(n),                # whitespace in the name
         "amount": amount,
+        "rating": rating,
         "region": region,
         "notes": [None] * n,                     # fully empty
         "currency": ["GBP"] * n,                 # constant
@@ -162,8 +165,8 @@ def test_median_fill_states_the_value_actually_used(messy_df):
     nulls were replaced. It has to appear as a literal."""
     _cleaned, report = auto_clean(messy_df)
     fills = [a for a in report.actions
-             if a.column == "amount" and "median" in a.action]
-    assert fills, "amount was not median-filled"
+             if a.column == "rating" and "median" in a.action]
+    assert fills, "rating was not median-filled"
     sql = fills[0].sql
     stmt = [ln for ln in sql.splitlines() if ln.strip().upper().startswith("UPDATE")]
     assert stmt, "median fill has no UPDATE statement"
@@ -351,7 +354,7 @@ def test_report_lists_steps_in_execution_order(messy_df):
     # hold if the section is using execution order.
     drop_at = section.find("100% empty")
     dedupe_at = section.find("duplicate rows")
-    fill_at = section.find("filled with median")
+    fill_at = section.find("amounts are not")     # amount's gap step, before its outliers
     flag_at = section.find("extreme outliers")
     assert min(drop_at, dedupe_at, fill_at, flag_at) > -1, \
         "a step is missing from the section entirely"
@@ -394,3 +397,13 @@ def test_report_states_the_sql_was_not_run(messy_df):
 ])
 def test_table_name_is_derived_from_the_source_file(filename, expected):
     assert table_name_from_filename(filename) == expected
+
+
+def test_a_missing_amount_is_left_blank_not_invented(messy_df):
+    """Median-filling an amount added money that never existed to every
+    total. Amounts stay missing; totals cover the rows that have one."""
+    cleaned, report = auto_clean(messy_df)
+    assert cleaned["amount"].isna().sum() == 8
+    step = [a for a in report.actions if a.column == "amount" and "missing" in a.issue]
+    assert step and "not invented" in step[0].action
+    assert "UPDATE" not in step[0].sql.upper()

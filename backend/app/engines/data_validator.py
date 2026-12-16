@@ -26,6 +26,7 @@ SAMPLE_THRESHOLD  = 100_000   # rows above this → auto-sample for heavy ops
 
 
 from app.services.dtypes import text_columns
+from app.services.wording import agree, count
 
 
 @dataclass
@@ -81,8 +82,8 @@ def validate_dataframe(df: pd.DataFrame) -> ValidationResult:
     if len(df) < MIN_ROWS:
         result.is_valid = False
         result.errors.append(
-            "Dataset has only {} row(s). Minimum {} rows required.".format(
-                len(df), MIN_ROWS))
+            "The dataset has only {}; at least {} are needed.".format(
+                count(len(df), "row"), MIN_ROWS))
 
     # Too many columns
     if len(df.columns) > MAX_COLS:
@@ -127,8 +128,8 @@ def validate_dataframe(df: pd.DataFrame) -> ValidationResult:
     all_null_rows = df.isna().all(axis=1).sum()
     if all_null_rows > 0:
         result.warnings.append(
-            "{} fully empty row(s) found. Auto-clean on the Data Quality page "
-            "removes them.".format(all_null_rows))
+            "{} found. Auto-clean on the Data Quality page removes {}.".format(
+                count(all_null_rows, "fully empty row"), agree(all_null_rows, "it", "them")))
 
     # Duplicate rows
     dup_count = df.duplicated().sum()
@@ -171,16 +172,19 @@ def validate_dataframe(df: pd.DataFrame) -> ValidationResult:
                  or str(c).strip() != str(c)]
     if bad_names:
         result.warnings.append(
-            "{} column(s) have blank, unnamed, or whitespace-padded names — "
-            "will be cleaned.".format(len(bad_names)))
+            "{} {} blank, unnamed, or whitespace-padded {} — {} will be "
+            "cleaned.".format(count(len(bad_names), "column"),
+                              agree(len(bad_names), "has a", "have"),
+                              agree(len(bad_names), "name", "names"),
+                              agree(len(bad_names), "it", "they")))
 
     # Infinite values
     num_df = df.select_dtypes(include="number")
     inf_count = np.isinf(num_df.values).sum() if len(num_df.columns) > 0 else 0
     if inf_count > 0:
         result.warnings.append(
-            "{} infinite value(s) detected — will be replaced with NaN.".format(
-                inf_count))
+            "{} found — {} treated as blank.".format(
+                count(inf_count, "infinite value"), agree(inf_count, "it is", "they are")))
 
     # Mixed type columns (mostly numeric but some strings)
     for col in text_columns(df)[:20]:

@@ -20,6 +20,7 @@ import pandas as pd
 
 from app.config import config
 from app.services.dtypes import is_text_dtype
+from app.services.wording import agree, count
 
 logger = logging.getLogger(__name__)
 
@@ -168,7 +169,7 @@ def extract_table_from_video(filename: str, data: bytes, ext: str) -> tuple[pd.D
         # showed a table (e.g. a talking-head video with no data on screen)
         detail = frame_errors[0] if frame_errors else "no readable frames"
         raise ExtractionError(
-            f"No table could be found in this video ({len(frames)} frame(s) "
+            f"No table could be found in this video ({count(len(frames), 'frame')} "
             f"checked): {detail}")
 
     merged, warnings = _merge_frame_tables(results, len(frames))
@@ -305,14 +306,15 @@ def _merge_frame_tables(
 
     if overlap_rows:
         all_warnings.append(
-            "{} row(s) appeared in more than one frame (an overlapping "
-            "scroll) and were counted once.".format(overlap_rows))
+            "{} appeared in more than one frame (an overlapping scroll) and {} "
+            "counted once.".format(count(overlap_rows, "row"),
+                                   agree(overlap_rows, "was", "were")))
 
     if len(groups) > 1:
         others = len(groups) - 1
         shapes = "; ".join(
-            "{} column(s), {} row(s)".format(
-                len(g["frames"][0].columns), sum(len(d) for d in g["frames"]))
+            "{}, {}".format(count(len(g["frames"][0].columns), "column"),
+                            count(sum(len(d) for d in g["frames"]), "row"))
             for g in groups[1:4])
         all_warnings.insert(0,
             "This video shows {} different tables (the columns change "
@@ -323,9 +325,10 @@ def _merge_frame_tables(
     if len(results) < frames_checked:
         skipped = frames_checked - len(results)
         all_warnings.append(
-            "{} of {} video frame(s) did not clearly show the table and were "
-            "skipped — rows visible only in those frames are "
-            "missing.".format(skipped, frames_checked))
+            "{} of {} video {} not clearly show the table and {} skipped — "
+            "rows visible only in {} are missing.".format(
+                skipped, frames_checked, agree(frames_checked, "frame did", "frames did"),
+                agree(skipped, "was", "were"), agree(skipped, "that frame", "those frames")))
 
     return merged, all_warnings
 
@@ -379,9 +382,9 @@ def _completeness_warnings(payload: dict, n_rows: int) -> list[str]:
         if sides:
             out.append(
                 "The table is cut off in the source image ({}), so this is a "
-                "portion of it — {} row(s) were captured. Analysis will "
+                "portion of it — {} {} captured. Analysis will "
                 "describe only what was visible.".format(
-                    ", ".join(sides), n_rows))
+                    ", ".join(sides), count(n_rows, "row"), agree(n_rows, "was", "were")))
 
     stated = payload.get("stated_total_rows")
     try:
@@ -401,9 +404,10 @@ def _completeness_warnings(payload: dict, n_rows: int) -> list[str]:
         others = 0
     if others > 0:
         out.append(
-            "{} other table(s) were visible and not extracted — only the "
-            "largest one was. Upload them separately if they are "
-            "needed.".format(others))
+            "{} visible and not extracted — only the largest one was. "
+            "Upload {} separately if {} needed.".format(
+                agree(others, "1 other table was", "{} other tables were".format(others)),
+                agree(others, "it", "them"), agree(others, "it is", "they are")))
 
     try:
         unreadable = int(payload.get("unreadable_cells") or 0)
@@ -411,8 +415,8 @@ def _completeness_warnings(payload: dict, n_rows: int) -> list[str]:
         unreadable = 0
     if unreadable > 0:
         out.append(
-            "{} cell(s) could not be read from the image and are blank in "
-            "this dataset.".format(unreadable))
+            "{} could not be read from the image and {} blank in this "
+            "dataset.".format(count(unreadable, "cell"), agree(unreadable, "is", "are")))
 
     return out
 
@@ -463,12 +467,16 @@ def table_json_to_df(payload: dict) -> tuple[pd.DataFrame, list[str]]:
     warnings: list[str] = list(completeness)
     if skipped_malformed:
         warnings.append(
-            f"{skipped_malformed} row(s) came back in an unexpected format "
-            f"and were skipped — re-check the source for those entries.")
+            "{} came back in an unexpected format and {} skipped — re-check "
+            "the source for {}.".format(
+                count(skipped_malformed, "row"), agree(skipped_malformed, "was", "were"),
+                agree(skipped_malformed, "that entry", "those entries")))
     if truncated_rows:
         warnings.append(
-            f"{truncated_rows} row(s) had more cells than columns and were "
-            f"truncated to fit — some values in those rows may be missing.")
+            "{} had more cells than columns and {} truncated to fit — some "
+            "values in {} may be missing.".format(
+                count(truncated_rows, "row"), agree(truncated_rows, "was", "were"),
+                agree(truncated_rows, "that row", "those rows")))
 
     df = pd.DataFrame(fixed_rows, columns=columns)
 
@@ -504,9 +512,10 @@ def table_json_to_df(payload: dict) -> tuple[pd.DataFrame, list[str]]:
                 lost = int((non_blank & converted.isna()).sum())
                 if lost:
                     warnings.append(
-                        f"Column '{col}' is mostly numeric — {lost} "
-                        f"non-numeric value(s) in it were kept as text "
-                        f"rather than converted.")
+                        "Column '{}' is mostly numeric — {} in it {} kept as "
+                        "text rather than converted.".format(
+                            col, count(lost, "non-numeric value"),
+                            agree(lost, "was", "were")))
                 if comma_decimal:
                     warnings.append(
                         f"Column '{col}' is written in the European format "

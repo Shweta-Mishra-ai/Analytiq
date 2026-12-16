@@ -18,6 +18,8 @@ Two rules are enforced here:
 """
 from __future__ import annotations
 
+import re
+
 import io
 
 import numpy as np
@@ -48,10 +50,12 @@ def test_no_range_is_attributed_to_a_vendor_and_year():
     """"Salesforce 2024" reads as a citation and is not one — there is no
     document behind it that a reader could open."""
     import re
+    # A year is allowed only on a range checked against that edition
+    # (published=True): those name the document a reader can open.
     suspect = []
     for domain, table in DOMAIN_BENCHMARKS.items():
         for key, bm in table.items():
-            if re.search(r"\b(19|20)\d{2}\b", bm.source):
+            if re.search(r"\b(19|20)\d{2}\b", bm.source) and not bm.published:
                 suspect.append(f"{domain}/{key}: {bm.source}")
     assert not suspect, (
         "sources carrying a year read as specific published editions:\n"
@@ -113,8 +117,17 @@ def test_a_column_with_no_match_returns_nothing():
 def test_format_includes_the_range_and_the_caveat():
     bm = lookup_benchmark("hr", "attrition_rate")
     text = format_benchmark_context(bm)
-    assert "10-15%" in text
-    assert "varies" in text.lower()
+    assert "23-30%" in text
+    assert "differ widely" in text.lower()
+
+
+def test_only_checked_ranges_reach_the_published_ranges_table():
+    """The table is titled 'published ranges' and names sources; a range not
+    checked against its source (the satisfaction 'convention') is left out."""
+    assert lookup_benchmark("hr", "satisfaction_score", published_only=True) is None
+    assert lookup_benchmark("hr", "attrition", published_only=True) is not None
+    checked = [bm for t in DOMAIN_BENCHMARKS.values() for bm in t.values() if bm.published]
+    assert checked and all(re.search(r"\b20\d{2}\b", bm.source) for bm in checked)
 
 
 # ══════════════════════════════════════════════════════════

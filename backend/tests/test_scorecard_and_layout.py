@@ -94,6 +94,21 @@ def test_the_discount_effect_is_found_when_it_is_there():
     assert "association" in disc[0].detail
 
 
+def test_the_discount_share_is_of_the_same_total_as_the_rest_of_the_report():
+    """With profit blank on some rows, the share was computed over the rows
+    with a profit figure only and printed "of 48.3M" under "Across all the
+    records", beside a scorecard whose total was 48.8M."""
+    from app.engines.chart_exporter import fmt
+    df = _sales()
+    df.loc[df.sample(frac=0.15, random_state=2).index, "profit"] = np.nan
+    sc = build_scorecard(df)
+    disc = [m for m in sc.messages if m.title.startswith("Orders discounted")]
+    assert disc
+    assert "of {}).".format(fmt(df["sales"].sum())) in disc[0].detail
+    deepest = df.loc[df["discount"] > 0.2, "sales"].sum() / df["sales"].sum() * 100
+    assert "carry {:.0f}% of revenue".format(deepest) in disc[0].detail
+
+
 def test_random_data_gets_figures_but_no_claimed_effect():
     sc = build_scorecard(_sales(discount_effect=False, seed=3))
     assert sc.metrics
@@ -208,3 +223,108 @@ def test_bars_carry_value_labels_only_when_they_can_be_read():
     many = pd.DataFrame({"g": [f"g{i}" for i in range(20)], "v": range(20)})
     assert make_bar(few, "g", "v").data[0].texttemplate == "%{y:.3~s}"
     assert make_bar(many, "g", "v").data[0].texttemplate is None
+
+
+# ── round-2 audit: claims the data cannot support ──────────────────────
+
+def _orders(n=1300, months=13, seed=21, start="2025-01-01"):
+    """Orders spread over whole calendar months from `start`."""
+    import numpy as np
+    import pandas as pd
+    rng = np.random.default_rng(seed)
+    first = pd.Timestamp(start)
+    days = ((first + pd.DateOffset(months=months)) - first).days
+    d = first + pd.to_timedelta(rng.integers(0, days, n), unit="D")
+    return pd.DataFrame({"order_date": d, "region": rng.choice(["N", "S", "E", "W"], n),
+                         "revenue": rng.gamma(2, 500, n).round(2)})
+
+
+def test_a_random_change_is_not_reported_as_a_trend():
+    """Random revenue over 13 months: 'Revenue fell 10.6%' was the report's
+    first message, beside a finding that there was no trend."""
+    from app.engines.scorecard import build_scorecard
+    sc = build_scorecard(_orders())
+    lead = sc.messages[0]
+    assert lead.title.endswith("within its usual swings"), lead.title
+    assert "p=" in lead.detail and lead.kind == "info"
+
+
+def test_a_real_fall_is_still_a_fall():
+    import numpy as np
+    from app.engines.scorecard import build_scorecard
+    df = _orders(n=4000, months=13)
+    late = df["order_date"] >= "2025-11-01"
+    df.loc[late, "revenue"] *= 0.6
+    lead = build_scorecard(df).messages[0]
+    assert "fell" in lead.title and "usual swings" not in lead.title, lead.title
+
+
+def test_growth_from_one_record_is_named():
+    """One 400,000 order made a flat year read 'Revenue grew 42.3%'."""
+    from app.engines.scorecard import build_scorecard
+    df = _orders(n=2000, months=24, start="2024-01-01")
+    df.loc[df["order_date"].idxmax(), "revenue"] = 400000.0
+    lead = build_scorecard(df).messages[0]
+    assert lead.title.endswith("most of it from one record"), lead.title
+    assert "Without it, the change is" in lead.detail
+
+
+def test_margin_is_computed_on_the_rows_that_have_a_profit():
+    """Blank profit counted as zero against full revenue: 8.3% for 12.5%."""
+    import numpy as np
+    import pandas as pd
+    from app.engines.scorecard import build_scorecard
+    rng = np.random.default_rng(4)
+    n = 1500
+    sales = rng.gamma(2, 400, n)
+    profit = sales * 0.125
+    profit[rng.random(n) < 0.4] = np.nan
+    sc = build_scorecard(pd.DataFrame({"sales": sales, "profit": profit}))
+    margin = next(m for m in sc.metrics if m.label == "Profit margin")
+    assert abs(margin.value - 0.125) < 0.002, margin.value
+    assert sc.notes and "recorded on" in sc.notes[0]
+
+
+def test_negative_sales_lines_are_reported_as_returns():
+    import numpy as np
+    import pandas as pd
+    from app.engines.scorecard import build_scorecard
+    rng = np.random.default_rng(6)
+    n = 1800
+    d = pd.to_datetime("2025-01-01") + pd.to_timedelta(rng.integers(0, 330, n), unit="D")
+    amt = rng.gamma(2, 600, n)
+    amt = np.where(rng.random(n) < 0.08, -amt, amt)
+    sc = build_scorecard(pd.DataFrame({"invoice_date": d, "product": rng.choice(["A", "B"], n),
+                                       "amount": amt}))
+    assert any(m.title.startswith("Returns and cancellations took") for m in sc.messages)
+
+
+def test_a_one_off_month_is_not_carried_into_the_forecast():
+    """Jan 2026 was forecast at 480,172 for a business taking 65,000 a month,
+    because December held one 400,000 order."""
+    from app.engines.forecast import forecast
+    df = _orders(n=2000, months=24, start="2024-01-01")
+    df.loc[df["order_date"].idxmax(), "revenue"] = 400000.0
+    f = forecast(df)
+    assert f is not None and f.one_offs
+    typical = df.groupby(df["order_date"].dt.to_period("M"))["revenue"].sum().median()
+    assert f.points[0].value < 2 * typical, (f.points[0].value, typical)
+    assert "one-off" in " ".join(f.sentences)
+
+
+def test_a_small_file_says_so_before_the_figures():
+    import io
+    import numpy as np
+    import pandas as pd
+    import pypdf
+    from fastapi.testclient import TestClient
+    from app.main import app
+    rng = np.random.default_rng(1)
+    n = 40
+    df = pd.DataFrame({"date": pd.to_datetime("2025-01-01") + pd.to_timedelta(rng.integers(0, 300, n), unit="D"),
+                       "category": rng.choice(["A", "B", "C"], n), "sales": rng.gamma(2, 300, n)})
+    c = TestClient(app)
+    ds = c.post("/api/datasets/upload", files={"file": ("s.csv", df.to_csv(index=False).encode(), "text/csv")}).json()["meta"]["dataset_id"]
+    pdf = c.post(f"/api/reports/{ds}/pdf", json={}).content
+    text = "".join(p.extract_text() for p in pypdf.PdfReader(io.BytesIO(pdf)).pages)
+    assert "Based on 40 records" in text

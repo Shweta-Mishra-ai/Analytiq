@@ -17,6 +17,7 @@ logger = logging.getLogger(__name__)
 
 
 from app.services.dtypes import text_columns
+from app.services.wording import agree, count
 
 
 @dataclass
@@ -170,8 +171,11 @@ def _load_csv(f, warnings: list) -> Optional[pd.DataFrame]:
                     warnings.append("Separator detected: '{}'".format(sep))
                 if skipped:
                     warnings.append(
-                        "{:,} line(s) had the wrong number of fields and were "
-                        "skipped — those rows are not in the dataset.".format(skipped))
+                        "{} had the wrong number of fields and {} skipped — {} not "
+                        "in the dataset.".format(
+                            count(skipped, "line"),
+                            agree(skipped, "was", "were"),
+                            agree(skipped, "that row is", "those rows are")))
                 return df
 
     # Last resort — a single-column file
@@ -182,8 +186,11 @@ def _load_csv(f, warnings: list) -> Optional[pd.DataFrame]:
             continue
         if skipped:
             warnings.append(
-                "{:,} line(s) had the wrong number of fields and were "
-                "skipped — those rows are not in the dataset.".format(skipped))
+                "{} had the wrong number of fields and {} skipped — {} not "
+                "in the dataset.".format(
+                    count(skipped, "line"),
+                    agree(skipped, "was", "were"),
+                    agree(skipped, "that row is", "those rows are")))
         return df
     return None
 
@@ -328,8 +335,11 @@ def _clean_columns(df: pd.DataFrame):
                   if not c or c.startswith("Unnamed:") or c.strip() == ""]
     if blank_cols:
         warnings.append(
-            "{} column(s) have blank, unnamed, or whitespace-padded names "
-            "— will be cleaned.".format(len(blank_cols)))
+            "{} {} blank, unnamed, or whitespace-padded {} — {} will be "
+            "cleaned.".format(count(len(blank_cols), "column"),
+                              agree(len(blank_cols), "has a", "have"),
+                              agree(len(blank_cols), "name", "names"),
+                              agree(len(blank_cols), "it", "they")))
         # Rename blank columns
         new_cols = list(df.columns)
         counter  = 1

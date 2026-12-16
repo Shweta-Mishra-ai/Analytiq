@@ -23,33 +23,26 @@ from typing import Dict, List
 
 import numpy as np
 import pandas as pd
+from app.services.wording import agree, count
 
 logger = logging.getLogger(__name__)
 
+
+from app.services.stat_guards import p_eq  # noqa: E402
 
 def compute_health(df: pd.DataFrame) -> dict:
     rows, cols   = len(df), len(df.columns)
     missing_pct  = (df.isna().sum().sum() / max(df.size, 1)) * 100
     dup_pct      = df.duplicated().sum() / max(rows, 1) * 100
     num_cols     = df.select_dtypes(include="number").columns.tolist()
-    # Use 1.5x IQR — the SAME threshold the analysis report and data_profiler
-    # use. The old 3x IQR found almost nothing, so every dataset scored a
-    # non-credible 100/100 while the same report elsewhere listed outlier
-    # warnings. A skewed column also dents column health.
+    # The report's one outlier rule (app.engines.outliers), so this count
+    # agrees with the profile and the cleaning log of the same file.
+    from app.engines import outliers as _outliers
     outlier_cols = 0
-    skewed_cols  = 0
     for c in num_cols:
         s = df[c].dropna()
-        if len(s) > 10:
-            q1, q3 = s.quantile(0.25), s.quantile(0.75)
-            iqr = q3 - q1
-            if iqr > 0 and ((s < q1 - 1.5*iqr) | (s > q3 + 1.5*iqr)).mean() > 0.05:
-                outlier_cols += 1
-            try:
-                if abs(float(s.skew())) > 1.5:
-                    skewed_cols += 1
-            except Exception:
-                logger.warning("skew calc failed for column '%s'", c, exc_info=True)
+        if len(s) > 10 and _outliers.mask(s).mean() > 0.05:
+            outlier_cols += 1
     outlier_pct = outlier_cols / max(len(num_cols), 1) * 100
 
     # Headline score: SAME computation the Main Report uses
@@ -59,25 +52,24 @@ def compute_health(df: pd.DataFrame) -> dict:
     # dataset — while the Main Report's completeness/dedup/column-health
     # formula gave 86/100 for the SAME file) is a direct, client-visible
     # contradiction between the two PDFs a client receives together.
-    from app.engines.data_profiler import profile_dataset
+    from app.engines.data_profiler import profile_dataset, quality_grade, quality_label
     try:
         score = float(profile_dataset(df).overall_quality_score)
     except Exception:
         logger.warning("profile_dataset() failed in compute_health — falling back "
                        "to a completeness-only estimate", exc_info=True)
         score = max(0.0, 100.0 - missing_pct)
-    score = max(int(round(score)), 0)
+    # One decimal, as the main report prints the same score. Rounded to a
+    # whole number, 99.7 was printed "100/100" — a perfect score for a file
+    # with gaps — while the main report said 99.7.
+    score = round(max(score, 0.0), 1)
 
-    # The report's status colours (report_theme), not a separate bright set:
-    # a neon-teal grade was the one colour on the page from no palette.
-    grade_map = [(90,"A+","Excellent", "#067647"),
-                 (80,"A", "Very Good", "#067647"),
-                 (70,"B+","Good",      "#475467"),
-                 (60,"B", "Fair",      "#B54708"),
-                 (50,"C", "Needs Work","#B54708"),
-                 (0, "D", "Poor",      "#B42318")]
-    grade, label, color = next(
-        (g, ln, c) for thresh, g, ln, c in grade_map if score >= thresh)
+    # The main report's grade scale; the report's status colours
+    # (report_theme), not a separate bright set.
+    grade = quality_grade(score)
+    label = quality_label(grade)
+    color = {"A": "#067647", "B": "#475467", "C": "#B54708",
+             "D": "#B54708", "F": "#B42318"}[grade]
 
     return {
         "score":       score,
@@ -123,9 +115,10 @@ def build_insights(df: pd.DataFrame, niche: str) -> list:
                                         group_exit_gap)
 
     # ── Universal: skew ────────────────────────────────────
+    from app.engines.outliers import is_discrete
     for c in _measures(df)[:3]:
         s = df[c].dropna()
-        if len(s) < 10:
+        if len(s) < 10 or is_discrete(s):
             continue
         skew = float(s.skew())
         if abs(skew) > 2:
@@ -147,16 +140,28 @@ def build_insights(df: pd.DataFrame, niche: str) -> list:
 
         if left is not None and len(left):
             rate = float(left.mean() * 100)
-            band = ("above" if rate > 15 else "within" if rate >= 10 else "below")
+            # Against SHRM's 2022 all-industry averages, not an unsourced band.
+            if rate > 30:
+                title = "Attrition is {:.1f}%, above SHRM's 2022 all-industry average".format(rate)
+                body = ("{:,} of {:,} employees left: {:.1f} points above the 30% average "
+                        "annual turnover SHRM reported across US industries for 2022 (23% "
+                        "voluntary). Rates differ widely by sector.").format(
+                            int(left.sum()), len(left), rate - 30)
+            elif rate > 23:
+                title = "Attrition is {:.1f}%, between SHRM's 2022 averages".format(rate)
+                body = ("{:,} of {:,} employees left. SHRM's 2022 all-industry averages "
+                        "were 23% voluntary and 30% total turnover (US); rates differ "
+                        "widely by sector.").format(int(left.sum()), len(left))
+            else:
+                title = "Attrition is {:.1f}%, below SHRM's 2022 all-industry averages".format(rate)
+                body = ("{:,} of {:,} employees left. SHRM's 2022 all-industry averages "
+                        "were 23% voluntary and 30% total turnover (US); rates differ "
+                        "widely by sector.").format(int(left.sum()), len(left))
             insights.append(_ins(
-                "ATTRITION",
-                "Attrition is {:.1f}%, {} the 10–15% planning band".format(rate, band),
-                "{:,} of {:,} employees left. Healthy rates vary by industry; the band "
-                "is a planning reference, not a benchmark for this sector.".format(
-                    int(left.sum()), len(left)),
-                "Interview recent leavers to learn why they left." if rate > 15 else
+                "ATTRITION", title, body,
+                "Interview recent leavers to learn why they left." if rate > 23 else
                 "Keep tracking the rate by department so a rise shows early.",
-                "warning" if rate > 15 else "info" if rate >= 10 else "positive"
+                "warning" if rate > 30 else "info" if rate > 23 else "positive"
             ))
 
         if sat_col:
@@ -183,8 +188,8 @@ def build_insights(df: pd.DataFrame, niche: str) -> list:
                     "TENURE",
                     "'{}' tenure leaves at {:.0f}%, against {:.0f}% for '{}'".format(
                         gap["worst"], gap["rates"].iloc[0], gap["rates"].iloc[-1], gap["best"]),
-                    "Exit rate by tenure: {}. Chi-square p={:.3f}. The data shows when "
-                    "people leave, not why.".format(describe_rates(gap), gap["p"]),
+                    "Exit rate by tenure: {}. Chi-square p{}. The data shows when "
+                    "people leave, not why.".format(describe_rates(gap), p_eq(gap["p"])),
                     "Ask leavers from the '{}' group what made them go.".format(gap["worst"]),
                     "warning"
                 ))
@@ -334,7 +339,8 @@ def build_insights(df: pd.DataFrame, niche: str) -> list:
         sev = "critical" if worst_pct > 0.5 else "warning"
         insights.append(_ins(
             "DATA QUALITY RISK",
-            "{} column(s) have >30% missing data".format(len(bad_cols)),
+            "{} {} >30% missing data".format(count(len(bad_cols), "column"),
+                                             agree(len(bad_cols), "has", "have")),
             "Columns with high missing rates: **{}**. Any analysis or model trained on these columns will be statistically unreliable.".format(col_list),
             "Either impute with domain-appropriate values, or exclude from client-facing insights.",
             sev
@@ -359,10 +365,25 @@ def build_insights(df: pd.DataFrame, niche: str) -> list:
 # The domain engines emit a richer severity ladder than the report's card
 # renderer understands. Anything unmapped would fall back to "info" and be
 # rendered as a neutral blue card, quietly demoting a critical finding.
-# Card labels for categories whose code name reads badly once title-cased
-# ("Marketing Cpa").
-_TAG_LABELS = {"marketing_cpa": "cost per conversion",
-               "marketing_roas": "return on ad spend"}
+# Card labels for categories whose code name reads badly once title-cased:
+# the PDF printed "Ecommerce Rfm", "Finance Integrity" and "Marketing Cpa".
+# A category not listed reads well as it is ("segmentation", "pay").
+_TAG_LABELS = {
+    "marketing_cpa": "Cost per Conversion", "marketing_roas": "Return on Ad Spend",
+    "ecommerce_rfm": "Customer Value (RFM)", "ecommerce_retention": "Retention",
+    "ecommerce_concentration": "Customer Concentration",
+    "finance_budget": "Budget", "finance_trend": "Trend",
+    "finance_structure": "Cost Structure", "finance_segment_loss": "Loss-making Segments",
+    "finance_margin_stability": "Margin Stability", "finance_margin": "Margin",
+    "finance_integrity": "Data Integrity", "finance_concentration": "Concentration",
+    "sales_rep_performance": "Rep Performance", "rep_performance": "Rep Performance",
+    "sales_cycle_outcome": "Sales Cycle", "sales_cycle": "Sales Cycle",
+    "pipeline_risk": "Pipeline Risk", "pipeline_attainment": "Pipeline Attainment",
+    "repeat_purchase": "Repeat Purchase", "customer_churn": "Churn",
+    "category_performance": "Category Performance", "data_quality": "Data Quality",
+    "quality": "Data Quality", "regional": "Regions", "department": "Departments",
+    "rating": "Ratings", "target": "Targets",
+}
 
 _SEVERITY_TO_CARD = {
     "critical": "critical",
@@ -404,8 +425,9 @@ def _insight_to_card(ins) -> Dict:
         body = f"{body} {_sentence(ins.impact)}"
 
     cat = str(getattr(ins, "category", "") or severity)
-    tag = _TAG_LABELS.get(cat, cat).upper().replace("_", " ")
-    return {"tag": tag, "topic": str(getattr(ins, "category", "") or ""),
+    label = _TAG_LABELS.get(cat) or cat.replace("_", " ").title()
+    return {"tag": label.upper(), "label": label,
+            "topic": str(getattr(ins, "category", "") or ""),
             "title": str(ins.title), "body": body,
             "action": str(ins.action), "severity": severity,
             "border": border, "bg": bg, "tag_color": border,

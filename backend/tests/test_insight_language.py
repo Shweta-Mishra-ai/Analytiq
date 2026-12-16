@@ -130,9 +130,14 @@ def test_quick_insights_survive_constant_and_empty_columns():
     import pandas as pd
     from app.engines.insight_engine import generate_insights
     n = 60
+    # Survive: no exception, and nothing claimed about a column that holds
+    # one value or none. (The list used to be non-empty only because its
+    # first card restated the file size, which is not an insight.)
     for df in (pd.DataFrame({"a": np.arange(n, dtype=float), "b": [np.nan] * n}),
                pd.DataFrame({"a": [5] * n, "c": [1.0] * n})):
-        assert generate_insights(df)
+        out = generate_insights(df)
+        assert isinstance(out, list)
+        assert not any("'b'" in i["title"] or "'c'" in i["title"] for i in out)
 
 
 def test_quick_insights_claim_no_trend_without_a_time_axis():

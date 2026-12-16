@@ -28,8 +28,13 @@ import numpy as np
 import pandas as pd
 from scipy import stats as scipy_stats
 
+from app.services.wording import agree, count
+
 logger = logging.getLogger(__name__)
 
+
+
+from app.services.stat_guards import p_eq  # noqa: E402
 
 # ══════════════════════════════════════════════════════════
 #  DATACLASSES
@@ -360,7 +365,7 @@ def run_survival_analysis(
                 for c, q in zip(pairwise, bh_adjust([c.p_value for c in pairwise])):
                     c.p_value = round(float(q), 6)
                     c.is_significant = bool(q < 0.05)
-                    ptxt = ("adjusted p={:.4f}" if adjusted else "p={:.4f}").format(q)
+                    ptxt = ("adjusted p{}" if adjusted else "p{}").format(p_eq(q))
                     c.verdict = (
                         f"'{c.group_b}' vs '{c.group_a}': survival curves differ "
                         f"significantly ({ptxt})." if c.is_significant else
@@ -389,9 +394,10 @@ def run_survival_analysis(
         n_sig = sum(1 for c in pairwise if c.is_significant)
         if n_sig > 0:
             parts.append(
-                f"{n_sig} of {len(pairwise)} group comparison(s) show a "
-                f"statistically significant difference in survival: the event "
-                f"comes sooner in some groups than in others."
+                f"{n_sig} of {count(len(pairwise), 'group comparison')} "
+                f"{agree(n_sig, 'shows', 'show')} a statistically significant "
+                f"difference in survival: the event comes sooner in some groups "
+                f"than in others."
             )
         else:
             parts.append(

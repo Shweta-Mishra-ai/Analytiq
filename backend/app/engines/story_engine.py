@@ -137,15 +137,18 @@ def _detect_anomalies(df: pd.DataFrame, stats: Dict) -> List[str]:
     anomalies = []
     for col, st in stats.items():
         if not st: continue
-        if st.get("outlier_pct",0) > 10:
+        from app.engines.chart_exporter import fmt
+        from app.engines.outliers import is_discrete
+        if st.get("outlier_pct", 0) > 10 and st.get("fence_lo") is not None:
             anomalies.append(
-                "'{}' has {:.1f}% outliers — normal range {:.2f} to {:.2f}. Validate.".format(
-                    col, st["outlier_pct"],
-                    st["q1"]-1.5*st["iqr"], st["q3"]+1.5*st["iqr"]))
-        if abs(st.get("skew",0)) > 2:
+                "'{}' has {:.1f}% outliers — normal range {} to {}. Validate.".format(
+                    col, st["outlier_pct"], fmt(st["fence_lo"]), fmt(st["fence_hi"])))
+        # A scale or a set of levels is left out: its median sits on one
+        # level (a discount column's median is 0) and describes nothing.
+        if abs(st.get("skew", 0)) > 2 and col in df.columns and not is_discrete(df[col]):
             anomalies.append(
-                "'{}' heavily skewed ({:.2f}). Median {:.2f} more reliable than mean {:.2f}.".format(
-                    col, st["skew"], st["median"], st["mean"]))
+                "'{}' heavily skewed ({:.2f}). Median {} more reliable than mean {}.".format(
+                    col, st["skew"], fmt(st["median"]), fmt(st["mean"])))
         if st.get("missing_pct",0) > 20:
             anomalies.append(
                 "'{}' is {:.1f}% missing — imputed values may affect results.".format(
@@ -200,6 +203,22 @@ def _is_tautological_pair(a: str, b: str) -> bool:
     return False
 
 
+_REVENUE_WORDS = ("revenue", "sales", "turnover", "gmv")
+_DERIVED_WORDS = ("profit", "margin", "cogs", "earning")
+
+
+def _is_accounting_pair(a: str, b: str) -> bool:
+    """Profit (or margin) beside the revenue it is computed from. "The
+    lowest-revenue orders have 90% less profit" restates profit = revenue
+    minus costs; as a driver of either it says nothing."""
+    a, b = a.lower(), b.lower()
+
+    def has(s, kws):
+        return any(k in s for k in kws)
+    return ((has(a, _REVENUE_WORDS) and has(b, _DERIVED_WORDS))
+            or (has(b, _REVENUE_WORDS) and has(a, _DERIVED_WORDS)))
+
+
 def _first_meaningful_corr(corrs: List[Dict]) -> Optional[Dict]:
     """Strongest correlation that is NOT a tautology.
 
@@ -217,7 +236,9 @@ def _first_meaningful_corr(corrs: List[Dict]) -> Optional[Dict]:
                          "almost certainly a duplicated column",
                          c.get("col_a"), c.get("col_b"), float(r))
             continue
-        if c.get("strength") == "strong" and not _is_tautological_pair(c["col_a"], c["col_b"]):
+        # Not chance: a "strong" r on a dozen rows can be noise.
+        if (c.get("strength") == "strong" and c.get("significant")
+                and not _is_tautological_pair(c["col_a"], c["col_b"])):
             return c
     return None
 
@@ -328,6 +349,10 @@ def _build_narrative_summary(
             (c for c in corrs
              if c.get("r") is not None and not math.isnan(c["r"])
              and abs(float(c["r"])) < 0.99
+             # Larger than chance once every pair tested is allowed for:
+             # unchecked, a small file's chance pattern was summarised as
+             # "'X' and 'Y' rise together".
+             and c.get("significant")
              and not _is_tautological_pair(c["col_a"], c["col_b"])),
             None,
         )

@@ -20,6 +20,7 @@ import logging
 from typing import Dict, Optional, Tuple
 
 import pandas as pd
+from app.services.wording import agree, count
 
 logger = logging.getLogger(__name__)
 
@@ -154,16 +155,21 @@ def apply(df: pd.DataFrame, roles: Dict[str, dict],
             if role == "date" and not pd.api.types.is_datetime64_any_dtype(s):
                 out[col], lost = _convert(s, name, "date", strict)
                 if lost:
-                    notes.append("{:,} value(s) in '{}' could not be read as dates and "
-                                 "are left blank in the analysis.".format(lost, name))
+                    notes.append("{} in '{}' could not be read as {} and {} left blank "
+                                 "in the analysis.".format(
+                                     count(lost, "value"), name, agree(lost, "a date", "dates"),
+                                     agree(lost, "is", "are")))
             elif role == "measure":
                 if pd.api.types.is_datetime64_any_dtype(s):
                     raise RoleError("'{}' holds dates, so it cannot be a measure.".format(name))
                 if not pd.api.types.is_numeric_dtype(s) or pd.api.types.is_bool_dtype(s):
                     out[col], lost = _convert(s, name, "number", strict)
                     if lost:
-                        notes.append("{:,} value(s) in '{}' are not numbers and are left "
-                                     "blank in the analysis.".format(lost, name))
+                        notes.append("{} in '{}' {} and {} left blank in the "
+                                     "analysis.".format(
+                                         count(lost, "value"), name,
+                                         agree(lost, "is not a number", "are not numbers"),
+                                         agree(lost, "is", "are")))
             elif role == "category" and pd.api.types.is_numeric_dtype(s) \
                     and not pd.api.types.is_bool_dtype(s):
                 out[col] = _as_category(s)

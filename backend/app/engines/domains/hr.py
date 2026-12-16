@@ -19,6 +19,8 @@ from app.services.stat_guards import apply_fdr, chi2_association
 
 logger = logging.getLogger(__name__)
 
+from app.services.stat_guards import p_eq  # noqa: E402
+
 # Back-compat alias — scale inference now lives in base.py (shared with the
 # ecommerce rating engine so both handle 1-5 / 1-10 / 0-100 scales identically).
 _infer_scale_bounds = infer_scale_bounds
@@ -83,7 +85,7 @@ def _exit_sentence(label: str, exits) -> str:
     if not exits:
         return "This data has no record of who left, or too few people in the group."
     a, b, p = exits
-    test = "" if p != p else " (p={:.3f})".format(p)      # NaN: test not valid
+    test = "" if p != p else " (p{})".format(p_eq(p))      # NaN: test not valid
     return "{} leave at {:.1f}% against {:.1f}% for everyone else{}.".format(label, a, b, test)
 
 
@@ -319,6 +321,11 @@ def _run_attrition(df: pd.DataFrame) -> Optional[AttritionAnalysis]:
 #  HR INSIGHTS
 # ══════════════════════════════════════════════════════════
 
+# SHRM Benchmarking: Human Capital Report, 2022 (US, all industries).
+SHRM_VOLUNTARY = 23.0
+SHRM_TOTAL = 30.0
+
+
 def _q_text(q: float) -> str:
     return "q<0.001" if q < 0.001 else "q={:.3f}".format(q)
 
@@ -394,13 +401,17 @@ def _insights_hr(df: pd.DataFrame, stats: Dict,
     # ── Attrition ──────────────────────────────────────────
     if attrition:
         rate = attrition.rate
-        if attrition.severity in ("critical","high"):
+        # Compared with SHRM's 2022 all-industry averages (23% voluntary, 30%
+        # in all). A "10-15% planning band" was cited before, a range no
+        # current SHRM figure supports.
+        if rate > SHRM_TOTAL:
             insights.append(build_insight(
-                title="Attrition at {:.1f}% — above the planning band".format(rate),
+                title="Attrition at {:.1f}% — above SHRM's 2022 all-industry average".format(rate),
                 problem="{:,} out of {:,} employees left — {:.1f}% rate".format(
                     attrition.n_left, attrition.n_total, rate),
-                cause="That is {:.1f} points above the top of the 10–15% planning band "
-                      "used here; healthy rates vary by industry.".format(rate - 15),
+                cause="That is {:.1f} points above the 30% average annual turnover SHRM "
+                      "reported across US industries for 2022 (23% voluntary); rates "
+                      "differ widely by sector.".format(rate - SHRM_TOTAL),
                 evidence=("Leavers differ from stayers most on '{}' ({}).".format(
                               attrition.top_drivers[0]["factor"],
                               attrition.top_drivers[0]["detail"])
@@ -411,15 +422,15 @@ def _insights_hr(df: pd.DataFrame, stats: Dict,
                 impact=attrition.cost_estimate + ".",
                 severity="critical", category="attrition"
             ))
-            risks.append("{:.1f}% attrition — {:,} employees left, above the 10–15% "
-                         "planning band.".format(rate, attrition.n_left))
-        elif 10 <= rate <= 15:
-            findings.append("Attrition rate {:.1f}% is within the 10–15% planning band.".format(rate))
-        elif rate < 10:
-            findings.append("Attrition rate {:.1f}% is below the 10–15% planning band.".format(rate))
+            risks.append("{:.1f}% attrition — {:,} employees left, above SHRM's 2022 "
+                         "all-industry average of 30%.".format(rate, attrition.n_left))
+        elif rate > SHRM_VOLUNTARY:
+            findings.append("Attrition rate {:.1f}% is between SHRM's 2022 all-industry "
+                            "averages for voluntary (23%) and total (30%) turnover.".format(rate))
         else:
-            findings.append("Attrition rate {:.1f}% is {:.1f} points above the 10–15% "
-                            "planning band.".format(rate, rate - 15))
+            findings.append("Attrition rate {:.1f}% is below SHRM's 2022 all-industry average "
+                            "voluntary turnover of 23% (US; rates differ widely by "
+                            "sector).".format(rate))
 
         # The strongest tested driver belongs beside the rate in the summary.
         # It was only in the drivers table on a later page, while the
@@ -465,8 +476,8 @@ def _insights_hr(df: pd.DataFrame, stats: Dict,
                 cause="The gap is established; its driver is not, because this "
                       "dataset holds no manager, workload or progression fields "
                       "to test it against.",
-                evidence="Exit rate by department: {}. Chi-square p={:.3f}.".format(
-                    describe_rates(dept_gap), dept_gap["p"]),
+                evidence="Exit rate by department: {}. Chi-square p{}.".format(
+                    describe_rates(dept_gap), p_eq(dept_gap["p"])),
                 action="Compare '{}' with '{}' on tenure mix, pay and role to see what "
                        "differs; where the data cannot explain the gap, exit interviews "
                        "in '{}' are the next source.".format(worst_d, best_d, worst_d),
@@ -475,8 +486,8 @@ def _insights_hr(df: pd.DataFrame, stats: Dict,
                 severity="critical" if worst_r > 25 else "warning",
                 category="department"
             ))
-            risks.append("'{}' attrition {:.0f}%, against {:.0f}% in '{}' (p={:.3f}).".format(
-                worst_d, worst_r, best_r, best_d, dept_gap["p"]))
+            risks.append("'{}' attrition {:.0f}%, against {:.0f}% in '{}' (p{}).".format(
+                worst_d, worst_r, best_r, best_d, p_eq(dept_gap["p"])))
 
         pay_c = next((c for c in df.columns
                       if any(k in c.lower() for k in ("salary", "pay", "compensation", "wage"))
@@ -504,8 +515,8 @@ def _insights_hr(df: pd.DataFrame, stats: Dict,
                 problem="Exit rates differ by pay band by more than chance explains.",
                 cause="Pay band also tracks role and seniority, which this data may "
                       "not separate, so the link does not show that pay causes the exits.",
-                evidence="Exit rate by pay band: {}. Chi-square p={:.3f}.".format(
-                    describe_rates(pay_gap), pay_gap["p"]),
+                evidence="Exit rate by pay band: {}. Chi-square p{}.".format(
+                    describe_rates(pay_gap), p_eq(pay_gap["p"])),
                 action="Compare pay in the '{}' band with the market rate for the same "
                        "roles, and check whether leavers from it cite pay.".format(worst_b),
                 impact="At the '{}' rate, about {:,} fewer people would have left the "
@@ -545,8 +556,9 @@ def _insights_hr(df: pd.DataFrame, stats: Dict,
                            "satisfaction on exits cannot be measured here.")
         elif drives_exits:
             exit_impact = ("Employees in the bottom band leave at {:.1f}% against {:.1f}% "
-                           "for everyone else (p={:.3f}) — the measured cost of low "
-                           "satisfaction in this data.".format(*exits))
+                           "for everyone else (p{}) — the measured cost of low "
+                           "satisfaction in this data.".format(
+                               exits[0], exits[1], p_eq(exits[2])))
         else:
             exit_impact = ("Employees in the bottom band leave at about the same rate as "
                            "everyone else ({:.1f}% vs {:.1f}%), so low satisfaction is not "
@@ -647,7 +659,7 @@ def _insights_hr(df: pd.DataFrame, stats: Dict,
         for corr in corrs:
             if (eval_col in [corr["col_a"],corr["col_b"]] and
                 sat_col in [corr["col_a"],corr["col_b"]] and
-                abs(corr["r"]) >= 0.3):
+                abs(corr["r"]) >= 0.3 and corr.get("significant")):
                 _dir = "positively" if corr["r"] > 0 else "negatively"
                 findings.append(
                     "Performance and satisfaction are {} associated (r={:.2f}) in "
@@ -669,8 +681,8 @@ def _insights_hr(df: pd.DataFrame, stats: Dict,
             if p_kw < 0.05:
                 findings.append(
                     "'{}' scores {:.2f} on '{}' against {:.2f} in '{}' (Kruskal-Wallis "
-                    "p={:.3f}).".format(dept_eval.index[0], dept_eval.iloc[0], eval_col,
-                                        dept_eval.iloc[-1], dept_eval.index[-1], p_kw))
+                    "p{}).".format(dept_eval.index[0], dept_eval.iloc[0], eval_col,
+                                      dept_eval.iloc[-1], dept_eval.index[-1], p_eq(p_kw)))
 
     # Actions follow from what this dataset holds and what was found in it.
     # The fixed list recommended a promotion profile and a manager breakdown

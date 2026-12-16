@@ -26,7 +26,8 @@ import pandas as pd
 from scipy import stats as scipy_stats
 
 from app.engines.ab_test_engine import run_continuous_test, ABTestResult
-from app.services.stat_guards import bh_adjust, chi2_association
+from app.services.stat_guards import bh_adjust, chi2_association, p_eq
+from app.services.wording import agree, count
 
 logger = logging.getLogger(__name__)
 
@@ -180,13 +181,13 @@ def _write_numeric_verdict(cc: ColumnComparison) -> None:
     if cc.is_significant:
         cc.verdict = (
             f"'{cc.column}' {subject} {direction} significantly "
-            f"({change_phrase}, p={cc.p_value:.4f}, adjusted q={cc.q_value:.4f})."
+            f"({change_phrase}, p{p_eq(cc.p_value)}, adjusted q{p_eq(cc.q_value)})."
         )
     else:
         cc.verdict = (
             f"'{cc.column}' shows a {change_phrase}, which is not statistically "
             f"significant once every compared column is accounted for "
-            f"(p={cc.p_value:.4f}, adjusted q={cc.q_value:.4f}) — this data "
+            f"(p{p_eq(cc.p_value)}, adjusted q{p_eq(cc.q_value)}) — this data "
             f"cannot tell it apart from ordinary variation."
         )
 
@@ -254,13 +255,13 @@ def _write_categorical_verdict(cc: ColumnComparison) -> None:
     extra = (" Categories " + cc.verdict + ".") if cc.verdict else ""
     if cc.is_significant:
         cc.verdict = (
-            f"'{cc.column}' category mix changed significantly (p={cc.p_value:.4f}, "
-            f"adjusted q={cc.q_value:.4f}). Top category: "
+            f"'{cc.column}' category mix changed significantly (p{p_eq(cc.p_value)}, "
+            f"adjusted q{p_eq(cc.q_value)}). Top category: "
             f"'{cc.top_category_a}' → '{cc.top_category_b}'.{extra}")
     else:
         cc.verdict = (
             f"No significant change detected in the '{cc.column}' category mix "
-            f"(p={cc.p_value:.4f}, adjusted q={cc.q_value:.4f}).{extra}")
+            f"(p{p_eq(cc.p_value)}, adjusted q{p_eq(cc.q_value)}).{extra}")
 
 
 # ══════════════════════════════════════════════════════════
@@ -299,20 +300,21 @@ def run_comparison(
 
     if schema.added_columns:
         warnings_list.append(
-            f"{len(schema.added_columns)} column(s) only in {label_b}: "
+            f"{count(len(schema.added_columns), 'column')} only in {label_b}: "
             f"{', '.join(schema.added_columns[:5])}"
             + (f" (+{len(schema.added_columns)-5} more)" if len(schema.added_columns) > 5 else "")
         )
     if schema.removed_columns:
         warnings_list.append(
-            f"{len(schema.removed_columns)} column(s) only in {label_a}: "
+            f"{count(len(schema.removed_columns), 'column')} only in {label_a}: "
             f"{', '.join(schema.removed_columns[:5])}"
             + (f" (+{len(schema.removed_columns)-5} more)" if len(schema.removed_columns) > 5 else "")
         )
     if schema.dtype_changes:
         warnings_list.append(
-            f"{len(schema.dtype_changes)} column(s) changed data type between periods — "
-            "comparison for these may be less reliable."
+            f"{count(len(schema.dtype_changes), 'column')} changed data type between "
+            f"periods — comparison for {agree(len(schema.dtype_changes), 'it', 'these')} "
+            "may be less reliable."
         )
 
     n_rows_a, n_rows_b = len(df_a), len(df_b)
@@ -383,7 +385,8 @@ def run_comparison(
         top = max(significant_changes,
                  key=lambda c: abs(c.effect_size) if c.effect_size is not None else 0)
         headline = (
-            f"{n_sig} of {len(comparisons)} compared column(s) show a statistically "
+            f"{n_sig} of {count(len(comparisons), 'compared column')} "
+            f"{agree(n_sig, 'shows', 'show')} a statistically "
             f"significant change between {label_a} and {label_b}. "
             f"Most notable: '{top.column}' "
             + (f"({top.pct_change_mean:+.1f}% change in mean)." if top.pct_change_mean is not None

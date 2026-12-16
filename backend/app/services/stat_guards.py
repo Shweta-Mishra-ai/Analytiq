@@ -21,6 +21,23 @@ EFFECT_FLOOR = 0.30   # |r| below this is noise for business narratives
 FDR_Q = 0.05          # accepted false-discovery rate
 
 
+def p_eq(p) -> str:
+    """A p-value as a report prints it after the letter p: "=0.012",
+    "=0.40" or "<0.001". "p=0.000", "p=<0.001" and "p=1.2e-05" all appeared
+    in reports; none is a way to write a p-value (APA 7th ed., 6.36)."""
+    try:
+        p = float(p)
+    except (TypeError, ValueError):
+        return "=n/a"
+    if p != p:
+        return "=n/a"
+    if p < 0.001:
+        return "<0.001"
+    if p < 0.01:
+        return "={:.3f}".format(p)
+    return "={:.2f}".format(p)
+
+
 def bh_adjust(pvals: List[float]) -> List[float]:
     """Benjamini-Hochberg adjusted p-values (q-values)."""
     m = len(pvals)

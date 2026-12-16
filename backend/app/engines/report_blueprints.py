@@ -156,14 +156,12 @@ HR = Blueprint(
         Section("charts", "Supporting Analysis",
                 "The figures above, plotted."),
     ) + _COMMON_CLOSING,
-    references=(
-        "SHRM, State of the Workplace — voluntary attrition benchmarks and "
-        "direct replacement cost.",
-        "Gallup, State of the Global Workplace — engagement measures and "
-        "preventable-exit rates.",
-        "Mercer, Global Talent Trends — career growth as a leading "
-        "voluntary exit driver.",
-    ),
+    # The bodies whose figures an HR report quotes (SHRM's 2022 turnover
+    # averages, Gallup's replacement cost) are listed by the report only when
+    # it quotes them, under the publication the figure is from. Three were
+    # listed here on every HR report, two under the wrong publication and
+    # one (Mercer) that no report quoted.
+    references=(),
     reference_note=(
         "Attrition norms differ sharply by sector — retail and hospitality "
         "commonly run several times the rate of professional services — so "
@@ -229,9 +227,8 @@ ECOMMERCE = Blueprint(
         Section("charts", "Supporting Analysis",
                 "The figures above, plotted."),
     ) + _COMMON_CLOSING,
+    # Baymard is listed by the report only when it shows Baymard's range.
     references=(
-        "Baymard Institute, cart-abandonment and checkout usability "
-        "research.",
         "RFM segmentation and cohort retention as standard commercial "
         "analytics practice; the quintile cut-offs used here are computed "
         "within this dataset, not taken from an external norm.",

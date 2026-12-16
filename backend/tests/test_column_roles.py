@@ -113,7 +113,9 @@ def test_text_dates_become_dates_and_the_unreadable_few_are_reported():
     out, notes = apply(df, {"when": {"role": "date"}})
     assert pd.api.types.is_datetime64_any_dtype(out["when"])
     assert out["when"].isna().sum() == 1
-    assert any("1 value(s) in 'when'" in n for n in notes)
+    # One value, written as one: "1 value(s)" is how a program counts.
+    assert any("1 value in 'when' could not be read as a date and is left blank"
+               in n for n in notes), notes
 
 
 def test_a_role_the_values_cannot_support_is_refused_with_examples():

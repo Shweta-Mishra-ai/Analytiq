@@ -16,6 +16,8 @@ from app.engines.industry_benchmarks import lookup_benchmark, format_benchmark_c
 logger = logging.getLogger(__name__)
 
 
+from app.services.stat_guards import p_eq  # noqa: E402
+
 def _sales_cycle_insights(df: pd.DataFrame, insights: List, findings: List,
                           risks: List, opps: List) -> None:
     """Sales Cycle Length — days from opportunity open to close. Not a
@@ -256,8 +258,7 @@ def _insights_sales(df: pd.DataFrame, stats: Dict, corrs: List) -> Dict:
                 if len(groups) >= 2:
                     h, p = _sc.kruskal(*groups)
                     significant = bool(p < 0.05)
-                    sig_txt = ("Kruskal-Wallis H={:.1f}, p<0.001".format(h) if p < 0.001
-                               else "Kruskal-Wallis H={:.1f}, p={:.3f}".format(h, p))
+                    sig_txt = "Kruskal-Wallis H={:.1f}, p{}".format(h, p_eq(p))
             except Exception:
                 logger.warning("regional significance test failed", exc_info=True)
 
@@ -391,9 +392,9 @@ def _insights_sales(df: pd.DataFrame, stats: Dict, corrs: List) -> Dict:
                 title=("Rep Performance Spread: Highest Rep {:.1f}x the Lowest" if few else
                        "Rep Performance Spread: Top Quartile {:.1f}x the Bottom").format(spread),
                 problem="{} post a median of {:,.0f} vs {:,.0f} for {} ({:.1f}x; "
-                        "Kruskal-Wallis p={}).".format(
+                        "Kruskal-Wallis p{}).".format(
                             top_lbl[0].upper() + top_lbl[1:], top_med, bot_med, bot_lbl,
-                            spread, "<0.001" if rep_p < 0.001 else "{:.3f}".format(rep_p)),
+                            spread, p_eq(rep_p)),
                 cause="Consistent spreads this wide usually reflect skill, territory "
                       "quality, or account mix differences — confirm which before acting.",
                 evidence="{} reps with >=3 records. Top 20% of reps generate {:.0f}% of "

@@ -93,6 +93,9 @@ class Message:
     action: str                    # what to do about it
     at_stake: float = 0.0          # revenue the finding concerns, for ranking
     kind: str = "info"
+    # The revenue at_stake is a share of. Zero means all the records' revenue;
+    # a change between periods is a share of the earlier period's revenue.
+    base: float = 0.0
     lead: bool = False             # states where the business stands; shown first
     # The money acting on it could move, with how that figure was reached,
     # and how firm the finding is. Revenue concerned (at_stake) is not that:
@@ -115,6 +118,19 @@ class Scorecard:
     # "Deal value" for a deal pipeline: its amount column counts open and
     # lost deals too, and was reported as "Revenue fell 9.3%".
     revenue_label: str = "Revenue"
+    # Caveats printed under the scorecard (a measure recorded on only part
+    # of the rows, say).
+    notes: List[str] = field(default_factory=list)
+    # Which column each measure is computed from, one sentence each
+    # ("Revenue is the total of 'Sales'."): the key messages say "Revenue"
+    # and the forecast and charts name 'Sales', and nothing said they were
+    # the same figure.
+    definitions: List[str] = field(default_factory=list)
+    # The same sentences by the measure they define, for the dashboard's
+    # KPI cards ("Periods" for the date column's).
+    sources: dict = field(default_factory=dict)
+    # Share of rows with a profit figure; margin is computed on those rows.
+    profit_coverage: float = 1.0
 
     @property
     def has_comparison(self) -> bool:
@@ -220,11 +236,18 @@ def _is_spending(df: pd.DataFrame, money_col: str) -> bool:
     return bool(words & _SPEND_CONTEXT) and not (words & _SALE_CONTEXT)
 
 
+def revenue_column(df: pd.DataFrame) -> Optional[str]:
+    """The column the scorecard reports as revenue (or deal value, or
+    spend), or None. The report's exhibits lead with it too, so the charts
+    show the measure the key messages are about."""
+    return _measure(df, _REVENUE, exclude=_NOT_MONEY + _PROFIT + ("cost", "price"))
+
+
 def build_scorecard(df: pd.DataFrame, bounds=None) -> Scorecard:
     """The scorecard of `df`. `bounds` (from period_bounds on the whole
     dataset) fixes the comparison periods for a filtered view."""
     sc = Scorecard()
-    rev = _measure(df, _REVENUE, exclude=_NOT_MONEY + _PROFIT + ("cost", "price"))
+    rev = revenue_column(df)
     if rev is None:
         return sc
     sc.revenue_col = rev
@@ -262,10 +285,15 @@ def build_scorecard(df: pd.DataFrame, bounds=None) -> Scorecard:
         r = float(part[rev].sum())
         out = {label: ("money", r)}
         if profit:
-            p = float(part[profit].sum())
+            pv = pd.to_numeric(part[profit], errors="coerce")
+            p = float(pv.sum())
             out["Profit"] = ("money", p)
-            if r > 0:
-                out["Profit margin"] = ("pct", p / r)
+            # Margin over the rows that have a profit figure. Over all rows,
+            # a profit column 45% blank counted the blanks as zero profit
+            # against their full revenue: an 8.3% margin for a 12.5% business.
+            r_rec = float(part.loc[pv.notna(), rev].sum())
+            if r_rec > 0:
+                out["Profit margin"] = ("pct", p / r_rec)
         # A cancellation invoice is not an order: counting "C489449" beside
         # 489449 put orders down 10% in a year they fell 4%.
         n_orders = part.loc[~part["_cancel"], order].nunique() if order else len(part)
@@ -288,6 +316,14 @@ def build_scorecard(df: pd.DataFrame, bounds=None) -> Scorecard:
                 out["Average discount"] = ("pct", float(rate.mean()))
         return out
 
+    if profit:
+        recorded = pd.to_numeric(data[profit], errors="coerce").notna()
+        sc.profit_coverage = float(recorded.mean()) if len(data) else 1.0
+        if sc.profit_coverage < 0.98:
+            sc.notes.append(
+                "'{}' is recorded on {:.0f}% of rows; profit and margin are computed on "
+                "those rows only.".format(profit, sc.profit_coverage * 100))
+
     periods = _periods(data[sc.date_col], bounds) if sc.date_col else None
     if periods:
         cur_mask, pri_mask, sc.period, sc.prior_period = periods
@@ -296,6 +332,11 @@ def build_scorecard(df: pd.DataFrame, bounds=None) -> Scorecard:
                       for k, (kind, v) in cur.items()]
     else:
         sc.metrics = [Metric(k, kind, v) for k, (kind, v) in figures(data).items()]
+    pairs = _definitions(
+        sc, rev, profit, order, customer, qty, disc,
+        bool(order) and bool(data["_cancel"].any()), bool(periods))
+    sc.definitions = [text for _, text in pairs]
+    sc.sources = dict(pairs)
 
     try:
         _messages(sc, data, rev, profit, disc, customer, periods)
@@ -305,6 +346,42 @@ def build_scorecard(df: pd.DataFrame, bounds=None) -> Scorecard:
     # findings by the revenue they concern.
     sc.messages.sort(key=lambda m: (not m.lead, -m.at_stake))
     return sc
+
+
+def _says_more(column: str, label: str) -> bool:
+    """Whether a column's name is not just the measure's own label: 'Sales'
+    for revenue needs saying; 'Profit' for profit does not."""
+    def key(x):
+        return re.sub(r"[^a-z]", "", x.lower())
+    return key(column) != key(label)
+
+
+def _definitions(sc, rev, profit, order, customer, qty, disc, cancels: bool,
+                 periods: bool) -> list:
+    """(measure, sentence) for each measure computed from a column whose
+    name differs from the measure's, in the scorecard's order."""
+    shown = {m.label for m in sc.metrics}
+    out = []
+    if _says_more(rev, sc.revenue_label):
+        out.append((sc.revenue_label, "{} is the total of '{}'.".format(sc.revenue_label, rev)))
+    if profit and "Profit" in shown and _says_more(profit, "Profit"):
+        out.append(("Profit", "Profit is the total of '{}'.".format(profit)))
+    if order and "Orders" in shown:
+        out.append(("Orders", ("Orders are counted as distinct values of '{}', leaving out "
+                               "cancellations." if cancels else
+                               "Orders are counted as distinct values of '{}'.").format(order)))
+    if customer and "Customers" in shown:
+        out.append(("Customers",
+                    "Customers are counted as distinct values of '{}'.".format(customer)))
+    if qty and "Units" in shown and _says_more(qty, "Units"):
+        out.append(("Units", "Units are the total of '{}'.".format(qty)))
+    if disc and "Average discount" in shown:
+        out.append(("Average discount",
+                    "Average discount is the plain average of '{}' across records.".format(
+                        disc)))
+    if periods and sc.date_col:
+        out.append(("Periods", "Periods are taken from '{}'.".format(sc.date_col)))
+    return out
 
 
 def _as_rate(s: pd.Series) -> Optional[pd.Series]:
@@ -341,19 +418,80 @@ def _messages(sc, data, rev, profit, disc, customer, periods):
             detail += " Orders {} {:.1f}% and average order value {} {:.1f}%.".format(
                 "rose" if o.change >= 0 else "fell", abs(o.change),
                 "rose" if aov.change >= 0 else "fell", abs(aov.change))
-        drivers = _growth_drivers(data, rev, periods)
+        e = _growth_drivers(data, rev, periods)
+        drivers = " ".join(e.sentences[1:]) if e else ""
         if drivers:
             detail += " " + drivers
+        title = "{} {} {:.1f}% to {} in the {}".format(
+            sc.revenue_label, "grew" if up else "fell", abs(r.change), fmt(r.value), sc.period)
+        action = ("Confirm which segments carried the change before setting next year's "
+                  "targets on it." if up else
+                  "Find which segments account for the fall and whether it is volume or "
+                  "price.")
+        lead = _lead_segment(e, up)
+        if lead:
+            # The segments were found above; the step names them rather than
+            # asking the reader to go and find what the report already found.
+            column, segment, share, inner = lead
+            where = ("'{}' ({:.0f}% of all the movement by '{}'{})".format(
+                segment, share * 100, column,
+                ", most of it in '{}'".format(inner) if inner else ""))
+            action = ("Check that the rise in {} will repeat before setting next year's "
+                      "targets on it.".format(where) if up else
+                      "Review {} first: find whether it lost orders or order value, and "
+                      "why.".format(where))
+        kind = "positive" if up else "negative"
+        # Is the change real? Not tested, a 10% fall in random data and one
+        # 400,000 order that made a flat year read "grew 42%" were both
+        # the report's first message.
+        whale = _single_record(data, rev, periods, sc.date_col)
+        pair = _monthly_pair(data, rev, sc.date_col, periods)
+        # Naming one month needs enough records in each period for a month
+        # to mean something: on 10 against 13 records it named "Jul 2025,
+        # 119% of the change", which was chance.
+        enough = int(periods[0].sum()) >= 30 and int(periods[1].sum()) >= 30
+        month = (_single_month(pair[0], pair[1])
+                 if pair and not whale and enough else None)
+        if whale:
+            v, when, share, without = whale
+            title += ", most of it from one record"
+            detail = (("One record of {} on {} is larger than the whole change. Without it, "
+                       "the change is {:+.1f}%. ").format(fmt(v), when, without) if share >= 1 else
+                      ("One record of {} on {} accounts for {:.0f}% of the change. Without it, "
+                       "the change is {:+.1f}%. ").format(fmt(v), when, share * 100, without)
+                      ) + detail
+            action = ("Check whether this record is a one-off or business that will repeat "
+                      "before planning on the change.")
+            kind = "info"
+        elif month:
+            m, v, base, share = month
+            from app.i18n import month_year
+            title += ", most of it in one month"
+            same = len(pair[0]) == 12
+            detail = (("{} is larger than the whole change: {} against {} {}. ").format(
+                month_year(m.to_timestamp()), fmt(v), fmt(base),
+                "in the same month a year before" if same else "in an average month before")
+                if share >= 1 else
+                ("{} accounts for {:.0f}% of the change: {} against {} {}. ").format(
+                month_year(m.to_timestamp()), share * 100, fmt(v), fmt(base),
+                "in the same month a year before" if same
+                else "in an average month before")) + detail
+            action = ("Find what happened in that month (a promotion, a large order, a "
+                      "data error) before treating the change as lasting.")
+            kind = "info"
+        elif not drivers and pair:
+            p_value = _change_p_value(*pair)
+            if p_value is not None and p_value >= 0.05:
+                title += ", within its usual swings"
+                detail = ("A change this size is within what this data's month-to-month "
+                          "swings produce (p={:.2f}); treat it as a fluctuation, not a trend, "
+                          "until more months confirm it. ").format(p_value) + detail
+                action = "Watch the next months before acting on this change."
+                kind = "info"
         sc.messages.append(Message(
-            title="{} {} {:.1f}% to {} in the {}".format(
-                sc.revenue_label, "grew" if up else "fell", abs(r.change), fmt(r.value), sc.period),
-            detail=detail,
-            action=("Confirm which segments carried the change before setting next year's "
-                    "targets on it." if up else
-                    "Find which segments account for the fall and whether it is volume or "
-                    "price."),
-            at_stake=abs(r.value - r.prior), kind="positive" if up else "negative",
-            lead=True))
+            title=title, detail=detail, action=action,
+            at_stake=abs(r.value - r.prior), kind=kind, lead=True,
+            base=abs(r.prior)))
 
     # 1b. Returns and cancellations, which a net figure hides.
     msg = _returns_message(data, rev, periods, sc)
@@ -419,7 +557,10 @@ def _returns_message(data, rev, periods, sc) -> Optional[Message]:
     from app.engines.chart_exporter import fmt
     part = data[periods[0]] if periods else data
     neg = part[rev] < 0
-    if not (neg.any() and part["_cancel"].any()):
+    # Negative sale lines are returns or credit notes even without a
+    # cancellation marker; a file of 8% refunds said nothing about them.
+    # More than 30% negative is not a sales ledger with returns.
+    if not neg.any() or (not part["_cancel"].any() and neg.mean() > 0.30):
         return None
     returned = -float(part.loc[neg, rev].sum())
     gross = float(part.loc[~neg, rev].sum())
@@ -451,24 +592,145 @@ def _returns_message(data, rev, periods, sc) -> Optional[Message]:
         evidence="Measured: totals of the return lines")
 
 
-def _growth_drivers(data, rev, periods) -> str:
+def _single_record(data, rev, periods, date_col):
+    """(value, date text, share of the change, change without it in %) when
+    one record supplies at least half of the period-on-period change and is
+    ten times a typical record; else None."""
+    if not periods:
+        return None
+    cur, pri = periods[0], periods[1]
+    s_c = float(pd.to_numeric(data.loc[cur, rev], errors="coerce").sum())
+    s_p = float(pd.to_numeric(data.loc[pri, rev], errors="coerce").sum())
+    delta = s_c - s_p
+    if not delta or not s_p:
+        return None
+    side = data[cur] if delta > 0 else data[pri]
+    vals = pd.to_numeric(side[rev], errors="coerce").dropna()
+    if len(vals) < 20:
+        return None
+    top = vals.idxmax()
+    v = float(vals[top])
+    if v <= 0 or v < 10 * float(vals.abs().median()) or v < 0.5 * abs(delta):
+        return None
+    without = ((s_c - v - s_p) / abs(s_p) if delta > 0
+               else (s_c - (s_p - v)) / abs(s_p - v) if s_p - v else None)
+    if without is None:
+        return None
+    when = ""
+    if date_col and date_col in side.columns:
+        ts = pd.to_datetime(side.loc[top, date_col], errors="coerce")
+        if pd.notna(ts):
+            when = "{} {}".format(ts.day, ts.strftime("%b %Y"))
+    return v, when or "one date", v / abs(delta), without * 100
+
+
+def _monthly_pair(data, rev, date_col, periods):
+    """(current months, prior months, whole history) as monthly totals, or
+    None. Months without a row count as zero."""
+    if not periods or not date_col or date_col not in data.columns:
+        return None
+    frame = pd.DataFrame({"m": pd.to_datetime(data[date_col], errors="coerce").dt.to_period("M"),
+                          "v": pd.to_numeric(data[rev], errors="coerce")}).dropna()
+    if frame.empty:
+        return None
+
+    def by_month(mask):
+        part = frame[mask.reindex(frame.index, fill_value=False)]
+        if part.empty:
+            return pd.Series(dtype=float)
+        months = pd.period_range(part["m"].min(), part["m"].max(), freq="M")
+        return part.groupby("m")["v"].sum().reindex(months, fill_value=0.0)
+
+    c, p = by_month(periods[0]), by_month(periods[1])
+    if len(c) < 2 or len(p) < 2:
+        return None
+    history = frame.groupby("m")["v"].sum()
+    history = history.reindex(pd.period_range(history.index.min(), history.index.max(),
+                                              freq="M"), fill_value=0.0)
+    return c, p, history
+
+
+def _single_month(c: pd.Series, p: pd.Series):
+    """(month, its total, its comparison, share of the change) when one month
+    carries at least 60% of the period-on-period change; else None. Twelve
+    months are compared with the same months a year before; three with the
+    prior months' average."""
+    delta = float(c.sum()) - float(p.sum())
+    if not delta:
+        return None
+    if len(c) == len(p) == 12:
+        base = p.to_numpy()
+    else:
+        base = np.full(len(c), float(p.mean()) * len(p) / max(len(c), 1))
+    d = c.to_numpy() - base
+    k = int(np.argmax(d * np.sign(delta)))
+    share = float(d[k]) / delta
+    if share < 0.6:
+        return None
+    return c.index[k], float(c.iloc[k]), float(base[k]), share
+
+
+def _change_p_value(c: pd.Series, p: pd.Series, history: pd.Series) -> Optional[float]:
+    """Two-sided p-value that the current period's total differs from the
+    prior one by more than chance.
+
+    12 months against 12: a paired test on the same calendar months, so the
+    season cancels. 3 against 3: the change against the month-to-month
+    spread of the whole history (a robust estimate a trend or one shift does
+    not inflate)."""
+    from scipy import stats as st
+    if len(c) == len(p) == 12:
+        d = c.to_numpy() - p.to_numpy()
+        sd = float(np.std(d, ddof=1))
+        if sd <= 0:
+            return None
+        t = float(np.mean(d)) / (sd / np.sqrt(len(d)))
+        return float(2 * st.t.sf(abs(t), df=len(d) - 1))
+    diffs = np.diff(history.to_numpy())
+    if len(diffs) >= 5:
+        sigma = 1.4826 * float(np.median(np.abs(diffs - np.median(diffs)))) / np.sqrt(2)
+        if sigma <= 0:
+            sigma = float(np.std(diffs, ddof=1)) / np.sqrt(2)
+        if sigma <= 0:
+            return None
+        z = (float(c.sum()) - float(p.sum())) / (sigma * np.sqrt(len(c) + len(p)))
+        return float(2 * st.norm.sf(abs(z)))
+    res = st.ttest_ind(c.to_numpy(), p.to_numpy(), equal_var=False)
+    return float(res.pvalue) if np.isfinite(res.pvalue) else None
+
+
+def _lead_segment(e, up: bool):
+    """(column, segment, share of the movement, segment one level down or
+    "") for the segment that carried a change, or None."""
+    if e is None or not e.where or not e.where.contributions:
+        return None
+    c = e.where.contributions[0]
+    if not c.delta or (c.delta > 0) != up:
+        return None
+    inner = ""
+    if e.within and e.within.contributions and e.within_segment == c.segment:
+        w = e.within.contributions[0]
+        if w.delta and (w.delta > 0) == up:
+            inner = str(w.segment)
+    return e.where.column, str(c.segment), float(c.share), inner
+
+
+def _growth_drivers(data, rev, periods):
     """Where the change came from: the grouping in which the fewest segments
     carry it, each segment's change tested against chance, and one level
     down inside the segment that moved most (engines/change_drivers.py).
     This used to name the largest rise and fall in one column picked by
     its name, whatever the size of the movement against chance."""
     if not periods:
-        return ""
+        return None
     from app.engines.change_drivers import explain_periods
     try:
         e = explain_periods(data, rev, periods[0], periods[1], periods[2], periods[3],
                             where_only=True)
     except Exception:
         logger.warning("change explanation failed", exc_info=True)
-        return ""
-    if e is None:
-        return ""
-    return " ".join(e.sentences[1:])
+        return None
+    return e
 
 
 def _main_category(data) -> Optional[str]:
@@ -512,7 +774,15 @@ def _discount_message(data, rev, profit, disc) -> Optional[Message]:
     deepest = g.index[-1]
     base_m, deep_m = float(g.loc["no discount", "margin"]), float(g.loc[deepest, "margin"])
     gap_pp = (base_m - deep_m) * 100
-    share = float(g.loc[deepest, "rev"] / g["rev"].sum() * 100)
+    # The share is of all the revenue in the file. Margins need a profit
+    # figure and a sale (not a return line), but the share computed over
+    # only those rows printed "of 48.3M" under "Across all the records"
+    # while every other page gave the total as 48.8M.
+    revenue = pd.to_numeric(data[rev], errors="coerce")
+    in_band = pd.cut(rate.reindex(data.index), bins=bins, labels=names) == deepest
+    total_all = float(revenue.sum())
+    band_all = float(revenue[in_band].sum())
+    share = band_all / total_all * 100 if total_all > 0 else 0.0
     row_margin = sub["profit"] / sub["rev"]
     groups = [row_margin[sub["band"] == b].values for b in g.index]
     p = float(sc_stats.kruskal(*groups).pvalue)
@@ -531,11 +801,16 @@ def _discount_message(data, rev, profit, disc) -> Optional[Message]:
              "Orders discounted {} earn {:.1f}% margin against {:.1f}% at full price")
     return Message(
         title=title.format(deepest, abs(shown) if shown == 0 else shown, base_m * 100),
-        detail=("They carry {:.0f}% of revenue ({}). Margin falls band by band: {}. "
+        # The share is of every record in the file, not of the 12-month
+        # window the headline above it uses; saying "of 48.8M" keeps the
+        # two from being read against each other. A margin that rounds to
+        # zero prints as 0.0%, not -0.0%.
+        detail=("Across all the records, they carry {:.0f}% of revenue ({} of {}). "
+                "Margin falls band by band: {}. "
                 "This is an association across orders; it does not show what volume the "
                 "discounts won.").format(
-                    share, fmt(g.loc[deepest, "rev"]),
-                    " · ".join("{}: {:.1f}%".format(b, m * 100)
+                    share, fmt(band_all), fmt(total_all),
+                    " · ".join("{}: {:.1f}%".format(b, round(m * 100, 1) + 0.0)
                                for b, m in g["margin"].items())),
         action=("Require approval for discounts {} and test a lower cap on a subset of "
                 "orders, measuring the volume lost against the margin regained."
@@ -603,6 +878,9 @@ def _segment_margin_message(data, rev, profit) -> Optional[Message]:
 
 
 def priority(msg: Message, total_revenue: float) -> str:
-    """High / Medium / Low by the share of revenue the finding concerns."""
-    share = msg.at_stake / max(total_revenue, 1e-9)
+    """High / Medium / Low by the share of revenue the finding concerns:
+    of the earlier period's revenue for a change between periods (a 7.8%
+    fall was "Low" as a share of four years of revenue), else of all the
+    records' revenue."""
+    share = msg.at_stake / max(msg.base or total_revenue, 1e-9)
     return "High" if share >= 0.20 else "Medium" if share >= 0.05 else "Low"

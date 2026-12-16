@@ -257,8 +257,10 @@ def test_correlation_labels_quote_the_adjusted_p_they_were_judged_on():
     from app.engines.stats_engine import analyze
     rep = analyze(_noise())
     assert rep.correlations
+    from app.services.stat_guards import p_eq
     for c in rep.correlations:
-        assert "adjusted p={:.4f}".format(c.p_value) in c.label
+        # Written as reported (p=0.81, p=0.004, p<0.001), never p=0.0000.
+        assert "adjusted p" + p_eq(c.p_value) in c.label
         assert c.label.startswith("No reliable") != c.is_significant
 
 

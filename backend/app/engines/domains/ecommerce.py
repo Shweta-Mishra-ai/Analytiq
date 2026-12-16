@@ -17,6 +17,8 @@ from app.engines.industry_benchmarks import lookup_benchmark
 logger = logging.getLogger(__name__)
 
 
+from app.services.stat_guards import p_eq  # noqa: E402
+
 def _repeat_purchase_insights(df: pd.DataFrame, insights: List, findings: List,
                               risks: List, opps: List) -> None:
     """Repeat Purchase Rate — share of customers with more than one order.
@@ -123,8 +125,8 @@ def _rating_revenue_evidence(df: pd.DataFrame, rating_col, rev_col,
         p = float(_sc.mannwhitneyu(high, low, alternative="two-sided").pvalue)
         holds = med_high > med_low and p < 0.05
         return ("Median '{}' is {:,.0f} where the rating is {:.1f} or higher, against "
-                "{:,.0f} where it is below {:.1f} (n={:,}/{:,}, Mann-Whitney p={:.3f}){}.".format(
-                    rev_col, med_high, high_thr, med_low, low_thr, len(high), len(low), p,
+                "{:,.0f} where it is below {:.1f} (n={:,}/{:,}, Mann-Whitney p{}){}.".format(
+                    rev_col, med_high, high_thr, med_low, low_thr, len(high), len(low), p_eq(p),
                     "" if holds else "; the difference is within chance"), holds)
     except Exception:
         logger.warning("rating-revenue evidence failed", exc_info=True)
@@ -266,8 +268,7 @@ def _insights_ecommerce(df: pd.DataFrame, stats: Dict, corrs: List) -> Dict:
                 if len(groups) >= 2:
                     h, p = _sc.kruskal(*groups)
                     significant = bool(p < 0.05)
-                    sig_txt = ("Kruskal-Wallis H={:.1f}, p<0.001".format(h) if p < 0.001
-                               else "Kruskal-Wallis H={:.1f}, p={:.3f}".format(h, p))
+                    sig_txt = "Kruskal-Wallis H={:.1f}, p{}".format(h, p_eq(p))
             except Exception:
                 logger.warning("category significance test failed", exc_info=True)
 
@@ -338,7 +339,7 @@ def _insights_ecommerce(df: pd.DataFrame, stats: Dict, corrs: List) -> Dict:
         cols = [corr["col_a"], corr["col_b"]]
         has_rating = any("rating" in c.lower() for c in cols)
         has_price  = any("price" in c.lower() for c in cols)
-        if has_rating and has_price and abs(corr["r"])>=0.3:
+        if has_rating and has_price and abs(corr["r"]) >= 0.3 and corr.get("significant"):
             if corr["r"] < 0:
                 findings.append(
                     "Higher-priced products tend to have lower ratings (r={:.2f}); an "

@@ -23,6 +23,8 @@ from app.services.dtypes import is_categorical_like, MONTH_END, text_columns
 logger = logging.getLogger(__name__)
 
 
+from app.services.stat_guards import p_eq  # noqa: E402
+
 # ══════════════════════════════════════════════════════════
 #  DATA CLASSES
 # ══════════════════════════════════════════════════════════
@@ -359,12 +361,13 @@ def analyze_univariate(series: pd.Series) -> UnivariateResult:
     )
 
     # Outliers — 3 methods
-    if result.iqr and result.iqr > 0:
-        lo = result.q1 - 1.5 * result.iqr
-        hi = result.q3 + 1.5 * result.iqr
-        result.iqr_lower       = round(lo, 4)
-        result.iqr_upper       = round(hi, 4)
-        result.outliers_iqr    = int(((s < lo) | (s > hi)).sum())
+    from app.engines import outliers as _outliers
+    bounds = _outliers.fences(s)
+    if bounds is not None:
+        # The report's one rule: Tukey's fences adjusted for skew.
+        result.iqr_lower       = round(bounds[0], 4)
+        result.iqr_upper       = round(bounds[1], 4)
+        result.outliers_iqr    = int(_outliers.mask(s, bounds=bounds).sum())
 
     if result.std and result.std > 0:
         z = np.abs((s - result.mean) / result.std)
@@ -791,8 +794,7 @@ def _generate_key_findings(report: "EDAReport") -> List[str]:
         top = sig_groups[0]
         findings.append(
             "'{}' differs between '{}' groups by more than chance would explain "
-            "(p={}).".format(top.numeric_col, top.group_col,
-                             "<0.001" if top.p_value < 0.001 else "{:.3f}".format(top.p_value))
+            "(p{}).".format(top.numeric_col, top.group_col, p_eq(top.p_value))
         )
 
     # VIF issues

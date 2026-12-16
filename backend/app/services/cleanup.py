@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 
 from app.config import config
 from app.services.dataset_store import store as dataset_store
+from app.services.wording import count
 
 logger = logging.getLogger(__name__)
 
@@ -76,9 +77,9 @@ def sweep_expired(ttl_days: int | None = None) -> CleanupResult:
 
     if result.total_deleted:
         logger.info(
-            f"Cleanup: removed {len(result.datasets_deleted)} dataset(s), "
-            f"{len(result.kbs_deleted)} knowledge base(s) older than "
-            f"{ttl} day(s)")
+            "Cleanup: removed %s and %s older than %s",
+            count(len(result.datasets_deleted), "dataset"),
+            count(len(result.kbs_deleted), "knowledge base"), count(ttl, "day"))
     if result.errors:
         logger.warning(f"Cleanup errors: {result.errors}")
     return result

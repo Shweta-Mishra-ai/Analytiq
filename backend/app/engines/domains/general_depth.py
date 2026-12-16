@@ -38,6 +38,8 @@ from app.services.stat_guards import MIN_N
 
 logger = logging.getLogger(__name__)
 
+from app.services.stat_guards import p_eq  # noqa: E402
+
 # A trend explaining less than this of the variance is a line through
 # scatter, however significant the slope.
 MIN_TREND_R2 = 0.10
@@ -105,8 +107,8 @@ def trend_over_time(df: pd.DataFrame, insights: List, findings: List,
         if fit.pvalue >= 0.05 or r2 < MIN_TREND_R2:
             findings.append(
                 "'{}' shows no trend over the period beyond ordinary variation "
-                "(R²={:.2f}, p={:.2g}, n={:,}).".format(
-                    target, r2, fit.pvalue, len(work)))
+                "(R²={:.2f}, p{}, n={:,}).".format(
+                    target, r2, p_eq(fit.pvalue), len(work)))
             return
 
         span_days = max((work[time_col].max() - work[time_col].min()).days, 1)
@@ -118,9 +120,9 @@ def trend_over_time(df: pd.DataFrame, insights: List, findings: List,
 
         findings.append(
             "'{}' is {} over the {:,}-day period covered: {:+,.1f} in total "
-            "({:+.1f}% against the opening level), R²={:.2f}, p={:.2g}, "
+            "({:+.1f}% against the opening level), R²={:.2f}, p{}, "
             "n={:,}.".format(target, direction, span_days, change, pct, r2,
-                             fit.pvalue, len(work)))
+                             p_eq(fit.pvalue), len(work)))
 
         if abs(pct) >= 10:
             severity = ("high" if change < 0 and abs(pct) >= 20
@@ -137,8 +139,8 @@ def trend_over_time(df: pd.DataFrame, insights: List, findings: List,
                       "is the next step.",
                 evidence="Least-squares fit over {:,} observations: R²={:.2f} "
                          "(the line explains {:.0f}% of the variation), "
-                         "p={:.2g}, slope {:+,.4g} per day.".format(
-                             len(work), r2, r2 * 100, fit.pvalue, per_day),
+                         "p{}, slope {:+,.4g} per day.".format(
+                             len(work), r2, r2 * 100, p_eq(fit.pvalue), per_day),
                 action="1. Split '{}' by your main segment column and refit  "
                        "2. Check whether the change is a step or a drift  "
                        "3. Compare against the same period last year if you "
@@ -186,12 +188,13 @@ def outlier_concentration(df: pd.DataFrame, insights: List, findings: List,
         if len(work) < MIN_N:
             return
 
-        q1, q3 = work[target].quantile(0.25), work[target].quantile(0.75)
-        iqr = q3 - q1
-        if iqr <= 0:
+        from app.engines import outliers as _outliers
+        from app.engines.chart_exporter import fmt
+        bounds = _outliers.fences(work[target], k=3.0)
+        if bounds is None:
             return
-        lo, hi = q1 - 3.0 * iqr, q3 + 3.0 * iqr
-        work = work.assign(_outlier=(work[target] < lo) | (work[target] > hi))
+        lo, hi = bounds
+        work = work.assign(_outlier=_outliers.mask(work[target], bounds=bounds))
         n_out = int(work["_outlier"].sum())
         if n_out < 5:
             return
@@ -231,8 +234,8 @@ def outlier_concentration(df: pd.DataFrame, insights: List, findings: List,
 
         findings.append(
             "Extreme values in '{}' concentrate in '{}': {:.1f}% of its {:,} "
-            "records against {:.1f}% overall (Fisher exact p={:.3g}).".format(
-                target, str(worst), worst_rate * 100, worst_n, overall * 100, p))
+            "records against {:.1f}% overall (Fisher exact p{}).".format(
+                target, str(worst), worst_rate * 100, worst_n, overall * 100, p_eq(p)))
         insights.append(build_insight(
             title="{:.0f}% of '{}' records are extreme values, against "
                   "{:.0f}% overall".format(worst_rate * 100, str(worst),
@@ -245,9 +248,9 @@ def outlier_concentration(df: pd.DataFrame, insights: List, findings: List,
                   "a different unit of measure, or a data-entry route that "
                   "differs for that group. Which of the three applies is not "
                   "in this data.",
-            evidence="Outliers defined as beyond 3×IQR ({:.4g} to {:.4g}). "
-                     "Fisher exact test of '{}' against the rest: "
-                     "p={:.3g}.".format(lo, hi, str(worst), p),
+            evidence="Extreme values: outside {} to {}, Tukey's 3×IQR fences with "
+                     "the long-tail side widened for skew. Fisher exact test of "
+                     "'{}' against the rest: p{}.".format(fmt(lo), fmt(hi), str(worst), p_eq(p)),
             action="1. Pull ten of the extreme '{}' records and read them  "
                    "2. Confirm the unit and the collection route match the "
                    "other groups  3. Exclude and re-run to see what the "

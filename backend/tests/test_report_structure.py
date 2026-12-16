@@ -229,7 +229,45 @@ def test_a_finance_report_does_not_cite_hr_bodies(small_df):
 def test_an_hr_report_does_not_cite_accounting_standards(small_df):
     text = _pdf_text(small_df, "hr", [_Insight("attrition")])
     assert "IFRS" not in text
-    assert "SHRM" in text or "Gallup" in text
+    # No figure on these pages was quoted from SHRM or Gallup (there is no
+    # attrition page), so neither is listed: a reference list naming bodies
+    # the report never used reads as borrowed authority.
+    assert "SHRM" not in text and "Gallup" not in text
+    flat = " ".join(text.split())
+    assert "No figure in this report comes from outside the dataset" in flat
+
+
+def test_an_hr_report_lists_the_outside_figures_it_quotes():
+    """With an attrition page, the report compares the rate with SHRM's
+    2022 average and prices leavers at Gallup's one-half to two times
+    salary: the appendix names both sources, Gallup with its address."""
+    import sys, os
+    sys.path.insert(0, os.path.dirname(__file__))
+    from conftest import _make_hr_df
+    from app.engines.data_profiler import profile_dataset
+    from app.engines.domains.hr import _run_attrition
+    from app.engines.pdf_builder import build_pdf
+    from app.engines.story_engine import generate_story
+
+    df = _make_hr_df()
+    story = generate_story(df)
+    pdf = build_pdf(
+        df=df,
+        config={"title": "Review", "subtitle": "", "client_name": "Acme",
+                "confidential": True, "theme_name": "", "logo_path": None},
+        profile=profile_dataset(df), cleaning_summary=None,
+        stats_report=None, bi_report=None, ml_report=None, chart_data=[],
+        executive_summary=story.executive_summary, findings=story.key_findings,
+        risks=story.business_risks, opportunities=story.opportunities,
+        recommendations=story.recommended_actions, top_insights=[],
+        attrition=_run_attrition(df), domain="hr",
+    )
+    text = " ".join("\n".join((p.extract_text() or "")
+                               for p in pypdf.PdfReader(io.BytesIO(pdf)).pages).split())
+    appendix = text[text.rfind("Figures this report takes from outside the dataset"):]
+    assert "SHRM" in appendix and "Gallup" in appendix
+    assert "gallup.com/workplace/247391" in appendix.replace(" ", "")
+    assert "No figure in this report comes from outside the dataset" not in text
 
 
 def test_the_references_say_what_they_are_worth(small_df):
@@ -238,6 +276,20 @@ def test_the_references_say_what_they_are_worth(small_df):
     text = _pdf_text(small_df, "hr", [_Insight("attrition")])
     assert "sector" in text.lower()
     assert "never a target" in text.lower() or "indicative" in text.lower()
+
+
+def test_a_high_finding_has_its_first_step_in_the_recommendations(small_df):
+    """A HIGH finding (107 lapsed customers, 15% of revenue) had its steps
+    on the findings page and no row in the recommendations table."""
+    hi = _Insight("ecommerce_rfm", title="Lapsed customers hold a fifth of revenue")
+    low = _Insight("general", title="Something minor")
+    low.severity, low.action = "info", "1. Note it  2. Move on"
+    text = " ".join(_pdf_text(small_df, "general", [hi, low]).split())
+    table = text[text.rfind("Recommendations"):]
+    assert "Do the first thing" in table
+    assert "Lapsed customers hold a fifth of revenue" in table
+    assert "Then the second" not in table            # the first step only
+    assert "Note it" not in table                    # LOW findings stay out
 
 
 def test_a_report_with_no_findings_says_so_rather_than_going_quiet(small_df):

@@ -170,6 +170,12 @@ def _scorecard_cards(df: pd.DataFrame, whole: pd.DataFrame = None):
             prior = ("{:.1f}%".format(m.prior * 100) if m.kind == "pct" else _compact(m.prior))
             months = sc.prior_period.split(" ")[0]
             card["sub"] = "vs {} prior {} months".format(prior, months)
+        if label in sc.sources:
+            # Which column the figure is computed from ("Revenue is the
+            # total of 'Sales'."), as the PDF's scorecard states it.
+            card["source"] = sc.sources[label]
+        if label in ("Profit", "Profit margin") and sc.profit_coverage < 0.98:
+            card["sub"] += " · recorded on {:.0f}% of rows".format(sc.profit_coverage * 100)
         cards.append(card)
         if len(cards) == 6:
             break

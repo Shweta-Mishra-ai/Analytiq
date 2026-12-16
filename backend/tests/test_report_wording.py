@@ -12,6 +12,7 @@ off the first and last week, and pages holding three lines of text.
 from __future__ import annotations
 
 import io
+import re
 
 import numpy as np
 import pandas as pd
@@ -139,15 +140,22 @@ def test_a_real_department_gap_is_reported_with_its_test():
     dept = [c for c in cards if c.get("topic") == "department"]
     assert dept, [c["title"] for c in cards]
     assert dept[0]["title"].startswith("'Sales' loses")
-    assert "Chi-square p=" in dept[0]["body"]
+    # The test is cited with its p-value, written p<0.001 when that small.
+    assert re.search(r"Chi-square p(=0\.\d+|<0\.001)", dept[0]["body"])
 
 
-def test_the_attrition_card_measures_from_the_top_of_the_band():
+def test_the_attrition_card_compares_with_the_published_shrm_averages():
+    """The card cited a "10-15% planning band" as SHRM's; SHRM's 2022
+    all-industry averages were 23% voluntary and 30% total turnover."""
     from app.engines.health_engine import build_full_insights
     df = _hr_with_gaps()
     rate = (df["attrition"] == "Yes").mean() * 100
-    card = next(c for c in build_full_insights(df, "hr") if c.get("topic") == "attrition")
-    assert "{:.1f} points above the top of the 10–15%".format(rate - 15) in card["body"]
+    cards = build_full_insights(df, "hr")
+    text = " ".join(c["title"] + " " + c["body"] for c in cards)
+    assert "planning band" not in text
+    assert "SHRM's 2022" in text
+    if rate > 30:
+        assert "{:.1f} points above the 30% average".format(rate - 30) in text
 
 
 def test_niche_cards_do_not_repeat_a_domain_topic():

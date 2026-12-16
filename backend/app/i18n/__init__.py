@@ -260,7 +260,9 @@ _STEP = re.compile(r"(?<=\S)\s+(?=\d{1,2}\.\s+[A-Z'\"])")
 _DONE_SPLIT = re.compile(r"(?<=[।.!?;])\s+")
 _ENTITY = re.compile(r"&\w+;|&#\d+;")
 _LIST = re.compile(r"\s*(?:,|·|;)\s*")
-_SENTENCE = re.compile(r"(?<=[.!?])\s+(?=[A-Za-z0-9'\"(])")
+# The next sentence may start with a word already in the report's language
+# (a month name localised when the sentence was built), so any letter counts.
+_SENTENCE = re.compile(r"(?<=[.!?])\s+(?=[^\W_]|['\"(])")
 
 
 def tr(text, **values) -> str:
@@ -394,12 +396,16 @@ def _core(text: str, cat: _Catalog) -> Optional[str]:
     parts = [p for p in _LIST.split(n) if p]
     if len(parts) > 1 and all(p in keep for p in parts):
         return _data_value(n)             # a list of the data's own names
+    # The report's own wording comes before the word-by-word data check: a
+    # column "Order Date" made every word "Date" look like data, and the
+    # cover's "Date" label stayed in English. A value that is the data's
+    # own was returned whole above.
+    if n in cat.exact:
+        return cat.exact[n]
     if keep and _only_data(n):
         # Only the data's own names and figures ("West: −22,448 (-39%)"):
         # nothing to translate.
         return _data_value(n)
-    if n in cat.exact:
-        return cat.exact[n]
     # A sentence template with real wording of its own ("Flags: {v1:t}.")
     # comes before splitting on the list separator: split first, the
     # sentence's own opening was matched as a list item by a short template
@@ -431,7 +437,9 @@ def _core(text: str, cat: _Catalog) -> Optional[str]:
 # Latin-script words a translation may keep: names and notation.
 _KEPT_WORDS = {"SQL", "Analytiq", "Unknown", "Gini", "Kruskal", "Wallis", "Mann",
                "Whitney", "Spearman", "Pearson", "Iglewicz", "Hoaglin", "COGS",
-               "RFM", "IQR", "ROC", "AUC", "MAE", "RMSE", "XGBoost", "True", "False"}
+               "RFM", "IQR", "ROC", "AUC", "MAE", "RMSE", "XGBoost", "True", "False",
+               # Names of sources, kept as they publish themselves.
+               "SHRM", "Baymard", "BLS", "NRF"}
 
 
 def _check_value(out: str, source: str) -> None:
@@ -439,7 +447,9 @@ def _check_value(out: str, source: str) -> None:
     placeholder matches any text, so "{v4}" could take "16.4M over Dec 2009
     to Dec 2011" whole and the sentence came out half English with nothing
     recorded. The data's own names and values are allowed."""
-    words = [w for w in re.findall(r"[A-Za-z]{3,}", _ENTITY.sub("", out))
+    # A web address is a reference, not English prose: the Gallup source
+    # line is cited by its URL, whose path is words.
+    words = [w for w in re.findall(r"[A-Za-z]{3,}", _URL.sub("", _ENTITY.sub("", out)))
              if w not in _KEPT_WORDS]
     if not words or _only_data(" ".join(words)):
         return
@@ -447,6 +457,7 @@ def _check_value(out: str, source: str) -> None:
 
 
 _QUOTED = re.compile(r"'([^']+)'")
+_URL = re.compile(r"https?://\S+")
 _ITEMS = re.compile(r"(\s+·\s+)")
 
 
@@ -484,7 +495,11 @@ def _only_data(text: str) -> bool:
         _DATA_WORDS.clear()
         words = _DATA_WORDS[keep] = frozenset(
             w for p in keep for w in re.findall(r"[A-Za-z]+", p))
-    return all(w in words for w in re.findall(r"[A-Za-z]+", text))
+    # Single letters beside real words are notation ("n=291"): the department
+    # list "Support 21% (n=291) · HR 9% (n=115)" stayed a miss. A letter on
+    # its own is a value with its own entry (the grade "A").
+    found = re.findall(r"[A-Za-z]{2,}", text) or re.findall(r"[A-Za-z]+", text)
+    return all(w in words for w in found)
 
 
 def _data_value(value: str) -> str:

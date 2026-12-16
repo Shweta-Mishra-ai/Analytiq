@@ -32,6 +32,8 @@ import re
 from dataclasses import dataclass
 from typing import List
 
+from app.services.wording import agree, count
+
 logger = logging.getLogger(__name__)
 
 _HAS_NUMBER = re.compile(r"\d")
@@ -160,8 +162,9 @@ def withheld_note(result: GuardResult) -> str:
     if not result.dropped:
         return ""
     reasons = sorted(set(result.drop_reasons))
+    n = len(result.dropped)
     return (
-        "{} candidate finding(s) were produced by the analysis and withheld "
-        "from this report because they did not meet the evidence standard "
-        "applied throughout it ({}).".format(
-            len(result.dropped), "; ".join(reasons)))
+        "{} {} produced by the analysis and withheld from this report because "
+        "{} not meet the evidence standard applied throughout it ({}).".format(
+            count(n, "candidate finding"), agree(n, "was", "were"),
+            agree(n, "it did", "they did"), "; ".join(reasons)))

@@ -203,4 +203,6 @@ export interface Kpi {
   delta_unit?: '%' | 'pp'
   /** Whether the change is good news; null when it is too small to call. */
   delta_good?: boolean | null
+  /** Which column the figure is computed from ("Revenue is the total of 'Sales'."). */
+  source?: string
 }

@@ -12,6 +12,7 @@ import pandas as pd
 
 from app.engines.domains.base import Insight, build_insight, col_stats, correlations
 from app.engines.domains.general_depth import run_general_depth
+from app.services.stat_guards import p_eq
 
 logger = logging.getLogger(__name__)
 
@@ -59,13 +60,14 @@ def _insights_general(df: pd.DataFrame, stats: Dict, corrs: List) -> Dict:
             insights.append(build_insight(
                 title="'{}' has a long tail: {:.0f}% of values are far from the "
                       "typical one".format(col, out_pct),
-                problem="{:.0f}% of '{}' values fall outside 1.5 times the "
-                        "interquartile range; the median is {}, the range {} to "
+                problem="{:.0f}% of '{}' values lie outside Tukey's fences "
+                        "adjusted for skew; the median is {}, the range {} to "
                         "{}.".format(out_pct, col, _num(median),
                                      _num(st.get("min", 0)), _num(st.get("max", 0))),
                 cause="At this share the values are mostly the shape of the data, "
                       "not entry errors, though the most extreme few may be",
-                evidence="IQR method: {:.0f}% beyond the fences.".format(out_pct),
+                evidence="{:.0f}% beyond Tukey's fences adjusted for skew (medcouple).".format(
+                    out_pct),
                 action="Check the most extreme records by hand; report the median "
                        "beside the mean and split any analysis of '{}' into typical "
                        "and large values.".format(col),
@@ -81,14 +83,13 @@ def _insights_general(df: pd.DataFrame, stats: Dict, corrs: List) -> Dict:
 
     for corr in corrs[:3]:
         if corr.get("strength") in ("strong", "moderate"):
-            # correlations() computes the real p-value — report it instead of
-            # asserting "statistically significant" unconditionally.
-            p = corr.get("p")
+            # correlations() decides significance on the p adjusted for every
+            # pair it tested; that is the p to quote.
+            q = corr.get("q", corr.get("p"))
             if corr.get("significant"):
-                sig_txt = "p<0.001" if (p is not None and p < 0.001) else \
-                          ("p={:.3f}".format(p) if p is not None else "significant")
+                sig_txt = "adjusted p" + p_eq(q) if q is not None else "significant"
             else:
-                sig_txt = "not significant (p={:.2f})".format(p) if p is not None \
+                sig_txt = "not significant (adjusted p{})".format(p_eq(q)) if q is not None \
                           else "significance unknown"
             findings.append(
                 "{} {} relationship: '{}' and '{}' (r={:.2f}, {})".format(
@@ -387,7 +388,7 @@ def _best_segment_difference(df: pd.DataFrame, num_cols) -> dict | None:
             continue
         cand = {
             "cat": cat, "num": num, "h": h,
-            "ptxt": "p<0.001" if q < 0.001 else "p={:.3f}".format(q),
+            "ptxt": "p" + p_eq(q),
             "m": len(tested),
             "k": k, "n": len(sub),
             "lo_seg": str(med.index[0])[:30], "hi_seg": str(med.index[-1])[:30],

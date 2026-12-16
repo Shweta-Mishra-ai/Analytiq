@@ -37,7 +37,8 @@ def test_utf8_and_bom_files_load_without_an_encoding_warning():
 def test_skipped_malformed_lines_are_counted_for_the_user():
     r = _load("ragged.csv", b"a,b\n1,2\n3,4,5,6\n7,8\n9,10,11\n12,13\n")
     assert len(r.df) == 3
-    assert any("2 line(s)" in w and "skipped" in w for w in r.warnings)
+    assert any("2 lines had the wrong number of fields and were skipped — those "
+               "rows are not in the dataset." in w for w in r.warnings), r.warnings
 
 
 def test_day_first_dates_are_parsed_as_dates():

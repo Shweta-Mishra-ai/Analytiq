@@ -35,6 +35,7 @@ import pandas as pd
 
 from app.engines.domains.base import is_id_column
 from app.services.dtypes import is_text_dtype, text_columns
+from app.services.wording import agree, count
 
 logger = logging.getLogger(__name__)
 
@@ -247,7 +248,8 @@ def _check_duplicates(df: pd.DataFrame, issues: List[ReadinessIssue]) -> None:
         col, repeats = found
         issues.append(ReadinessIssue(
             column=col,
-            issue=f"identifier repeats for {repeats:,} row(s)",
+            issue="{} an identifier".format(
+                count(repeats, "row") + " " + agree(repeats, "repeats", "repeat")),
             consequence=(
                 "One entity appears more than once, so it is counted "
                 "more than once in every total. Exact-duplicate "
@@ -280,11 +282,16 @@ def _check_shape(df: pd.DataFrame, issues: List[ReadinessIssue]) -> None:
     if constant:
         issues.append(ReadinessIssue(
             column=", ".join(constant[:6]),
-            issue=f"{len(constant)} column(s) hold a single value",
+            issue="{} {} a single value".format(
+                count(len(constant), "column"), agree(len(constant), "holds", "hold")),
             consequence=(
+                "It cannot explain any difference and will appear in tables "
+                "as though it might." if len(constant) == 1 else
                 "They cannot explain any difference and will appear in "
                 "tables as though they might."),
-            fix="Drop them, or confirm the extract was filtered as intended.",
+            fix=("Drop it, or confirm the extract was filtered as intended."
+                 if len(constant) == 1 else
+                 "Drop them, or confirm the extract was filtered as intended."),
             blocking=False))
 
     numeric = df.select_dtypes(include="number").columns
@@ -363,19 +370,21 @@ def _summarise(report: ReadinessReport) -> str:
             "{:.1f}% of cells populated.".format(
                 report.rows, report.columns, report.observed_pct))
         if report.advisories:
-            base += (" {} point(s) are worth tidying but do not affect the "
-                     "validity of the analysis.".format(len(report.advisories)))
+            n = len(report.advisories)
+            base += " {} {} worth tidying but {} not affect the validity of the " \
+                    "analysis.".format(count(n, "point"), agree(n, "is", "are"),
+                                       agree(n, "does", "do"))
     else:
         first = report.blockers[0]
         base = (
-            "This dataset is not ready to analyse. {} issue(s) would make the "
+            "This dataset is not ready to analyse. {} would make the "
             "output wrong rather than merely untidy — starting with '{}': {}"
-            .format(n_block, first.column, first.issue))
+            .format(count(n_block, "issue"), first.column, first.issue))
     if report.personal_data_columns:
         base += (" It contains personal data in {}: {}. Confirm the client "
                  "has agreed to it being processed and remove it from "
                  "anything shared.".format(
-                     "{} column(s)".format(len(report.personal_data_columns)),
+                     count(len(report.personal_data_columns), "column"),
                      ", ".join(report.personal_data_columns[:5])))
     return base
 

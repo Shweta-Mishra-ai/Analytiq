@@ -113,7 +113,9 @@ def test_the_catalog_is_consistent():
     few names kept on purpose."""
     cat = i18n.catalog("hi")
     allowed = {"SQL", "Analytiq", "Unknown", "revenue", "cost", "profit", "budget",
-               "actual", "period", "category"}
+               "actual", "period", "category",
+               # sources, named as they publish themselves
+               "SHRM", "Baymard", "BLS", "NRF"}
     for en, hi in cat.exact.items():
         words = set(re.findall(r"[A-Za-z]{2,}", hi)) - allowed
         assert not words, (en, hi)
@@ -180,3 +182,90 @@ def test_english_carried_through_a_placeholder_is_recorded():
         i18n.clear_misses()
         i18n.tr("Exit rate by department: 12%.")
         assert not i18n.misses()
+
+
+def _messy_frame() -> pd.DataFrame:
+    """A frame that sends the cleaner down every branch it has."""
+    rng = np.random.default_rng(4)
+    n = 400
+    df = pd.DataFrame({
+        "order_id": [f"A{i}" for i in range(n)],
+        "order_date": pd.date_range("2024-01-01", periods=n, freq="D").astype(str),
+        "region": rng.choice(["East", "West", " east", "west "], n),
+        "amount": rng.gamma(2, 100, n).round(2),
+        "age": rng.integers(20, 60, n).astype(float),
+        "segment": rng.choice(["Retail", "Corporate"], n),
+        "active": rng.choice(["yes", "no"], n),
+        "constant": "same",
+        "blank": pd.Series([None] * n, dtype=object),
+        "sparse": np.nan,
+        "mostly_one": pd.Series([None] * n, dtype=object),
+    })
+    df.loc[rng.choice(n, 40, replace=False), "amount"] = np.nan
+    df.loc[rng.choice(n, 30, replace=False), "age"] = np.nan
+    df.loc[rng.choice(n, 25, replace=False), "segment"] = np.nan
+    df.loc[rng.choice(n, 10, replace=False), "order_date"] = np.nan
+    df.loc[rng.choice(n, 8, replace=False), "order_id"] = np.nan
+    df.loc[:5, "sparse"] = 1.0
+    df.loc[:200, "mostly_one"] = "x"
+    df.loc[[1, 2, 3], "order_id"] = "A1"
+    df.loc[7, "amount"] = 1e7
+    return pd.concat([df, df.iloc[:12]], ignore_index=True)
+
+
+def test_every_data_preparation_line_is_translated():
+    """The data-preparation log is printed in the report. Phrases added to
+    the cleaner without a catalog entry ("merged into the most frequent
+    spelling", the repeated-identifier note) came out in English."""
+    from app.engines.data_cleaner import auto_clean
+    df = _messy_frame()
+    _, report = auto_clean(df)
+    kinds = {a.issue.split()[1] if a.issue[:1].isdigit() else a.issue for a in report.actions}
+    assert len(report.actions) >= 12, kinds          # the frame reached the branches
+    i18n.clear_misses()
+    with i18n.use_language("hi", protected=i18n.protected_from(df)):
+        for a in report.actions:
+            for text in (a.column, a.issue, a.action):
+                i18n.tr(str(text))
+    assert i18n.misses() == {}
+
+
+def test_a_report_label_is_translated_even_when_a_column_uses_the_word():
+    """"Order Date" made the word "Date" look like the data's own, and the
+    cover's "Date" label stayed in English."""
+    df = pd.DataFrame({"Order Date": ["2024-01-01"], "Sales": [1.0]})
+    with i18n.use_language("hi", **i18n.data_context(df)):
+        assert i18n.tr("Date") == "तिथि"
+    # A value that is the data's own is still printed as it is.
+    df = pd.DataFrame({"kind": ["Date", "Other"], "Sales": [1.0, 2.0]})
+    with i18n.use_language("hi", **i18n.data_context(df)):
+        assert i18n.tr("Date") == "Date"
+
+
+def test_a_name_with_an_initial_is_kept_whole_in_the_basis_of_preparation(client):
+    """The basis paragraph was translated sentence by sentence after the
+    fact, so "Prepared by S. Mishra, who …" was cut at the initial and came
+    out half in English."""
+    ds = _upload(client, _hindi_df())
+    i18n.clear_misses()
+    r = client.post(f"/api/reports/{ds}/pdf",
+                    json={"language": "hi", "prepared_by": "S. K. Mishra",
+                          "client_name": "Dr. Rao & Co."})
+    assert r.status_code == 200, r.text
+    text = " ".join(_text(r.content).split())
+    assert "S. K. Mishra" in text and "Dr. Rao & Co." in text
+    # Only the two names are in Latin letters; no report wording is.
+    assert _latin_words(text) <= {"S", "K", "Mishra", "Dr", "Rao", "Co"}, _latin_words(text)
+    assert i18n.misses() == {}
+
+
+def test_an_agency_name_with_initials_is_kept_whole_in_the_health_report(client):
+    ds = _upload(client, _hindi_df())
+    i18n.clear_misses()
+    r = client.post(f"/api/reports/{ds}/health-pdf",
+                    json={"language": "hi", "agency_name": "Dr. S. Rao Clinic"})
+    assert r.status_code == 200, r.text
+    text = " ".join(_text(r.content).split())
+    assert "Dr. S. Rao Clinic" in text
+    assert _latin_words(text) <= {"Dr", "S", "Rao", "Clinic"}, _latin_words(text)
+    assert i18n.misses() == {}

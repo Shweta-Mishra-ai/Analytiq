@@ -94,9 +94,13 @@ def test_near_perfect_correlation_is_never_reported():
     export column, "actual" copied from "revenue"). Presenting it as a
     discovered relationship tells a client nothing and signals the
     analysis is mechanical."""
+    # Shaped like base.correlations() output: both pairs significant, so
+    # only the near-perfect r can be what excludes the first.
     corrs = [
-        {"col_a": "revenue", "col_b": "actual", "r": 1.0, "strength": "strong"},
-        {"col_a": "spend", "col_b": "signups", "r": 0.74, "strength": "strong"},
+        {"col_a": "revenue", "col_b": "actual", "r": 1.0, "strength": "strong",
+         "significant": True},
+        {"col_a": "spend", "col_b": "signups", "r": 0.74, "strength": "strong",
+         "significant": True},
     ]
     picked = _first_meaningful_corr(corrs)
     assert picked is not None
@@ -104,7 +108,14 @@ def test_near_perfect_correlation_is_never_reported():
 
 
 def test_negative_near_perfect_correlation_also_excluded():
-    corrs = [{"col_a": "a", "col_b": "b", "r": -0.995, "strength": "strong"}]
+    corrs = [{"col_a": "a", "col_b": "b", "r": -0.995, "strength": "strong",
+              "significant": True}]
+    assert _first_meaningful_corr(corrs) is None
+
+
+def test_a_strong_correlation_that_could_be_chance_is_not_reported():
+    corrs = [{"col_a": "spend", "col_b": "signups", "r": 0.74, "strength": "strong",
+              "significant": False}]
     assert _first_meaningful_corr(corrs) is None
 
 

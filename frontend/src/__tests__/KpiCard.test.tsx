@@ -30,6 +30,11 @@ describe('KpiCard', () => {
     expect(screen.getByTitle('Change on the prior period')).toHaveTextContent('+2.0 pp')
   })
 
+  it('says which column the figure comes from on hover', () => {
+    render(<KpiCard kpi={kpi({ value: 10, source: "Revenue is the total of 'Sales'." })} />)
+    expect(screen.getByText('Revenue')).toHaveAttribute('title', "Revenue is the total of 'Sales'.")
+  })
+
   it('shows no change badge without a comparison', () => {
     render(<KpiCard kpi={kpi({ value: 10 })} />)
     expect(screen.queryByTitle('Change on the prior period')).toBeNull()

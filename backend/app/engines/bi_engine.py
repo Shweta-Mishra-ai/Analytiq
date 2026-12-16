@@ -18,6 +18,8 @@ from app.services.stat_guards import apply_fdr, chi2_association
 logger = logging.getLogger(__name__)
 
 
+from app.services.stat_guards import p_eq  # noqa: E402
+
 # ══════════════════════════════════════════════════════════
 #  DATA CLASSES
 # ══════════════════════════════════════════════════════════
@@ -121,6 +123,10 @@ class BIReport:
     pareto:          List[ParetoResult]      = field(default_factory=list)
     segments:        List[SegmentHealth]     = field(default_factory=list)
     key_insights:    List[str]               = field(default_factory=list)
+    # What each key insight comes from ("pareto", "root_cause", "cohort",
+    # "segment"), so a page that already lists the cohorts does not repeat
+    # them as observations.
+    key_insight_kinds: List[str]             = field(default_factory=list)
     executive_brief: str                     = ""
 
 
@@ -220,12 +226,14 @@ def analyze_root_cause(
 
     # Numeric features — compare means
     from app.engines.domains.base import is_id_column
-    from app.engines.story_engine import _is_tautological_pair
+    from app.engines.story_engine import _is_accounting_pair, _is_tautological_pair
     # A column the target is computed from is not a cause of it: "low
-    # revenue lines have a lower quantity" is the definition of revenue.
+    # revenue lines have a lower quantity" is the definition of revenue,
+    # and "low sales lines have less profit" is the definition of profit.
     num_cols = [c for c in df.select_dtypes(include="number").columns
                 if c != target_col and not is_id_column(c, df[c])
-                and not _is_tautological_pair(str(c), str(target_col))]
+                and not _is_tautological_pair(str(c), str(target_col))
+                and not _is_accounting_pair(str(c), str(target_col))]
     for col in num_cols[:15]:
         try:
             low_vals  = low_df[col].dropna()
@@ -257,8 +265,8 @@ def analyze_root_cause(
                 from app.engines.chart_exporter import fmt as _fmt
                 detail = (
                     "'{}' averages {} there against {} for the rest, {:.0f}% {} "
-                    "(p={})".format(col, _fmt(low_mean), _fmt(high_mean), diff_pct,
-                                     low_vs_rest, "<0.001" if p < 0.001 else "{:.3f}".format(p))
+                    "(p{})".format(col, _fmt(low_mean), _fmt(high_mean), diff_pct,
+                                    low_vs_rest, p_eq(p))
                 )
                 drivers.append({
                     "factor":    col,
@@ -312,9 +320,9 @@ def analyze_root_cause(
             detail = (
                 "In " + short + ", '{}' = '{}' in {:.0f}% of cases "
                 "vs {:.0f}% in the rest "
-                "(chi-square p={:.4f}, Cramér's V={:.2f} — {} association, "
+                "(chi-square p{}, Cramér's V={:.2f} — {} association, "
                 "n={:,})".format(
-                    col, worst_cat, low_pct_cat, high_pct_cat, p,
+                    col, worst_cat, low_pct_cat, high_pct_cat, p_eq(p),
                     assoc["cramers_v"], assoc["effect_label"], assoc["n"])
             )
             drivers.append({
@@ -470,11 +478,11 @@ def analyze_scenario(
         "If {} {} by {:.0f}% (from an average of {:.2f} to {:.2f}), the "
         "historical relationship in this dataset projects {} would move "
         "from {:.2f} to {:.2f} ({:+.1f}%). This relationship explains "
-        "{:.0f}% of the variance in {} (R\u00b2={:.2f}, p={:.4f}).".format(
+        "{:.0f}% of the variance in {} (R\u00b2={:.2f}, p{}).".format(
             driver_col, direction, abs(change_pct), driver_mean,
             driver_mean + driver_delta, target_col, target_mean,
             projected_target, projected_change_pct,
-            r_squared * 100, target_col, r_squared, p_value)
+            r_squared * 100, target_col, r_squared, p_eq(p_value))
     )
     if not reliable:
         interpretation += (
@@ -574,8 +582,10 @@ def analyze_cohort(
         is_normal = p_norm > 0.05
 
         if is_normal and len(groups) == 2:
-            stat, p_val  = scipy_stats.ttest_ind(*groups)
-            test_used    = "Independent t-test"
+            # Welch's: the groups' variances are not assumed equal, as the
+            # report's method appendix states.
+            stat, p_val  = scipy_stats.ttest_ind(*groups, equal_var=False)
+            test_used    = "Welch's t-test"
         elif is_normal:
             stat, p_val  = scipy_stats.f_oneway(*groups)
             test_used    = "One-Way ANOVA"
@@ -609,13 +619,29 @@ def _describe_cohort(r: CohortResult, n_groups: int, adjusted: bool = False) -> 
     if not r.cohorts:
         return
     hi, lo = r.cohorts[0], r.cohorts[-1]
-    p_txt = "<0.001" if r.p_value < 0.001 else "{:.2f}".format(r.p_value)
-    if r.is_significant:
+    p_txt = p_eq(r.p_value)
+    # Past double, a gap reads as a multiple: "15.8 times as high", not
+    # "a 1484% gap".
+    times = (hi["mean"] / lo["mean"]
+             if r.gap_pct >= 100 and lo["mean"] > 0 and hi["mean"] > 0 else None)
+    if r.is_significant and times is not None:
+        tpl = ("Average '{}' is highest in '{}' ({}) and lowest in '{}' ({}) — {:.1f} "
+               "times as high, across {} groups; larger than chance (adjusted p{})."
+               if adjusted else
+               "Average '{}' is highest in '{}' ({}) and lowest in '{}' ({}) — {:.1f} "
+               "times as high, across {} groups; larger than chance (p{}).")
+        r.interpretation = tpl.format(
+            r.metric_col, r.best_cohort, fmt(hi["mean"]), r.worst_cohort,
+            fmt(lo["mean"]), times, n_groups, p_txt)
+        r.recommendations = [
+            "Compare '{}' with '{}' on what else differs between them before deciding "
+            "which end is the one to copy.".format(r.best_cohort, r.worst_cohort)]
+    elif r.is_significant:
         tpl = ("Average '{}' is highest in '{}' ({}) and lowest in '{}' ({}) — a {:.0f}% "
-               "gap across {} groups that is larger than chance (adjusted p={})."
+               "gap across {} groups that is larger than chance (adjusted p{})."
                if adjusted else
                "Average '{}' is highest in '{}' ({}) and lowest in '{}' ({}) — a {:.0f}% "
-               "gap across {} groups that is larger than chance (p={}).")
+               "gap across {} groups that is larger than chance (p{}).")
         r.interpretation = tpl.format(
             r.metric_col, r.best_cohort, fmt(hi["mean"]), r.worst_cohort,
             fmt(lo["mean"]), r.gap_pct, n_groups, p_txt)
@@ -624,10 +650,10 @@ def _describe_cohort(r: CohortResult, n_groups: int, adjusted: bool = False) -> 
             "which end is the one to copy.".format(r.best_cohort, r.worst_cohort)]
     else:
         tpl = ("Average '{}' ranges from {} in '{}' to {} in '{}' across {} groups, a "
-               "{:.0f}% gap that chance alone could produce (adjusted p={})."
+               "{:.0f}% gap that chance alone could produce (adjusted p{})."
                if adjusted else
                "Average '{}' ranges from {} in '{}' to {} in '{}' across {} groups, a "
-               "{:.0f}% gap that chance alone could produce (p={}).")
+               "{:.0f}% gap that chance alone could produce (p{}).")
         r.interpretation = tpl.format(
             r.metric_col, fmt(lo["mean"]), r.worst_cohort,
             fmt(hi["mean"]), r.best_cohort, n_groups, r.gap_pct, p_txt)
@@ -828,6 +854,7 @@ def _generate_key_insights(
     report: BIReport, df: pd.DataFrame
 ) -> Tuple[List[str], str]:
     insights = []
+    kinds: List[str] = []
 
     # Pareto insights
     for p in report.pareto:
@@ -843,17 +870,33 @@ def _generate_key_insights(
                     p.value_col, p.group_col, _top_groups_phrase(p),
                     "s" if p.top_20_pct_groups == 1 else "", p.top_groups_share)
             )
+        kinds.append("pareto")
 
-    # Root cause insights
+    # Root cause insights: both figures and the direction. "(272% from
+    # the rest)" gave neither which side was higher nor of what, and a
+    # categorical driver's gap is in points, not per cent.
+    from app.engines.chart_exporter import fmt_pair
     for rc in report.root_causes:
-        if rc.drivers:
-            top = rc.drivers[0]
+        if not rc.drivers:
+            continue
+        top = rc.drivers[0]
+        if top.get("dtype") == "numeric":
+            low, rest = top["low_mean"], top["high_mean"]
+            if low > 0 and rest > 0 and low / rest >= 2:
+                rel = "{:.1f} times as high".format(low / rest)
+            else:
+                rel = "{:.0f}% {}".format(top["diff_pct"], "higher" if low > rest else "lower")
+            shown_low, shown_rest = fmt_pair(low, rest)
             insights.append(
-                "For {}, the strongest difference is in '{}'{}.".format(
-                    rc.group_label, rc.top_driver,
-                    " ({:.0f}% from the rest)".format(top["diff_pct"])
-                    if top.get("diff_pct") else "")
-            )
+                "For {}, '{}' differs most: it averages {} there against {} for the rest "
+                "({}).".format(rc.group_label, top["factor"], shown_low, shown_rest, rel))
+        else:
+            insights.append(
+                "For {}, '{}' differs most: '{}' makes up {:.0f}% of that group against "
+                "{:.0f}% of the rest.".format(rc.group_label, top["factor"],
+                                              top.get("key_category", ""),
+                                              top.get("low_pct", 0), top.get("high_pct", 0)))
+        kinds.append("root_cause")
 
     # Cohort insights
     sig_cohorts = [c for c in report.cohorts if c.is_significant]
@@ -862,17 +905,23 @@ def _generate_key_insights(
         # Highest and lowest, not best and worst: for cost or delay the
         # highest group is the weaker one. Between product groups the gap
         # is mostly price mix.
+        lo_m = c.cohorts[-1]["mean"] if c.cohorts else 0
+        hi_m = c.cohorts[0]["mean"] if c.cohorts else 0
+        apart = ("{:.1f} times as high".format(hi_m / lo_m)
+                 if c.gap_pct >= 100 and lo_m > 0 and hi_m > 0
+                 else "{:.0f}% apart".format(c.gap_pct))
         if _is_product_mix(c.cohort_col):
             insights.append(
-                "Average '{}' is highest in '{}' and lowest in '{}' ({:.0f}% apart) "
+                "Average '{}' is highest in '{}' and lowest in '{}' ({}) "
                 "across '{}'; between product groups this mostly reflects what each "
                 "sells for.".format(c.metric_col, c.best_cohort, c.worst_cohort,
-                                    c.gap_pct, c.cohort_col))
+                                    apart, c.cohort_col))
         else:
             insights.append(
-                "Average '{}' is highest in '{}' and lowest in '{}' ({:.0f}% apart) "
+                "Average '{}' is highest in '{}' and lowest in '{}' ({}) "
                 "across '{}', a gap larger than chance.".format(
-                    c.metric_col, c.best_cohort, c.worst_cohort, c.gap_pct, c.cohort_col))
+                    c.metric_col, c.best_cohort, c.worst_cohort, apart, c.cohort_col))
+        kinds.append("cohort")
 
     # Segment health insights
     # Only name a best and worst segment when they are meaningfully apart:
@@ -887,7 +936,9 @@ def _generate_key_insights(
                 best.segment_name, best.health_score,
                 worst.segment_name, worst.health_score)
         )
+        kinds.append("segment")
 
+    report.key_insight_kinds = kinds
     # Executive brief
     brief = ""
     if insights:

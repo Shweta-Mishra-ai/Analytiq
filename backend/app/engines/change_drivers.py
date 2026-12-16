@@ -327,18 +327,27 @@ def explain_periods(data: pd.DataFrame, measure: str, cur, pri, period: str,
     return out
 
 
-def _money(v: float) -> str:
-    from app.engines.chart_exporter import fmt
-    return ("+" if v > 0 else "−" if v < 0 else "") + fmt(abs(v))
+def _money(v: float, ref: float = 0.0) -> str:
+    """A signed amount; with `ref`, on the scale of the largest figure of
+    its list, so one line does not read "-1.0M · -544,604"."""
+    from app.engines.chart_exporter import fmt_scaled
+    return ("+" if v > 0 else "−" if v < 0 else "") + fmt_scaled(abs(v), ref or abs(v))
 
 
-def _item(c: Contribution) -> str:
+def _item(c: Contribution, ref: float = 0.0) -> str:
     pct = c.pct
     if c.prior == 0:
-        return "{}: {} (new)".format(c.segment, _money(c.delta))
+        return "{}: {} (new)".format(c.segment, _money(c.delta, ref))
     if c.current == 0:
-        return "{}: {} (none this period)".format(c.segment, _money(c.delta))
-    return "{}: {} ({:+.0f}%)".format(c.segment, _money(c.delta), pct)
+        return "{}: {} (none this period)".format(c.segment, _money(c.delta, ref))
+    # The same minus sign as the amount beside it: "−1.9M (-33%)" mixed two.
+    share = "{:+.0f}%".format(pct).replace("-", "−")
+    return "{}: {} ({})".format(c.segment, _money(c.delta, ref), share)
+
+
+def _items(cs) -> str:
+    ref = max((abs(c.delta) for c in cs), default=0.0)
+    return " · ".join(_item(c, ref) for c in cs)
 
 
 def _sentences(e: ChangeExplanation) -> List[str]:
@@ -358,15 +367,15 @@ def _sentences(e: ChangeExplanation) -> List[str]:
         same = [c for c in e.where.contributions if (c.delta > 0) == up][:3]
         other = [c for c in e.where.contributions if (c.delta > 0) != up and c.delta][:2]
         if same:
-            line = "By '{}': {}".format(e.where.column, " · ".join(_item(c) for c in same))
+            line = "By '{}': {}".format(e.where.column, _items(same))
             if other:
                 line += "; {} the other way: {}".format(
-                    "offset" if len(other) > 1 else "offset", " · ".join(_item(c) for c in other))
+                    "offset" if len(other) > 1 else "offset", _items(other))
             s.append(line + ". '{}' carries {:.0f}% of all the movement across '{}'.".format(
                 same[0].segment, same[0].share * 100, e.where.column))
     if e.within and e.within.contributions:
         same = [c for c in e.within.contributions if (c.delta > 0) == up][:2]
         if same:
             s.append("Within '{}', by '{}': {}.".format(
-                e.within_segment, e.within.column, " · ".join(_item(c) for c in same)))
+                e.within_segment, e.within.column, _items(same)))
     return s

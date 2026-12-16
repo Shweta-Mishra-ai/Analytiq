@@ -33,16 +33,25 @@ class BenchmarkRange(NamedTuple):
     # first question anyone senior asks is "says who?", and "industry
     # standard" is not an answer.
     source: str = "General industry commentary"
+    # True only for a range checked against the named publication (figures,
+    # year and source). Only these appear in a report's "Published ranges"
+    # table: a range attributed to an organisation whose own figures differ
+    # discredits the whole report. The rest are general guidance.
+    published: bool = False
 
 
 # ══════════════════════════════════════════════════════════
 #  HR & PEOPLE ANALYTICS
 # ══════════════════════════════════════════════════════════
 HR_BENCHMARKS = {
-    "attrition_rate": BenchmarkRange(10, 15, "%",
-        "Annual voluntary attrition — varies widely by sector (retail/hospitality "
-        "often 20-30%+, tech/professional services often single digits to mid-teens)",
-        "SHRM, State of the Workplace / annual turnover reporting"),
+    # Checked Dec 2026: SHRM's 2022 Human Capital Benchmarking put average
+    # annual turnover at 30% (23% voluntary, 11% involuntary), US, all
+    # industries. The 10-15% range this cited as SHRM's matched no current
+    # SHRM figure (15% was its 2011-12 all-industry average).
+    "attrition_rate": BenchmarkRange(23, 30, "%",
+        "Average annual turnover across US industries in 2022: 23% voluntary, 30% in "
+        "all; rates differ widely by sector",
+        "SHRM Benchmarking: Human Capital Report, 2022", published=True),
     "satisfaction_score": BenchmarkRange(3.5, 4.2, "/5",
         "Typical employee-satisfaction survey range on a 5-point scale",
         "Common survey-instrument convention (5-point Likert)"),
@@ -52,9 +61,13 @@ HR_BENCHMARKS = {
     "time_to_fill_days": BenchmarkRange(30, 45, "days",
         "Average time to fill an open role — varies heavily by role seniority/specialization",
         "SHRM talent-acquisition benchmarking"),
-    "absenteeism_rate": BenchmarkRange(1.5, 3.0, "%",
-        "Unplanned absence as a share of scheduled work days",
-        "US Bureau of Labor Statistics absence-rate series"),
+    # Checked Dec 2026: BLS CPS 2025 annual averages, table 47: 3.2% of
+    # full-time wage and salary workers absent; 2.5% to 4.1% by occupation.
+    "absenteeism_rate": BenchmarkRange(2.5, 4.1, "%",
+        "Share of full-time workers absent in a week: 3.2% overall in 2025, 2.5% to "
+        "4.1% across occupation groups",
+        "US Bureau of Labor Statistics, Current Population Survey 2025, table 47",
+        published=True),
     "training_hours_per_employee": BenchmarkRange(20, 40, "hrs/year",
         "Annual training investment per employee",
         "ATD State of the Industry"),
@@ -124,16 +137,24 @@ ECOMMERCE_BENCHMARKS = {
         "Visitors-to-purchase conversion — widely-cited overall web averages, "
         "varies a lot by category and traffic source",
         "Published e-commerce conversion studies"),
-    "cart_abandonment": BenchmarkRange(60, 80, "%",
-        "Share of carts started but not completed — commonly-cited range across studies",
-        "Baymard Institute cart-abandonment meta-study"),
+    # Checked Dec 2026: Baymard's average of 50 studies is 70.22% (list
+    # updated Sep 2025); individual studies run from about 55% to 84%.
+    "cart_abandonment": BenchmarkRange(55, 84, "%",
+        "Share of carts started but not completed: 70.22% on average across 50 "
+        "published studies, which range from about 55% to 84%",
+        "Baymard Institute, cart abandonment rate list (updated Sep 2025)",
+        published=True),
     "avg_order_value_growth": BenchmarkRange(3, 10, "% YoY",
         "Healthy year-over-year AOV growth",
         "General retail commentary"),
-    "return_rate": BenchmarkRange(15, 30, "%",
-        "Online return rate — apparel/fashion tends toward the higher end, "
-        "other categories often lower",
-        "National Retail Federation returns reporting"),
+    # Checked Dec 2026: NRF and Happy Returns expect 15.8% of US retail
+    # sales and 19.3% of online sales to be returned in 2025 (16.9% of all
+    # sales in 2024).
+    "return_rate": BenchmarkRange(15.8, 19.3, "%",
+        "Share of sales returned: 15.8% of all US retail sales and 19.3% of online "
+        "sales expected in 2025",
+        "National Retail Federation and Happy Returns, 2025 retail returns report",
+        published=True),
     "customer_rating": BenchmarkRange(4.0, 4.5, "/5",
         "Typical range for a healthy product/seller rating",
         "Marketplace rating-distribution studies"),
@@ -428,7 +449,8 @@ _COLUMN_KEYWORD_MAP = {
 }
 
 
-def lookup_benchmark(domain: str, column_name: str) -> Optional[BenchmarkRange]:
+def lookup_benchmark(domain: str, column_name: str,
+                     published_only: bool = False) -> Optional[BenchmarkRange]:
     """Find a general industry range for a column, if this domain has one
     that plausibly matches the column's name. Returns None if there's no
     confident match — callers should fall back to internal (top-quartile)
@@ -443,7 +465,10 @@ def lookup_benchmark(domain: str, column_name: str) -> Optional[BenchmarkRange]:
         for kw in keywords:
             kw_norm = kw.lower().replace("_", "").replace(" ", "")
             if kw_norm in col_norm:
-                return benchmarks.get(key)
+                bm = benchmarks.get(key)
+                if bm is not None and published_only and not bm.published:
+                    return None
+                return bm
     return None
 
 

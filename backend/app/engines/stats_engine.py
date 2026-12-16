@@ -8,7 +8,10 @@ from scipy import stats as scipy_stats
 logger = logging.getLogger(__name__)
 
 
+from app.services.stat_guards import p_eq  # noqa: E402
+
 from app.services.dtypes import text_columns
+from app.services.wording import agree, count
 
 
 @dataclass
@@ -62,6 +65,11 @@ class CorrelationInsight:
     strength: str      # "strong", "moderate", "weak"
     direction: str     # "positive", "negative"
     label: str         # human-readable
+    # Spearman's p, Benjamini-Hochberg adjusted across the pairs like the
+    # Pearson one. The report's correlation table quotes the rank
+    # coefficient, the same one its heatmap exhibit plots, so the two
+    # never disagree (0.87 in the table beside 0.80 in the exhibit).
+    spearman_p: float = 1.0
 
 
 @dataclass
@@ -217,11 +225,9 @@ def _numeric_stats(s: pd.Series, name: str) -> ColumnStats:
 
     cs.normality_label = "Normal" if cs.is_normal else "Non-Normal"
 
-    # ── Outliers — IQR (1.5x) ─────────────────────────────
-    if cs.iqr and cs.iqr > 0:
-        lo_iqr = cs.q1 - 1.5 * cs.iqr
-        hi_iqr = cs.q3 + 1.5 * cs.iqr
-        cs.outlier_count_iqr = int(((clean < lo_iqr) | (clean > hi_iqr)).sum())
+    # ── Outliers — the report's one rule (skew-adjusted fences) ──
+    from app.engines import outliers as _outliers
+    cs.outlier_count_iqr = _outliers.count(clean)
 
     # ── Outliers — Z-score (|z| > 3) ──────────────────────
     if cs.std and cs.std > 0:
@@ -284,7 +290,7 @@ def _correlation_analysis(
 
             try:
                 pearson_r, p_val = scipy_stats.pearsonr(x, y)
-                spearman_r, _    = scipy_stats.spearmanr(x, y)
+                spearman_r, sp_p = scipy_stats.spearmanr(x, y)
             except Exception:
                 logger.warning("_correlation_analysis: suppressed exception", exc_info=True)
                 continue
@@ -305,11 +311,14 @@ def _correlation_analysis(
                 strength=strength,
                 direction=direction,
                 label="",
+                spearman_p=float(sp_p) if np.isfinite(sp_p) else 1.0,
             ))
 
     # re-decide significance on BH-adjusted p across all tested pairs
     if insights:
         from app.services.stat_guards import FDR_Q, bh_adjust
+        for c, q in zip(insights, bh_adjust([c.spearman_p for c in insights])):
+            c.spearman_p = round(float(q), 6)
         qvals = bh_adjust([c.p_value for c in insights])
         for c, q in zip(insights, qvals):
             c.is_significant = bool(q < FDR_Q)
@@ -319,13 +328,13 @@ def _correlation_analysis(
             # is not described as a correlation at all.
             if c.is_significant:
                 c.label = ("{} {} correlation between '{}' and '{}' "
-                           "(r={:.2f}, adjusted p={:.4f})").format(
+                           "(r={:.2f}, adjusted p{})").format(
                     c.strength.title(), c.direction, c.col_a, c.col_b,
-                    c.pearson_r, c.p_value)
+                    c.pearson_r, p_eq(c.p_value))
             else:
                 c.label = ("No reliable correlation between '{}' and '{}' "
-                           "(r={:.2f}, adjusted p={:.4f})").format(
-                    c.col_a, c.col_b, c.pearson_r, c.p_value)
+                           "(r={:.2f}, adjusted p{})").format(
+                    c.col_a, c.col_b, c.pearson_r, p_eq(c.p_value))
 
     return sorted(insights, key=lambda x: abs(x.pearson_r), reverse=True)
 
@@ -348,8 +357,8 @@ def _generate_insights(
             )
         if cs.is_normal is False and cs.normality_pvalue is not None:
             insights.append(
-                "'{}' does not follow a normal distribution ({}, p={:.4f}) — use non-parametric tests.".format(
-                    col, cs.normality_test, cs.normality_pvalue)
+                "'{}' does not follow a normal distribution ({}, p{}) — use non-parametric tests.".format(
+                    col, cs.normality_test, p_eq(cs.normality_pvalue))
             )
 
     # Correlation insights
@@ -365,9 +374,11 @@ def _generate_insights(
                  ds.column_stats[c].cardinality_label and
                  "high" in ds.column_stats[c].cardinality_label]
     if high_card:
+        k = len(high_card)
         insights.append(
-            "{} column(s) have very high cardinality ({}) — likely ID fields, exclude from grouping.".format(
-                len(high_card), ", ".join(high_card[:3]))
+            "{} {} very high cardinality ({}) — likely {}; exclude {} from grouping.".format(
+                count(k, "column"), agree(k, "has", "have"), ", ".join(high_card[:3]),
+                agree(k, "an ID field", "ID fields"), agree(k, "it", "them"))
         )
 
     # Missing data
@@ -375,9 +386,10 @@ def _generate_insights(
         col for col in df.columns if df[col].isna().sum() > 0
     ]
     if cols_with_missing:
+        k = len(cols_with_missing)
         insights.append(
-            "{} column(s) have missing values — imputation method depends on distribution shape.".format(
-                len(cols_with_missing))
+            "{} {} missing values — imputation method depends on distribution shape.".format(
+                count(k, "column"), agree(k, "has", "have"))
         )
 
     return insights

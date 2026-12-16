@@ -115,3 +115,53 @@ def test_no_satisfaction_card_without_a_satisfaction_column(hr_df):
                     top_insights=[], attrition=rep, domain="hr")
     text = "".join(p.extract_text() or "" for p in pypdf.PdfReader(io.BytesIO(pdf)).pages)
     assert "LOWEST-QUARTER SATISFACTION" not in text.upper()
+
+
+def test_hindi_hr_report_with_department_lists_is_fully_translated(client):
+    """Department exit-rate lists ('Support 21% (n=291) · HR 9% (n=115)')
+    never matched their template and stayed English, and the SHRM sentences
+    counted as misses for keeping the source's name."""
+    import io as _io
+    import numpy as np
+    import pandas as pd
+    from app import i18n
+    rng = np.random.default_rng(2)
+    n = 1500
+    dept = rng.choice(["Engineering", "Sales", "Support", "Finance", "HR"], n)
+    overtime = rng.choice(["Yes", "No"], n, p=[.3, .7])
+    p = 0.08 + 0.17 * (overtime == "Yes") + 0.10 * (dept == "Support")
+    df = pd.DataFrame({"EmployeeID": range(n), "Department": dept, "Overtime": overtime,
+                       "Annual_Salary": rng.normal(70000, 15000, n).round(-2),
+                       "Satisfaction": rng.integers(1, 6, n),
+                       "Attrition": np.where(rng.random(n) < p, "Yes", "No")})
+    ds = client.post("/api/datasets/upload", files={"file": (
+        "hr.csv", _io.BytesIO(df.to_csv(index=False).encode()), "text/csv")}).json()["meta"]["dataset_id"]
+    i18n.clear_misses()
+    for kind in ("pdf", "health-pdf"):
+        assert client.post(f"/api/reports/{ds}/{kind}", json={"language": "hi"}).status_code == 200
+    assert i18n.misses() == {}
+
+
+def test_hindi_written_by_the_code_is_set_in_a_font_that_has_it():
+    """fmt() spells a magnitude out in the report's language ("1.3 मिलियन").
+    Passed straight to a Paragraph, that text has no Latin letters, so the
+    translation step skipped it and the Latin body font drew boxes in the
+    health report's statistics table."""
+    from reportlab.lib.styles import ParagraphStyle
+    from reportlab.platypus import Paragraph
+    from app import i18n
+    from app.engines import pdf_fonts  # noqa: F401  (installs the hook)
+    from app.engines.chart_exporter import fmt
+    with i18n.use_language("hi"):
+        figure = fmt(1.3e6)
+        p = Paragraph(figure, ParagraphStyle("t", fontName=pdf_fonts._NAMES["regular"]))
+    assert "मिलियन" in figure
+    assert '<font name="ReportDeva">' in p.source_markup
+
+
+def test_a_run_already_in_its_font_is_not_wrapped_twice():
+    from app.engines.pdf_fonts import script_markup, wrap_scripts
+    once = script_markup("बिक्री") + " and " + "राजस्व"
+    out = wrap_scripts(once)
+    assert out.count('<font name="ReportDeva">') == 2
+    assert out.startswith(script_markup("बिक्री"))

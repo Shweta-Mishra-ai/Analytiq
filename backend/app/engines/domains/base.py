@@ -30,6 +30,10 @@ class Insight:
     severity: str        # critical | high | warning | positive | info
     category: str = "general"
     confidence: str = ""  # High | Medium | Low — how strong the evidence is
+    # Share of all the revenue the finding concerns (0.15 for 15%), when it
+    # has one: the recommendations table ranks its step by the same rule
+    # as the key messages' steps.
+    revenue_share: Optional[float] = None
 
 
 # Display ladder: clients read Critical/High/Medium/Low, not the internal
@@ -305,7 +309,9 @@ def col_stats(s: pd.Series) -> Dict:
     except Exception:
         kurt_v = 0.0
         logger.debug("kurtosis computation failed for column — data nearly constant")
-    out_mask = (s < q1 - 1.5 * iqr) | (s > q3 + 1.5 * iqr)
+    from app.engines import outliers as _outliers
+    bounds   = _outliers.fences(s)
+    out_mask = _outliers.mask(pd.Series(s), bounds=bounds) if bounds else pd.Series(False, index=range(n))
     out_pct  = float(out_mask.mean() * 100)
     cv       = std_v / abs(mean_v) if mean_v != 0 else 0.0
     return {
@@ -316,6 +322,8 @@ def col_stats(s: pd.Series) -> Dict:
         "skew": skew_v, "kurtosis": kurt_v,
         "outlier_pct": out_pct,
         "outliers": int(out_mask.sum()),
+        "fence_lo": bounds[0] if bounds else None,
+        "fence_hi": bounds[1] if bounds else None,
         "p10": float(np.percentile(s, 10)),
         "p90": float(np.percentile(s, 90)),
     }
@@ -335,6 +343,12 @@ def correlations(df: pd.DataFrame, min_r: float = 0.25) -> List[Dict]:
     """
     Spearman correlations — robust to non-normal distributions.
     Returns pairs sorted by |r| descending, filtered to |r| >= min_r.
+
+    Each entry carries its own p ("p"), the p adjusted for every pair
+    tested ("q", Benjamini-Hochberg) and "significant", decided on q. The
+    adjustment runs over all pairs, before the |r| filter: adjusting only
+    the pairs that passed it, or not at all, let a chance correlation on a
+    small file into the executive summary as "'X' and 'Y' rise together".
 
     Columns with no missing values are ranked once and correlated as one
     matrix, with p-values from the same t-approximation scipy uses. Called
@@ -359,15 +373,13 @@ def correlations(df: pd.DataFrame, min_r: float = 0.25) -> List[Dict]:
             R = np.corrcoef(ranks, rowvar=False)
         iu, ju = np.triu_indices(len(complete), k=1)
         rs = R[iu, ju]
-        keep = np.isfinite(rs) & (np.abs(rs) >= min_r)
-        for i, j, r in zip(iu[keep], ju[keep], rs[keep]):
-            r = float(min(max(r, -1.0), 1.0))
-            if abs(r) >= 1.0:
-                p = 0.0
-            else:
-                t = r * np.sqrt((n - 2) / (1 - r * r))
-                p = float(2 * scipy_stats.t.sf(abs(t), n - 2))
-            results.append(_corr_entry(complete[i], complete[j], r, p))
+        keep = np.isfinite(rs)
+        iu, ju, rs = iu[keep], ju[keep], np.clip(rs[keep], -1.0, 1.0)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            ts = rs * np.sqrt((n - 2) / (1 - rs * rs))
+        ps = np.where(np.abs(rs) >= 1.0, 0.0, 2 * scipy_stats.t.sf(np.abs(ts), n - 2))
+        for i, j, r, p in zip(iu, ju, rs, ps):
+            results.append(_corr_entry(complete[i], complete[j], float(r), float(p)))
 
     for a in gappy:
         for b in complete + gappy:
@@ -383,11 +395,17 @@ def correlations(df: pd.DataFrame, min_r: float = 0.25) -> List[Dict]:
             try:
                 r, p = scipy_stats.spearmanr(common[a], common[b])
                 r = float(r)
-                if np.isnan(r) or abs(r) < min_r:
+                if np.isnan(r):
                     continue
                 results.append(_corr_entry(a, b, r, float(p)))
             except Exception:
                 logger.warning("Spearman failed for %s/%s", a, b, exc_info=True)
+    if results:
+        from app.services.stat_guards import FDR_Q, bh_adjust
+        for e, q in zip(results, bh_adjust([e["p"] for e in results])):
+            e["q"] = round(float(q), 6)
+            e["significant"] = bool(q < FDR_Q)
+    results = [e for e in results if abs(e["r"]) >= min_r]
     results.sort(key=lambda x: abs(x["r"]), reverse=True)
     return results
 
@@ -396,9 +414,10 @@ def build_insight(
     title: str, problem: str, cause: str,
     evidence: str, action: str, impact: str,
     severity: str = "info", category: str = "general",
+    revenue_share: Optional[float] = None,
 ) -> Insight:
     return Insight(
         title=title, problem=problem, cause=cause,
         evidence=evidence, action=action, impact=impact,
-        severity=severity, category=category,
+        severity=severity, category=category, revenue_share=revenue_share,
     )

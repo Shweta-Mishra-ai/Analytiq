@@ -46,6 +46,26 @@ def _clean_text(text: object) -> str:
     from app.engines.pdf_fonts import script_markup
     return script_markup(s.strip())
 
+# The domain as the page names it; the code name in capitals ("ECOMMERCE")
+# read as a variable.
+_DOMAIN_NAMES = {"hr": "HR & People", "ecommerce": "E-commerce", "sales": "Sales",
+                 "finance": "Finance", "marketing": "Marketing", "general": "General"}
+
+
+def _type_name(s: pd.Series) -> str:
+    """A column's type in words: "float64" and "datetim e" (a dtype cut to
+    eight characters and wrapped) are how pandas names them, not a reader."""
+    if pd.api.types.is_bool_dtype(s):
+        return "Yes/No"
+    if pd.api.types.is_datetime64_any_dtype(s):
+        return "Date"
+    if pd.api.types.is_integer_dtype(s):
+        return "Whole number"
+    if pd.api.types.is_numeric_dtype(s):
+        return "Number"
+    return "Text"
+
+
 def build_health_pdf(df: pd.DataFrame, niche: str, health: dict,
                      insights: list, fname: str,
                      agency_name: str = "Analytiq",
@@ -309,13 +329,21 @@ def build_health_pdf(df: pd.DataFrame, niche: str, health: dict,
     # pushed onto a page of its own: three lines on an otherwise blank page.
     story.append(Spacer(1, 10*mm))
     story.append(HRFlowable(width="100%", thickness=0.5, color=gray, spaceAfter=4))
+    # Sentence by sentence, the names passed as values: run through the
+    # paragraph translator, an agency called "Dr. S. Rao Clinic" was cut
+    # into sentences at each initial and came out half in English.
+    basis = [
+        tr("Prepared by {who} on {date}.", who=agency_name, date=now),
+        tr("Source: {file}.", file=str(fname)[:40]),
+        tr("All figures derive solely from the supplied dataset and describe the "
+           "period it covers."),
+        tr("Statistical association is reported where present; it does not "
+           "establish causation."),
+        tr("Recommendations assume the data is complete and accurate as supplied."),
+    ]
     story.append(Paragraph(
-        "<b>Basis of preparation.</b> Prepared by {} on {}. Source: {}. "
-        "All figures derive solely from the supplied dataset and describe the "
-        "period it covers. Statistical association is reported where present; "
-        "it does not establish causation. Recommendations assume the data is "
-        "complete and accurate as supplied.".format(
-            _clean_text(agency_name), now, _clean_text(fname[:40])),
+        "<b>{}</b> {}".format(_clean_text(tr("Basis of preparation.")),
+                              _clean_text(" ".join(basis))),
         ST["sm"]))
     story.append(PageBreak())
 
@@ -328,7 +356,8 @@ def build_health_pdf(df: pd.DataFrame, niche: str, health: dict,
     story.append(HRFlowable(width="100%", thickness=2.5, color=accent, spaceAfter=6))
     story.append(Paragraph(
         "Generated: {}  ·  {:,} rows  ·  {} columns  ·  Domain: <b>{}</b>".format(
-            now, health["rows"], health["cols"], niche.upper()),
+            now, health["rows"], health["cols"],
+            _clean_text(_DOMAIN_NAMES.get(niche, "General"))),
         ST["sm"]))
     story.append(Spacer(1, 6*mm))
 
@@ -350,7 +379,7 @@ def build_health_pdf(df: pd.DataFrame, niche: str, health: dict,
                    ParagraphStyle("kv", fontName=_BF, fontSize=9, textColor=dark, alignment=TA_CENTER)),
          Paragraph("Duplicates: <b>{}%</b>".format(health["dup_pct"]),
                    ParagraphStyle("kv", fontName=_BF, fontSize=9, textColor=dark, alignment=TA_CENTER)),
-         Paragraph("Outlier cols: <b>{}%</b>".format(health["outlier_pct"]),
+         Paragraph("Columns with outliers: <b>{}%</b>".format(health["outlier_pct"]),
                    ParagraphStyle("kv", fontName=_BF, fontSize=9, textColor=dark, alignment=TA_CENTER)),
         ]
     ]
@@ -485,7 +514,8 @@ def build_health_pdf(df: pd.DataFrame, niche: str, health: dict,
     for i, ins in enumerate(insights, 1):
         sev_hex, sev_word = SEV.get(ins["severity"], SEV["info"])
         tag_p = Paragraph('<font color="{}">{}</font>&nbsp;&nbsp;<font color="{}">{}</font>'.format(
-            sev_hex, sev_word.upper(), T["text_muted"], _clean_text(ins["tag"].title())), lbl_st)
+            sev_hex, sev_word.upper(), T["text_muted"],
+            _clean_text(ins.get("label") or ins["tag"].title())), lbl_st)
         title_p = Paragraph("{}. {}".format(i, _clean_text(ins["title"])), ttl_st)
         body_p = Paragraph(_clean_text(ins["body"].replace("**", "")), body_st)
         action_p = Paragraph("<b>Next step:</b> {}".format(
@@ -611,8 +641,13 @@ def build_health_pdf(df: pd.DataFrame, niche: str, health: dict,
         sample_val = str(sc.dropna().iloc[0])[:20] if len(sc.dropna()) > 0 else "—"
 
         if pd.api.types.is_bool_dtype(sc):
-            mn = str(bool(sc.dropna().min())) if len(sc.dropna()) > 0 else "—"
-            mx = str(bool(sc.dropna().max())) if len(sc.dropna()) > 0 else "—"
+            # Yes and No, as the type column names the column; "False" and
+            # "True" are how Python prints a bool.
+            yn = {False: "No", True: "Yes"}
+            mn = yn[bool(sc.dropna().min())] if len(sc.dropna()) > 0 else "—"
+            mx = yn[bool(sc.dropna().max())] if len(sc.dropna()) > 0 else "—"
+            if len(sc.dropna()) > 0:
+                sample_val = yn[bool(sc.dropna().iloc[0])]
         elif pd.api.types.is_numeric_dtype(sc):
             mn = fmt(float(sc.dropna().min())) if len(sc.dropna()) > 0 else "—"
             mx = fmt(float(sc.dropna().max())) if len(sc.dropna()) > 0 else "—"
@@ -650,7 +685,7 @@ def build_health_pdf(df: pd.DataFrame, niche: str, health: dict,
             # Every cell is data, so every cell is escaped: a value such as
             # "<b>&amp;" crashed the whole report as unbalanced markup.
             Paragraph(_clean_text(truncate_label(col, 20)), td_st2),
-            Paragraph(_clean_text(str(sc.dtype)[:8]), td_c2),
+            Paragraph(_type_name(sc), td_c2),
             Paragraph(miss, ParagraphStyle("mv", fontName=_BB, fontSize=8,
                            textColor=HexColor("#DC2626") if miss_f > 5 else dark,
                            alignment=TA_CENTER)),
@@ -689,53 +724,77 @@ def build_health_pdf(df: pd.DataFrame, niche: str, health: dict,
         story.append(HRFlowable(width="100%", thickness=1.5, color=accent, spaceAfter=5))
         story.append(Paragraph(
             "Pairs of measures that move together (Spearman rank correlation). "
+            "A pair is listed when its rank correlation is at least 0.2 and its "
+            "p-value, adjusted for the number of pairs tested, is below 0.05. "
             "Moving together is association; it does not show that one drives "
             "the other.", ST["body"]))
         story.append(Spacer(1, 3*mm))
         try:
-            corr_cols = _corr_cols
-            if len(corr_cols) >= 2:
-                corr = df[corr_cols].corr(method="spearman")
-                pairs = []
-                for ri in range(len(corr_cols)):
-                    for ci in range(ri + 1, len(corr_cols)):
-                        r_val = float(corr.iloc[ri, ci])
-                        if abs(r_val) > 0.2:
-                            pairs.append((corr_cols[ri], corr_cols[ci], r_val))
-                pairs.sort(key=lambda x: abs(x[2]), reverse=True)
-                if pairs:
-                    thl = ParagraphStyle("cth", fontName=_BB, fontSize=8, textColor=white)
-                    thr = ParagraphStyle("cthr", parent=thl, alignment=TA_RIGHT)
-                    tdl = ParagraphStyle("ctd", fontName=_BF, fontSize=8.2, textColor=ink)
-                    tdr = ParagraphStyle("ctdr", parent=tdl, alignment=TA_RIGHT)
-                    corr_rows = [[Paragraph("Measure", thl), Paragraph("With", thl),
-                                  Paragraph("r", thr), Paragraph("Variance shared", thr),
-                                  Paragraph("Strength", thl)]]
-                    for ca, cb, rv in pairs[:8]:
-                        strength = ("Strong" if abs(rv) > 0.6 else "Moderate"
-                                    if abs(rv) > 0.4 else "Weak")
-                        corr_rows.append([
-                            Paragraph(_clean_text(ca), tdl), Paragraph(_clean_text(cb), tdl),
-                            Paragraph("{:+.2f}".format(rv), tdr),
-                            Paragraph("{:.0f}%".format(rv * rv * 100), tdr),
-                            Paragraph("{} {}".format(strength, "positive" if rv > 0
-                                                     else "negative"), tdl)])
-                    corr_tbl = Table(corr_rows, colWidths=[CW * x for x in
-                                                          (0.26, 0.26, 0.12, 0.16, 0.20)])
-                    corr_tbl.setStyle(TableStyle([
-                        ("BACKGROUND",    (0,0),(-1,0),  dark),
-                        ("ROWBACKGROUNDS",(0,1),(-1,-1), [white, light2]),
-                        ("TOPPADDING",    (0,0),(-1,-1), 4),
-                        ("BOTTOMPADDING", (0,0),(-1,-1), 4),
-                        ("LEFTPADDING",   (0,0),(-1,-1), 6),
-                        ("RIGHTPADDING",  (0,0),(-1,-1), 6),
-                        ("LINEBELOW",     (0,0),(-1,-1), 0.3, border),
-                    ]))
-                    story.append(corr_tbl)
+            # The helper the main report's correlations come from: Spearman,
+            # each p adjusted for every pair tested. The table used to list
+            # every pair beyond |r| = 0.2 untested, so on a small file a
+            # chance pairing read as a finding; it also printed r squared as
+            # "variance shared", which is Pearson's reading, not Spearman's.
+            from app.engines.domains.base import correlations as _correlations
+            from app.services.stat_guards import p_eq
+            from app.services.wording import agree
+            tested = _correlations(df[_corr_cols], min_r=0.0)
+            pairs = [c for c in tested if abs(c["r"]) >= 0.2 and c.get("significant")]
+            if pairs:
+                thl = ParagraphStyle("cth", fontName=_BB, fontSize=8, textColor=white)
+                thr = ParagraphStyle("cthr", parent=thl, alignment=TA_RIGHT)
+                tdl = ParagraphStyle("ctd", fontName=_BF, fontSize=8.2, textColor=ink)
+                tdr = ParagraphStyle("ctdr", parent=tdl, alignment=TA_RIGHT)
+                corr_rows = [[Paragraph("Measure", thl), Paragraph("With", thl),
+                              Paragraph("Rank r", thr), Paragraph("Adjusted p", thr),
+                              Paragraph("Strength", thl)]]
+                for c in pairs[:8]:
+                    rv = float(c["r"])
+                    # The strength bands of the main report (base._corr_entry).
+                    strength = ("Near-identical" if abs(rv) >= 0.99 else
+                                "{} {}".format(c["strength"].capitalize(), c["direction"]))
+                    corr_rows.append([
+                        Paragraph(_clean_text(c["col_a"]), tdl),
+                        Paragraph(_clean_text(c["col_b"]), tdl),
+                        Paragraph("{:+.2f}".format(rv), tdr),
+                        Paragraph(_clean_text(p_eq(c.get("q", c["p"])).lstrip("=")), tdr),
+                        Paragraph(strength, tdl)])
+                corr_tbl = Table(corr_rows, colWidths=[CW * x for x in
+                                                      (0.26, 0.26, 0.12, 0.14, 0.22)])
+                corr_tbl.setStyle(TableStyle([
+                    ("BACKGROUND",    (0,0),(-1,0),  dark),
+                    ("ROWBACKGROUNDS",(0,1),(-1,-1), [white, light2]),
+                    ("TOPPADDING",    (0,0),(-1,-1), 4),
+                    ("BOTTOMPADDING", (0,0),(-1,-1), 4),
+                    ("LEFTPADDING",   (0,0),(-1,-1), 6),
+                    ("RIGHTPADDING",  (0,0),(-1,-1), 6),
+                    ("LINEBELOW",     (0,0),(-1,-1), 0.3, border),
+                ]))
+                story.append(corr_tbl)
+                n_ok, n_all = len(pairs), len(tested)
+                more = "; the 8 strongest are shown" if n_ok > 8 else ""
+                if n_all == 1:
+                    note = "The one pair tested meets this standard."
+                elif n_ok == n_all:
+                    note = "All {} pairs tested meet this standard{}.".format(n_all, more)
                 else:
-                    story.append(Paragraph(
-                        "No pair of measures is correlated beyond |r| = 0.2: each "
-                        "varies independently of the others.", ST["body"]))
+                    note = "{} of the {} pairs tested {} this standard{}.".format(
+                        n_ok, n_all, agree(n_ok, "meets", "meet"), more)
+                if any(abs(float(c["r"])) >= 0.99 for c in pairs[:8]):
+                    note += (" A rank correlation of 0.99 or more usually means one "
+                             "column restates the other (a copy, a unit conversion or "
+                             "a running total): keep only one of the two in any model.")
+                story.append(Spacer(1, 2*mm))
+                story.append(Paragraph(note, ST["sm"]))
+            elif tested:
+                story.append(Paragraph(
+                    "No pair of measures has a rank correlation of at least 0.2 "
+                    "that is larger than chance, once p-values are adjusted for "
+                    "the number of pairs tested.", ST["body"]))
+            else:
+                story.append(Paragraph(
+                    "Correlation needs at least 10 rows with values in both "
+                    "measures; no pair has that many.", ST["body"]))
         except Exception:
             logger.warning("Health Report section failure", exc_info=True)
 

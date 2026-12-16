@@ -40,6 +40,8 @@ from app.services.dtypes import MONTH_END, text_columns  # noqa: E402
 logger = logging.getLogger(__name__)
 
 
+from app.services.stat_guards import p_eq  # noqa: E402
+
 @dataclass
 class ReportChart:
     title: str
@@ -111,6 +113,35 @@ def fmt(x: float, money: bool = False) -> str:
     else:
         s = "{:.2g}".format(x)
     return s
+
+
+def fmt_pair(a: float, b: float) -> tuple:
+    """Two figures for comparison, at one precision: "0.104 against 0.028",
+    not fmt's "0.1 against 0.028", which reads as a rounder number."""
+    if (a is not None and b is not None and np.isfinite(a) and np.isfinite(b)
+            and max(abs(a), abs(b)) < 1):
+        small = min((abs(x) for x in (a, b) if x), default=0.0)
+        dec = max(2, 1 - int(np.floor(np.log10(small)))) if small else 2
+        return "{:.{d}f}".format(a, d=dec), "{:.{d}f}".format(b, d=dec)
+    return fmt(a), fmt(b)
+
+
+def fmt_scaled(x: float, ref: float) -> str:
+    """`x` on the scale `fmt` gives `ref`, so the figures of one list read
+    alike: 1.0M · 0.54M rather than 1.0M · 544,604."""
+    if x is None or not np.isfinite(x) or ref is None or not np.isfinite(ref):
+        return fmt(x)
+    r = abs(ref)
+    if r >= 1e9:
+        div, unit, word = 1e9, "B", "{n} billion"
+    elif r >= 1e6:
+        div, unit, word = 1e6, "M", "{n} million"
+    else:
+        return fmt(x)
+    v = x / div
+    n = "{:.1f}".format(v) if abs(v) >= 1 or v == 0 else "{:.2f}".format(v)
+    from app import i18n
+    return n + unit if i18n.current() == i18n.DEFAULT else tr(word, n=n)
 
 
 def _pct(x: float) -> str:
@@ -329,21 +360,40 @@ def _by_group(df, T, metric, group) -> Optional[ReportChart]:
             if additive:
                 # A total also grows with the number of records, so say
                 # which of the two is behind the ranking.
-                parts.append(
-                    tr("Individual {measure} values differ between groups by more than "
-                       "chance (Kruskal-Wallis p={p}).", measure=m_lbl, p="{:.3f}".format(p))
-                    if p < 0.05 else
-                    tr("Individual {measure} values do not differ between groups by more "
-                       "than chance (Kruskal-Wallis p={p}); the totals differ mainly because "
-                       "the groups have different numbers of records.",
-                       measure=m_lbl, p="{:.2f}".format(p)))
+                if p < 0.05:
+                    med = data.groupby(group)[metric].median().reindex(agg.index)
+                    parts.append(tr(
+                        "Individual {measure} values differ between groups by more than "
+                        "chance (Kruskal-Wallis p{p}): the typical record is largest in "
+                        "{top} (median {top_value}) and smallest in {bottom} (median "
+                        "{bottom_value}).", measure=m_lbl, p=p_eq(p),
+                        top=med.idxmax(), top_value=fmt(med.max()),
+                        bottom=med.idxmin(), bottom_value=fmt(med.min())))
+                else:
+                    parts.append(tr(
+                        "Individual {measure} values do not differ between groups by more "
+                        "than chance (Kruskal-Wallis p{p}); the totals differ mainly because "
+                        "the groups have different numbers of records.",
+                        measure=m_lbl, p=p_eq(p)))
+                # The smallest total can belong to the group with the largest
+                # records: "West the smallest" read as West selling less per
+                # order when it sold more per order on fewer orders.
+                avg = data.groupby(group)[metric].mean()
+                if avg[lo] >= avg[hi]:
+                    parts.append(tr(
+                        "{low} has the smallest total because it has fewer records "
+                        "({low_n} against {high_n} in {high}); its average record is "
+                        "larger: {low_avg} against {high_avg}.",
+                        low=lo, high=hi, low_n=fmt(int(counts[lo])),
+                        high_n=fmt(int(counts[hi])), low_avg=fmt(avg[lo]),
+                        high_avg=fmt(avg[hi])))
             else:
                 parts.append(
                     tr("The groups differ by more than chance would explain (Kruskal-Wallis "
-                       "p={p}).", p="{:.3f}".format(p)) if p < 0.05 else
+                       "p{p}).", p=p_eq(p)) if p < 0.05 else
                     tr("Differences this size are within what chance alone produces "
-                       "(Kruskal-Wallis p={p}), so the ranking should not be relied on.",
-                       p="{:.2f}".format(p)))
+                       "(Kruskal-Wallis p{p}), so the ranking should not be relied on.",
+                       p=p_eq(p)))
         except Exception:
             logger.debug("kruskal failed", exc_info=True)
     n_lo, n_hi = int(counts[top].min()), int(counts[top].max())
@@ -377,9 +427,9 @@ def _rate_by_group(df, T, outcome, group) -> Optional[ReportChart]:
     if test:
         parts.append(
             tr("The difference between groups is statistically significant "
-               "(chi-square p={p}).", p="{:.3f}".format(test["p"])) if test["p"] < 0.05 else
+               "(chi-square p{p}).", p=p_eq(test["p"])) if test["p"] < 0.05 else
             tr("The difference between groups is not statistically significant "
-               "(chi-square p={p}).", p="{:.3f}".format(test["p"])))
+               "(chi-square p{p}).", p=p_eq(test["p"])))
     return ReportChart(title=tr("{outcome} rate by {group}", outcome=_label(col),
                                 group=_label(group).lower()),
                        png=png, caption=" ".join(parts), kind="rate", columns=(col, group))
@@ -498,8 +548,15 @@ def _correlations(df, T, measures) -> Optional[ReportChart]:
     # computed from) say nothing about the business; a grid made only of
     # them is an exhibit with no finding.
     pairs = pairs[[not _is_tautological_pair(str(a), str(b)) for a, b in pairs.index]]
+    # Only pairs larger than chance, on the p adjusted for every pair tested
+    # (the helper the findings use). The caption named the strongest pairs
+    # as moving together with no test: on 25 rows, r=0.35 is chance.
+    from app.engines.domains.base import correlations as _tested_pairs
+    beyond_chance = {frozenset((e["col_a"], e["col_b"]))
+                     for e in _tested_pairs(df[cols], min_r=0.0) if e.get("significant")}
+    pairs = pairs[[frozenset((a, b)) in beyond_chance for a, b in pairs.index]]
     if pairs.empty or pairs.iloc[0] < 0.3:
-        return None            # a grid of zeros tells the reader nothing
+        return None            # a grid of zeros, or of chance, tells the reader nothing
     n = len(cols)
     from matplotlib.colors import LinearSegmentedColormap
     cmap = LinearSegmentedColormap.from_list("t", [T["negative"], "#FFFFFF", T["accent"]])
@@ -535,8 +592,9 @@ def _correlations(df, T, measures) -> Optional[ReportChart]:
                      tr("{a} and {b} (move in opposite directions, r={r})", a=_label(a),
                         b=_label(b).lower(), r="{:.2f}".format(r)))
     caption = tr("Strongest relationships: {pairs}. Spearman rank correlation over {n} "
-                 "records; it shows that two measures move together, not that one causes "
-                 "the other.", pairs="; ".join(lines), n=fmt(len(df)))
+                 "records; each is larger than chance once p-values are adjusted for the "
+                 "number of pairs. It shows that two measures move together, not that "
+                 "one causes the other.", pairs="; ".join(lines), n=fmt(len(df)))
     return ReportChart(title=tr("How the measures relate"), png=png, caption=caption,
                        kind="correlation", columns=tuple(cols))
 
@@ -610,6 +668,17 @@ def build_report_charts(df: pd.DataFrame, theme_name: str = "", domain: str = "g
     from app.engines import report_theme
     T = report_theme.get(theme_name, domain)
     measures = _measures(df)
+    # The key messages are about revenue when there is a revenue column:
+    # ranked by spread alone, profit led every exhibit of a sales file whose
+    # first message was "Revenue fell 7.8%".
+    try:
+        from app.engines.scorecard import revenue_column
+        rev = revenue_column(df)
+    except Exception:
+        logger.warning("revenue column lookup failed", exc_info=True)
+        rev = None
+    if rev in measures:
+        measures = [rev] + [m for m in measures if m != rev]
     outcome = _outcome(df)
     group = _group_column(df, exclude=(outcome[0],) if outcome else ())
     date_col = _event_date(df)

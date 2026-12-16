@@ -329,6 +329,8 @@ def business_summary(ctx: Context, dataset_id: str) -> str:
         else:
             out.append("### Scorecard")
             out += [f"- {m.label}: {fmt_value(m)}" for m in sc.metrics]
+        if sc.definitions:
+            out.append("_" + " ".join(sc.definitions) + "_")
     if sc.messages:
         out.append("\n### Key messages")
         for i, m in enumerate(sc.messages[:4], 1):

@@ -7,6 +7,7 @@ import numpy as np
 from dataclasses import dataclass, field
 from typing import List, Dict, Any
 from app.services.dtypes import is_text_dtype
+from app.services.wording import agree, count
 
 logger = logging.getLogger(__name__)
 
@@ -176,10 +177,11 @@ def _describe_key_duplicates(df: pd.DataFrame) -> tuple[str, str]:
     if found:
         col, n_dupe_keys = found
         return col, (
-            f"'{col}' repeats for {n_dupe_keys:,} row(s). Exact-duplicate "
-            "rows were removed, but these share an identifier while "
-            "differing elsewhere — confirm whether they are genuine "
-            "repeat events or an unresolved join before aggregating."
+            "{} {} a value of '{}' that another row already has. Exact-duplicate "
+            "rows were removed; rows that share an identifier but differ "
+            "elsewhere were kept — confirm whether they are genuine repeat "
+            "events or an unresolved join before aggregating.".format(
+                count(n_dupe_keys, "row"), agree(n_dupe_keys, "repeats", "repeat"), col)
         )
     return "", ""
 
@@ -241,7 +243,9 @@ def auto_clean(df: pd.DataFrame) -> tuple[pd.DataFrame, CleaningReport]:
     report.duplicates_removed = dupes_removed
     if dupes_removed > 0:
         _cols = ", ".join(_q(c) for c in df.columns)
-        report.add("all_columns", "{} duplicate rows".format(dupes_removed),
+        # A reader's label, printed in the Column cell of the report's
+        # preparation table (it was the internal name "all_columns").
+        report.add("(whole row)", "{} duplicate rows".format(dupes_removed),
                    "rows removed", n_before, n_after, dupes_removed,
                    sql=("DELETE FROM {table} a USING (\n"
                         "  SELECT MIN(ctid) AS keep_ctid, " + _cols + "\n"
@@ -260,7 +264,9 @@ def auto_clean(df: pd.DataFrame) -> tuple[pd.DataFrame, CleaningReport]:
     # which silently double-counts in every downstream sum.
     key_col, report.key_duplicate_note = _describe_key_duplicates(df)
     if report.key_duplicate_note:
-        report.add("identity", "repeated identifier values",
+        # Logged against the identifier itself, so the log names the column
+        # to check; "identity" read as a column of the data.
+        report.add(key_col, "repeated identifier values",
                    report.key_duplicate_note, "review", "flagged", 0,
                    sql=("-- Flagged, not resolved: whether a repeated key is a\n"
                         "-- genuine repeat event or a broken join is a question\n"
@@ -271,6 +277,12 @@ def auto_clean(df: pd.DataFrame) -> tuple[pd.DataFrame, CleaningReport]:
 
     report.cleaned_shape = df.shape
     return df, report
+
+
+def _is_amount(col) -> bool:
+    """A column whose values are added up: money, quantities, hours."""
+    from app.engines.chart_exporter import is_additive
+    return is_additive(col)
 
 
 def _merge_case_variants(df: pd.DataFrame, col: str, report: CleaningReport) -> None:
@@ -307,8 +319,8 @@ def _merge_case_variants(df: pd.DataFrame, col: str, report: CleaningReport) -> 
     df[col] = s.map(lambda v: mapping.get(v, v) if isinstance(v, str) else v)
     shown = ", ".join("'{}' → '{}'".format(a, b) for a, b in list(mapping.items())[:4])
     more = " and {} more".format(len(mapping) - 4) if len(mapping) > 4 else ""
-    report.add(col, "{} labels written in more than one case ({}{})".format(
-                   len(mapping), shown, more),
+    report.add(col, "{} written in more than one case ({}{})".format(
+                   count(len(mapping), "label"), shown, more),
                "merged into the most frequent spelling", len(mapping), 0, rows,
                sql="\n".join("UPDATE {{table}} SET {c} = {k} WHERE {c} = {v};".format(
                    c=_q(col), k=_lit(b), v=_lit(a)) for a, b in mapping.items()))
@@ -421,6 +433,23 @@ def _clean_column(df: pd.DataFrame, col: str, report: CleaningReport):
                             "WHERE {c} IS NULL;").format(c=_q(col)))
             return
 
+        elif (pd.api.types.is_numeric_dtype(s) and not pd.api.types.is_bool_dtype(s)
+                and _is_amount(col)):
+            # An amount is never invented. Filling a blank profit or sale with
+            # the median added money that was never earned to every total: 58
+            # blanks in a sales file became 46,000 of profit, and a profit
+            # column 45% blank had half its total made up. Totals and averages
+            # cover the rows that have a value, and the report says so.
+            report.add(col,
+                       "{} missing values ({:.1f}%)".format(missing, missing_pct),
+                       "left as missing — amounts are not invented; totals and "
+                       "averages cover the rows that have a value",
+                       "{} nulls".format(missing), "{} nulls".format(missing), 0,
+                       sql=("-- {c} is an amount and is deliberately NOT imputed:\n"
+                            "-- SUM() and AVG() skip NULLs.\n"
+                            "SELECT COUNT(*) AS missing FROM {{table}} WHERE {c} IS NULL;"
+                            ).format(c=_q(col)))
+
         elif (pd.api.types.is_numeric_dtype(s)
                 and not pd.api.types.is_bool_dtype(s)):
             # Numeric → fill with median. Booleans are excluded: pandas
@@ -481,28 +510,39 @@ def _clean_column(df: pd.DataFrame, col: str, report: CleaningReport):
     if (pd.api.types.is_numeric_dtype(df[col])
             and not pd.api.types.is_bool_dtype(df[col])
             and col in df.columns):
-        s2 = df[col].dropna()
-        if len(s2) > 10:
-            q1, q3 = s2.quantile(0.25), s2.quantile(0.75)
-            iqr = q3 - q1
-            if iqr > 0:
-                lo = q1 - 3.0 * iqr   # 3x IQR = extreme outliers only
-                hi = q3 + 3.0 * iqr
-                extreme = ((df[col] < lo) | (df[col] > hi)).sum()
-                if extreme > 0:
-                    report.add(col,
-                               "{} extreme outliers (3x IQR: {:.2g} – {:.2g})".format(
-                                   extreme, lo, hi),
-                               "flagged — not removed (review recommended)",
-                               extreme, extreme, extreme,
-                               sql=("-- Flagged only. Nothing is deleted: an extreme value\n"
-                                    "-- is as often a real event as a data-entry error.\n"
-                                    "-- Bounds are Q1 - 3*IQR and Q3 + 3*IQR.\n"
-                                    "SELECT * FROM {{table}}\n"
-                                    "WHERE {c} < {lo} OR {c} > {hi};").format(
-                                        c=_q(col),
-                                        lo=_lit(round(float(lo), 4)),
-                                        hi=_lit(round(float(hi), 4))))
+        # The report's one outlier rule (app.engines.outliers) at k=3:
+        # Tukey's fences adjusted for skew, so the long tail of an amount is
+        # not flagged as errors, and a value shared by many records (a
+        # discount level) is never an outlier.
+        from app.engines import outliers as _outliers
+        from app.engines.chart_exporter import fmt as _fmt
+        bounds = _outliers.fences(df[col], k=3.0)
+        if bounds is not None:
+            lo, hi = bounds
+            flagged = _outliers.mask(df[col], bounds=bounds)
+            extreme = int(flagged.sum())
+            if extreme > 0:
+                kept = sorted(l for l in _outliers.common_levels(df[col])
+                              if l < lo or l > hi)
+                report.add(col,
+                           "{} (outside {} to {})".format(
+                               count(extreme, "extreme outlier"), _fmt(lo), _fmt(hi)),
+                           "flagged — not removed (review recommended)",
+                           extreme, extreme, extreme,
+                           sql=("-- Flagged only. Nothing is deleted: an extreme value\n"
+                                "-- is as often a real event as a data-entry error.\n"
+                                "-- Bounds: Tukey's fences at 3 x IQR, the long-tail side\n"
+                                "-- widened for skew with the medcouple (Hubert &\n"
+                                "-- Vandervieren, 2008).\n"
+                                "SELECT * FROM {{table}}\n"
+                                "WHERE ({c} < {lo} OR {c} > {hi}){levels};").format(
+                                    c=_q(col),
+                                    lo=_lit(round(float(lo), 4)),
+                                    hi=_lit(round(float(hi), 4)),
+                                    levels=("\n  AND {} NOT IN ({})".format(
+                                        _q(col), ", ".join(_lit(round(float(l), 4))
+                                                           for l in kept))
+                                            if kept else "")))
 
     # ── 5d. Normalize boolean-like text columns ────────────
     if is_text_dtype(df[col]) and col in df.columns:

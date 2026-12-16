@@ -24,8 +24,11 @@ import pandas as pd
 
 from app.engines.domains.base import build_insight
 from app.services.dtypes import is_text_dtype
+from app.services.wording import count
 
 logger = logging.getLogger(__name__)
+
+from app.services.stat_guards import p_eq  # noqa: E402
 
 # Below this a "rate" is an anecdote about a handful of people.
 MIN_COHORT_CUSTOMERS = 25
@@ -305,8 +308,7 @@ def cohort_retention(df: pd.DataFrame, insights: List, findings: List,
                 basis = "first cohort against the last"
                 first_label, last_label = str(rates.index[0]), str(rates.index[-1])
             detail = detail + "; compared " + basis + (
-                "; trend across cohorts weighted by size, p={}".format(
-                    "<0.001" if trend_p < 0.001 else "{:.3f}".format(trend_p)))
+                "; trend across cohorts weighted by size, p{}".format(p_eq(trend_p)))
             if drift < 0:
                 risks.append(
                     "{} retention has {} {:.1f} points across the cohorts in "
@@ -324,9 +326,10 @@ def cohort_retention(df: pd.DataFrame, insights: List, findings: List,
             insights.append(build_insight(
                 title="{} retention {} from {:.1f}% to {:.1f}%".format(
                     label, direction, oldest, newest),
-                problem="Customers acquired in {} returned within {} month(s) "
+                problem="Customers acquired in {} returned within {} "
                         "{:.1f}% of the time; for {} it was {:.1f}%.".format(
-                            first_label, window, oldest, last_label, newest),
+                            first_label, count(window, "month"), oldest, last_label,
+                            newest),
                 cause="A cohort trend of this size normally follows a change in "
                       "acquisition mix, onboarding, or the offer itself. Which one "
                       "applies is not established by this data — it needs the "
@@ -363,6 +366,7 @@ def rfm_segments(df: pd.DataFrame, insights: List, findings: List,
     commercially is the one that used to buy and has stopped — it is
     both the largest recoverable value and invisible in any average.
     """
+    from app.engines.chart_exporter import fmt, fmt_scaled
     cust = find_customer_col(df)
     date = find_date_col(df)
     value = find_value_col(df)
@@ -416,13 +420,23 @@ def rfm_segments(df: pd.DataFrame, insights: List, findings: List,
         lapsed_value = float(at_risk["monetary"].sum())
         total_value = float(agg["monetary"].sum())
 
+        champ_share = (float(champions["monetary"].sum()) / total_value * 100
+                       if total_value else 0)
+        # What to do about the champions belongs with the figure: it was
+        # also listed as an "opportunity" carrying the same numbers, so the
+        # summary said it twice.
         findings.append(
+            ("RFM segmentation of {:,} customers: {:,} champions (recent, frequent, "
+             "high value; {:.0f}% of the base) contribute {:.0f}% of revenue and are the "
+             "group to protect first in any pricing or service change; {:,} previously "
+             "frequent customers have not returned recently.").format(
+                len(agg), len(champions), len(champions) / len(agg) * 100, champ_share,
+                len(at_risk))
+            if len(champions) >= 10 else
             "RFM segmentation of {:,} customers: {:,} champions (recent, frequent, "
             "high value) contributing {:.0f}% of revenue; {:,} previously frequent "
             "customers have not returned recently.".format(
-                len(agg), len(champions),
-                float(champions["monetary"].sum()) / total_value * 100 if total_value else 0,
-                len(at_risk)))
+                len(agg), len(champions), champ_share, len(at_risk)))
 
         if len(at_risk) >= 10 and total_value > 0:
             share = lapsed_value / total_value * 100
@@ -438,29 +452,27 @@ def rfm_segments(df: pd.DataFrame, insights: List, findings: List,
                       "records orders only — the reason is not in it.",
                 evidence="Recency/frequency/monetary quintiles over {:,} customers; "
                          "at-risk = recency quintile 1-2 with frequency quintile 4-5. "
-                         "Their historical revenue: {:,.0f} of {:,.0f} "
-                         "({:.1f}%).".format(len(agg), lapsed_value, total_value, share),
+                         "Their historical revenue: {} of {} "
+                         "({:.1f}%).".format(len(agg), fmt(lapsed_value), fmt(total_value),
+                                             share),
                 action="1. Export the at-risk list and check for open service issues  "
                        "2. Contact the top decile by historical value first  "
                        "3. Measure reactivation against a held-back control group",
+                # On the scale of the figures above it ("0.92M" beside
+                # "7.3M"), not "about 920,069".
                 impact=(("Recovering a quarter of this group would return about "
-                         "{:,.0f} a year at their historical rate.").format(
-                             lapsed_value * 0.25 / span_years)
+                         "{} a year at their historical rate.").format(
+                             fmt_scaled(lapsed_value * 0.25 / span_years, lapsed_value))
                         if span_years >= 1 else
                         ("Recovering a quarter of this group would return about "
-                         "{:,.0f}, their historical spend over the period "
-                         "covered.").format(lapsed_value * 0.25)),
-                severity="high" if share > 15 else "warning",
-                category="ecommerce_rfm",
+                         "{}, their historical spend over the period "
+                         "covered.").format(fmt_scaled(lapsed_value * 0.25, lapsed_value))),
+                # The report's one rule for priority: High at 20% of revenue
+                # or more. "share > 15" printed HIGH on the finding and
+                # Medium beside the same 15% in the recommendations.
+                severity="high" if share >= 20 else "warning",
+                category="ecommerce_rfm", revenue_share=share / 100,
             ))
-        if len(champions) >= 10:
-            opps.append(
-                "{:,} champion customers ({:.0f}% of the base) account for {:.0f}% of "
-                "revenue — the group to protect first in any pricing or service "
-                "change.".format(
-                    len(champions), len(champions) / len(agg) * 100,
-                    float(champions["monetary"].sum()) / total_value * 100
-                    if total_value else 0))
     except Exception:
         logger.warning("RFM segmentation failed", exc_info=True)
 
@@ -506,10 +518,17 @@ def revenue_concentration(df: pd.DataFrame, insights: List, findings: List,
                   " Shares are of the revenue on lines with a customer "
                   "identifier; the {:.0f}% of revenue on lines without one "
                   "cannot be attributed.".format(unnamed / whole * 100))
+        # A book that is not concentrated is a fact about this finding, not
+        # an opportunity: listed as one, it repeated these figures.
+        spread = ("" if top_share >= 50 else
+                  " No single account dominates, but spend per customer is uneven: "
+                  "most customers are small, so growth depends on the middle of the "
+                  "book rather than the top." if gini >= 0.45 else
+                  " No single account dominates.")
         findings.append(
             "Revenue concentration: the top 10% of customers ({:,} of {:,}) "
-            "account for {:.0f}% of revenue (Gini {:.2f}).{}".format(
-                top_n, n, top_share, gini, caveat))
+            "account for {:.0f}% of revenue (Gini {:.2f}).{}{}".format(
+                top_n, n, top_share, gini, spread, caveat))
 
         if top_share >= 50:
             largest = float(per.iloc[0]) / total * 100
@@ -536,19 +555,6 @@ def revenue_concentration(df: pd.DataFrame, insights: List, findings: List,
                 severity="high" if top_share >= 70 else "warning",
                 category="ecommerce_concentration",
             ))
-        elif gini >= 0.45:
-            # Below the concentration threshold but still an uneven book —
-            # calling that "evenly spread" would contradict the coefficient
-            # printed in the same sentence.
-            opps.append(
-                "No single account dominates (top decile {:.0f}% of revenue), but "
-                "spend per customer is uneven (Gini {:.2f}): most customers are "
-                "small, so growth depends on the middle of the book rather than "
-                "the top.".format(top_share, gini))
-        else:
-            opps.append(
-                "Revenue is spread across the customer base (top decile {:.0f}%, "
-                "Gini {:.2f}) — no single account dominates.".format(top_share, gini))
     except Exception:
         logger.warning("revenue concentration failed", exc_info=True)
 

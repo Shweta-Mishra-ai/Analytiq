@@ -21,6 +21,7 @@ from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
+from app.services.wording import agree
 
 logger = logging.getLogger(__name__)
 
@@ -307,8 +308,9 @@ def run_rfm(
         n_bad = int((as_num.isna() & work[effective_monetary_col].notna()).sum())
         if n_bad:
             warnings_list.append(
-                f"{n_bad} '{effective_monetary_col}' value(s) were not numbers and "
-                f"count as 0 spend.")
+                "{} '{}' {} not {} and {} as 0 spend.".format(
+                    n_bad, effective_monetary_col, agree(n_bad, "value was", "values were"),
+                    agree(n_bad, "a number", "numbers"), agree(n_bad, "counts", "count")))
         work[effective_monetary_col] = as_num.fillna(0)
         has_monetary = True
     elif need_price_qty:

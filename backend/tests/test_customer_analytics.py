@@ -255,10 +255,16 @@ def test_rfm_states_what_the_order_data_cannot_explain(rfm_df):
     assert "not in it" in cause or "not established" in cause or "records orders only" in cause
 
 
-def test_rfm_champions_are_reported_as_an_opportunity(rfm_df):
+def test_rfm_champions_are_reported_with_what_to_do_about_them(rfm_df):
+    """The champions are one finding that says what to do with them. They
+    were also an "opportunity" repeating the same share in the summary, so
+    the reader met the same 21% twice."""
     out = _run(rfm_segments, rfm_df)
-    assert out["opportunities"], "champions were not surfaced"
-    assert "champion" in _text(out).lower()
+    found = " ".join(f if isinstance(f, str) else str(f) for f in out["findings"])
+    assert "champion" in found.lower(), "champions were not surfaced"
+    assert "protect first" in found
+    assert not any("champion" in str(o).lower() for o in out["opportunities"]), \
+        "the champions are stated twice"
 
 
 def test_rfm_needs_a_value_column():
@@ -303,7 +309,10 @@ def test_even_book_is_not_flagged():
                        "revenue": rng.normal(1_000, 60, 300).round(2)})
     out = _run(revenue_concentration, df)
     assert not out["risks"], "flagged an evenly spread book as concentrated"
-    assert out["opportunities"], "no note that revenue is well spread"
+    # Said once, in the finding, not again as an "opportunity".
+    found = " ".join(str(f) for f in out["findings"])
+    assert "No single account dominates" in found, "no note that revenue is well spread"
+    assert not out["opportunities"]
 
 
 def test_an_uneven_book_is_not_described_as_evenly_spread():

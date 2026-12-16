@@ -13,10 +13,13 @@ from scipy import stats as scipy_stats
 
 from app.engines.domains.base import Insight, build_insight, col_stats
 from app.services.stat_guards import MIN_N
+from app.services.wording import count
 
 logger = logging.getLogger(__name__)
 
 
+
+from app.services.stat_guards import p_eq  # noqa: E402
 
 def _detect_finance_cols(df: pd.DataFrame) -> dict:
     """Detect finance columns by keyword matching. Returns dict of col roles."""
@@ -146,12 +149,12 @@ def _finance_revenue_trend(df, cols, stats, insights, findings, risks, opps) -> 
         if p >= 0.05 or r2 < 0.10:
             findings.append(
                 f"Revenue per period shows no trend beyond ordinary variation "
-                f"(p={p:.2g}, n={n} periods).")
+                f"(p{p_eq(p)}, n={n} periods).")
             return
         direction = "rising" if change_pct > 0 else "falling"
         findings.append(
             f"Revenue per period is {direction}: the fitted trend moves "
-            f"{change_pct:+.1f}% across {n} periods (R²={r2:.2f}, p={p:.2g}).")
+            f"{change_pct:+.1f}% across {n} periods (R²={r2:.2f}, p{p_eq(p)}).")
         if change_pct < -10:
             risks.append(f"Revenue per period is falling: {change_pct:+.1f}% across the "
                          f"{n} periods covered.")
@@ -161,7 +164,7 @@ def _finance_revenue_trend(df, cols, stats, insights, findings, risks, opps) -> 
                         f"to the last.",
                 cause="The data shows the fall, not its cause; splitting revenue by "
                       "category or product shows where it comes from.",
-                evidence=f"Least-squares trend over {n} periods: R²={r2:.2f}, p={p:.2g}.",
+                evidence=f"Least-squares trend over {n} periods: R²={r2:.2f}, p{p_eq(p)}.",
                 action="Break revenue down by category or product period by period to "
                        "find which lines account for the fall.",
                 impact="",
@@ -409,7 +412,7 @@ def _finance_revenue_concentration(df, cols, stats, insights, findings, risks, o
                 findings.append(
                     f"Cost per period is {'rising' if trend[0] > 0 else 'falling'}: the "
                     f"fitted trend moves {trend[0]:+.1f}% across {trend[3]} periods "
-                    f"(p={trend[1]:.2g}).")
+                    f"(p{p_eq(trend[1])}).")
                 if trend[0] > 15:
                     risks.append(f"Cost per period rises {trend[0]:.0f}% across the data; "
                                  "check whether revenue rose with it.")
@@ -498,7 +501,7 @@ def _finance_cost_structure(df, cols, stats, insights, findings, risks, opps) ->
                       "this data — the split is inferred from how cost moves with revenue, "
                       "not from a cost classification.",
                 evidence=f"OLS of {cost_col} on {rev_col}: slope={slope:.3f}, "
-                         f"intercept={intercept:,.0f}, R²={r2:.2f}, p={fit.pvalue:.2g}, n={n}",
+                         f"intercept={intercept:,.0f}, R²={r2:.2f}, p{p_eq(fit.pvalue)}, n={n}",
                 action=f"1. Reconcile the {intercept:,.0f} fixed estimate against the actual "
                        f"fixed-cost line items  2. Test the {contribution_margin * 100:.0f}% "
                        "contribution margin on a known period  3. Set a revenue floor alert "
@@ -662,7 +665,7 @@ def _finance_loss_making_segments(df, cols, stats, insights, findings, risks, op
         )
         insights.append(build_insight(
             title=f"{len(losers)} segments below cost, costing {drag:,.0f}",
-            problem=f"'{worst}' and {len(losers) - 1} other segment(s) trade at a loss, "
+            problem=f"'{worst}' and {count(len(losers) - 1, 'other segment')} trade at a loss, "
                     f"offsetting {drag_pct:.0f}% of the profit earned elsewhere."
             if len(losers) > 1 else
             f"'{worst}' trades at a loss of {abs(worst_val):,.0f}, offsetting "

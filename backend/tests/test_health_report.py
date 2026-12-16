@@ -45,7 +45,7 @@ _VALID_SEVERITIES = {"critical", "warning", "positive", "info"}
 def test_compute_health_shape_and_bounds(hr_df):
     h = compute_health(hr_df)
     assert 0 <= h["score"] <= 100
-    assert h["grade"] in {"A+", "A", "B+", "B", "C", "D"}
+    assert h["grade"] in {"A", "B", "C", "D", "F"}
     assert h["rows"] == len(hr_df)
     assert h["cols"] == len(hr_df.columns)
     assert h["color"].startswith("#")
@@ -68,8 +68,9 @@ def test_compute_health_matches_profiler_score(hr_df):
     uses — two different scores for one file is a client-visible
     contradiction when both PDFs are delivered together."""
     from app.engines.data_profiler import profile_dataset
-    assert compute_health(hr_df)["score"] == max(
-        int(round(float(profile_dataset(hr_df).overall_quality_score))), 0)
+    # The same value, not the same value rounded: rounding printed 99.7 as
+    # "100/100" beside the main report's 99.7.
+    assert compute_health(hr_df)["score"] == profile_dataset(hr_df).overall_quality_score
 
 
 # ══════════════════════════════════════════════════════════
@@ -222,3 +223,19 @@ def test_health_pdf_endpoint(client, uploaded_dataset_id):
 def test_health_endpoints_404_for_unknown_dataset(client):
     assert client.get("/api/reports/nope/health").status_code == 404
     assert client.post("/api/reports/nope/health-pdf", json={}).status_code == 404
+
+
+def test_the_health_score_and_grade_are_the_main_reports():
+    """One file, two PDFs, one score: the health report rounded 99.7 to
+    "100/100" and graded it A+ on its own scale while the main report said
+    99.7, Grade A."""
+    from app.engines.data_profiler import profile_dataset
+    df = pd.DataFrame({"region": ["North", "South", "East", "West"] * 75,
+                       "units": np.arange(300, dtype=float)})
+    df.loc[0, "units"] = np.nan                      # one gap in 600 cells
+    profile = profile_dataset(df)
+    h = compute_health(df)
+    assert h["score"] == profile.overall_quality_score
+    assert h["score"] < 100
+    assert h["grade"] == profile.data_quality_grade
+    assert h["label"] == "Excellent"
