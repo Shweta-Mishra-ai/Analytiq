@@ -256,7 +256,6 @@ datasets = Table(
     Column("revision", String(32), nullable=False),
     Column("active_key", String(200), nullable=False),  # the blob holding the working frame
     Column("uploaded_at", Float, nullable=False),
-    Column("bytes", BigInteger, nullable=False, default=0),
 )
 
 knowledge_bases = Table(
@@ -266,10 +265,9 @@ knowledge_bases = Table(
     Column("name", String(200), nullable=False),
     Column("created_at", Float, nullable=False),
     Column("revision", String(32), nullable=False),
-    Column("blob_key", String(200), nullable=False),
+    Column("blob_key", String(200), nullable=False),    # the blob holding it at that revision
     Column("files", Integer, nullable=False, default=0),
     Column("chunks", Integer, nullable=False, default=0),
-    Column("bytes", BigInteger, nullable=False, default=0),
 )
 
 
@@ -382,6 +380,14 @@ def _retryable(e: BaseException) -> bool:
     if code in ("40001", "40P01"):          # serialization failure, deadlock
         return True
     return isinstance(e, OperationalError) and "database is locked" in str(e).lower()
+
+
+def is_unavailable(e: BaseException) -> bool:
+    """Whether `e` means the database could not be reached or had no
+    connection free, rather than a statement it refused."""
+    from sqlalchemy.exc import InterfaceError, TimeoutError as PoolTimeout
+    return (isinstance(e, (OperationalError, InterfaceError, PoolTimeout))
+            or (isinstance(e, DBAPIError) and e.connection_invalidated))
 
 
 @contextmanager

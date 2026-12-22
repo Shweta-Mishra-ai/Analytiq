@@ -15,6 +15,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, JSONResponse
+from starlette.concurrency import run_in_threadpool
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 
@@ -24,6 +25,7 @@ from app.config import config
 from app.api import advanced_analytics, analytics, billing, charts, chat, datasets, ml, reports
 from app.services.auth import AuthMiddleware
 from app.services.cleanup import cleanup_loop, sweep_expired
+from app.services.dataset_store import DatasetGone
 from app.services.user_store import user_store
 
 logger = logging.getLogger(__name__)
@@ -107,6 +109,13 @@ def _caller_key(request: Request) -> str:
     return "ip:" + client_ip(request)
 
 
+def _storage_down(e: Exception) -> bool:
+    """Whether an error means the shared database or object storage could
+    not be reached, which passes, rather than a fault in the app."""
+    from app.services import db
+    return db.is_unavailable(e) or type(e).__module__.startswith("botocore")
+
+
 class GuardMiddleware(BaseHTTPMiddleware):
     """Around every request: a reference id, a request rate, a safe answer
     for any unhandled error, and the security headers.
@@ -123,11 +132,11 @@ class GuardMiddleware(BaseHTTPMiddleware):
         path = request.url.path
         is_api = path.startswith("/api") or path.startswith("/mcp")
         started = time.time()
+        from app.services.dataset_store import begin_request, end_request
         if is_api and path != "/api/health" and request.method != "OPTIONS":
             from app.services.limits import rate_limiter
             if getattr(rate_limiter, "shared", False):
                 # A database round trip: off the event loop.
-                from starlette.concurrency import run_in_threadpool
                 wait = await run_in_threadpool(rate_limiter.allow, _caller_key(request))
             else:
                 wait = rate_limiter.allow(_caller_key(request))
@@ -137,6 +146,9 @@ class GuardMiddleware(BaseHTTPMiddleware):
                     status_code=429, headers={"Retry-After": str(wait)})
                 response.headers["X-Request-ID"] = rid
                 return response
+        # Which version of each dataset this request works from (see
+        # services/dataset_store.py).
+        reads = begin_request()
         try:
             response = await call_next(request)
         except Exception as e:
@@ -144,13 +156,22 @@ class GuardMiddleware(BaseHTTPMiddleware):
             logger.exception("unhandled error ref=%s %s %s user=%s", rid, request.method,
                              path, user)
             from app.services.alerts import record_error
-            record_error(rid, request.method, path, user, e)
+            await run_in_threadpool(record_error, rid, request.method, path, user, e)
             contact = f" at {config.support_email}" if config.support_email else ""
-            response = JSONResponse(
-                {"detail": "Something went wrong on our side. Please try again; if it "
-                           f"keeps happening, contact support{contact} and quote "
-                           f"reference {rid}.",
-                 "reference": rid}, status_code=500)
+            if _storage_down(e):
+                response = JSONResponse(
+                    {"detail": "The service is briefly unavailable. Please try again in a "
+                               f"minute; if it lasts, contact support{contact} and quote "
+                               f"reference {rid}.",
+                     "reference": rid}, status_code=503, headers={"Retry-After": "30"})
+            else:
+                response = JSONResponse(
+                    {"detail": "Something went wrong on our side. Please try again; if it "
+                               f"keeps happening, contact support{contact} and quote "
+                               f"reference {rid}.",
+                     "reference": rid}, status_code=500)
+        finally:
+            end_request(reads)
         took = time.time() - started
         if is_api and (response.status_code >= 500 or took > 30):
             logger.warning("ref=%s %s %s -> %s in %.1fs user=%s", rid, request.method, path,
@@ -178,6 +199,12 @@ if origins:
         allow_methods=["*"],
         allow_headers=["*"],
     )
+
+
+@app.exception_handler(DatasetGone)
+async def _dataset_gone(_request: Request, _exc: DatasetGone):
+    """Deleted while the request was working on it."""
+    return JSONResponse({"detail": "Dataset not found"}, status_code=404)
 
 
 class LoginRequest(BaseModel):
@@ -705,12 +732,11 @@ def admin_get_backup(name: str):
 
 
 @app.delete("/api/admin/users/{username}")
-async def delete_client_user(username: str):
+def delete_client_user(username: str):
     """Offboard a client: removes their account AND cascades to delete
     every dataset and RAG knowledge base they own — a full data wipe,
     not just access revocation."""
     from fastapi import HTTPException
-    from starlette.concurrency import run_in_threadpool
     from app.services.dataset_store import store as dataset_store
     # Owner directories are keyed by the stored (lower-case) name; cascading
     # with the name as typed found nothing, deleted the account anyway and
@@ -719,26 +745,22 @@ async def delete_client_user(username: str):
     if not user_store.exists(username):
         raise HTTPException(404, "No such user")
 
-    def _cascade_delete():
-        removed_ds = []
-        for meta in dataset_store.list_meta(username):
-            if dataset_store.delete(username, meta.dataset_id):
-                removed_ds.append(meta.dataset_id)
-        removed_kbs = []
-        try:
-            # The shared instance, not a fresh RagStore(): the API serves
-            # knowledge bases from that instance's in-memory cache, so
-            # deleting through a second instance left every one of them
-            # readable — and re-savable to disk — until the next restart.
-            from app.rag.vector_store import rag_store as rs
-            for kb in rs.list(username):
-                if rs.delete(username, kb["kb_id"]):
-                    removed_kbs.append(kb["kb_id"])
-        except ImportError:
-            pass
-        return removed_ds, removed_kbs
-
-    removed_ds, removed_kbs = await run_in_threadpool(_cascade_delete)
+    removed_ds = []
+    for meta in dataset_store.list_meta(username):
+        if dataset_store.delete(username, meta.dataset_id):
+            removed_ds.append(meta.dataset_id)
+    removed_kbs = []
+    try:
+        # The shared instance, not a fresh RagStore(): the API serves
+        # knowledge bases from that instance's in-memory cache, so
+        # deleting through a second instance left every one of them
+        # readable — and re-savable to disk — until the next restart.
+        from app.rag.vector_store import rag_store as rs
+        for kb in rs.list(username):
+            if rs.delete(username, kb["kb_id"]):
+                removed_kbs.append(kb["kb_id"])
+    except ImportError:
+        pass
     user_store.delete(username)
     from app.services.credits import credit_store
     credit_store.forget(username)
@@ -747,11 +769,10 @@ async def delete_client_user(username: str):
 
 
 @app.post("/api/admin/cleanup")
-async def run_cleanup():
+def run_cleanup():
     """Manually trigger the storage-lifecycle sweep across every client's
     data (also runs automatically every CLEANUP_INTERVAL_HOURS)."""
-    from starlette.concurrency import run_in_threadpool
-    result = await run_in_threadpool(sweep_expired)
+    result = sweep_expired()
     return {
         "datasets_deleted": result.datasets_deleted,
         "kbs_deleted": result.kbs_deleted,

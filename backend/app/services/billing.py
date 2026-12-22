@@ -680,15 +680,9 @@ class SqlUpiQueue(UpiQueue):
         item = self._new_item(username, p, utr)
 
         def run(c):
-            # One submission per account at a time: lock the account's
-            # credit row, which every account has once it has been charged.
-            self._db.insert_ignore(c, self._db.credit_accounts,
-                                   {"username": username, "paid": 0, "free_day": "",
-                                    "free_used": 0, "unlimited": False, "net": ""},
-                                   ["username"])
-            c.execute(select(self._db.credit_accounts.c.username)
-                      .where(self._db.credit_accounts.c.username == username)
-                      .with_for_update())
+            # One submission per account at a time, so two sent together
+            # cannot both be the last one MAX_PENDING allows.
+            self._db.lock_key(c, "upi-user:" + username)
             if c.execute(select(t.c.id).where(t.c.utr == utr)
                          .where(t.c.status != "rejected")).first():
                 raise HTTPException(409, "That UPI reference has already been submitted.")

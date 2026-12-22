@@ -100,11 +100,22 @@ def _process_kb_upload(kb, name: str, data: bytes) -> dict:
 async def upload_file(kb_id: str, file: UploadFile = File(...),
                        owner: str = Depends(current_owner)):
     from starlette.concurrency import run_in_threadpool
-    kb = _kb_or_404(owner, kb_id)
+    # Reading it can mean fetching tens of megabytes: off the event loop.
+    kb = await run_in_threadpool(_kb_or_404, owner, kb_id)
     from app.api.datasets import read_capped
     data = await read_capped(file, config.max_media_mb)
     name = file.filename or f"upload-{int(time.time())}"
     return await run_in_threadpool(_process_kb_upload, kb, name, data)
+
+
+@router.delete("/kb/{kb_id}/files")
+def remove_file(kb_id: str, name: str, owner: str = Depends(current_owner)):
+    """Take one file out. The limit message has always said "delete a file";
+    there was no way to, short of deleting the whole knowledge base."""
+    kb = _kb_or_404(owner, kb_id)
+    if not kb.remove_file(name):
+        raise HTTPException(404, "No file with that name in this knowledge base")
+    return {"removed": name, "chunks": len(kb.chunks), "files": to_jsonable(kb.files)}
 
 
 @router.post("/kb/{kb_id}/query")

@@ -8,6 +8,7 @@ import logging
 
 from fastapi import APIRouter, Depends, File, Request, UploadFile
 from pydantic import BaseModel
+from starlette.concurrency import run_in_threadpool
 
 from app.config import config
 from app.services import billing
@@ -144,13 +145,15 @@ def paypal_confirm(req: PaypalResult, owner: str = Depends(current_owner)):
 @router.post("/webhook/razorpay")
 async def razorpay_webhook(request: Request):
     body = await request.body()
-    return billing.razorpay_webhook(body, request.headers.get("x-razorpay-signature", ""))
+    return await run_in_threadpool(billing.razorpay_webhook, body,
+                                   request.headers.get("x-razorpay-signature", ""))
 
 
 @router.post("/webhook/stripe")
 async def stripe_webhook(request: Request):
     body = await request.body()
-    return billing.stripe_webhook(body, request.headers.get("stripe-signature", ""))
+    return await run_in_threadpool(billing.stripe_webhook, body,
+                                   request.headers.get("stripe-signature", ""))
 
 
 # ── admin ────────────────────────────────────────────────────
@@ -196,7 +199,6 @@ async def match_upi_statement(file: UploadFile = File(...)):
     """Approve the UPI payments found in a bank or UPI-app statement
     (CSV or Excel): same UTR and same amount."""
     from fastapi import HTTPException
-    from starlette.concurrency import run_in_threadpool
     data = await file.read()
     if len(data) > 10 * 2**20:
         raise HTTPException(413, "A statement larger than 10 MB is not expected.")

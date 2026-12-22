@@ -15,15 +15,20 @@ replaces an object on a single PUT or a completed multipart upload).
 """
 from __future__ import annotations
 
+import errno
+import hashlib
+import hmac
 import logging
 import os
+import pickle
 import shutil
 import tempfile
 import time
 import uuid
+import weakref
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import BinaryIO, Iterator, List, Optional
+from typing import Any, BinaryIO, Iterator, List, Optional
 
 from app.config import config
 
@@ -127,8 +132,14 @@ class LocalBlobStore(BlobStore):
 
     @contextmanager
     def open_read(self, key: str) -> Iterator[BinaryIO]:
-        with open(self.path(key), "rb") as f:
-            yield f
+        try:
+            with open(self.path(key), "rb") as f:
+                yield f
+        except OSError as e:
+            if e.errno == errno.ESTALE:
+                # On a network mount, deleted by another server while open.
+                raise FileNotFoundError(key) from e
+            raise
 
     def delete(self, key: str) -> bool:
         try:
@@ -359,6 +370,83 @@ def folder(name: str) -> BlobStore:
     return Prefixed(store(), name)
 
 
+# ── signed objects ───────────────────────────────────────
+#
+# Frames, analysis results and knowledge bases are stored pickled, and
+# loading a pickle runs whatever code it carries. On one server those files
+# are as trustworthy as the server itself. In a bucket or on a shared mount
+# they are not: anyone who can write there, through a leaked storage key or a
+# wrong policy, could run code on every server. So each file ends with an
+# HMAC made with a key only the shared database holds, and it is checked
+# before anything is loaded. The file's name is part of what is signed, so a
+# file copied over another client's does not pass for it.
+
+_MAGIC = b"analytiq-signed-1\n"
+_MAC_BYTES = 32
+_signing_keys: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()   # engine -> key
+
+
+class BadSignature(ValueError):
+    """The file was not written by these servers, or has been altered."""
+
+
+def _signing_key(eng) -> bytes:
+    from app.services import db
+    eng = eng or db.engine()
+    key = _signing_keys.get(eng)
+    if key is None:
+        key = db.setting("blob_signing_key", lambda: os.urandom(32), eng)
+        _signing_keys[eng] = key
+    return key
+
+
+def _mac_for(store_: BlobStore, key: str, eng) -> "hmac.HMAC":
+    name = (getattr(store_, "prefix", "") + key).encode("utf-8")
+    return hmac.new(_signing_key(eng), len(name).to_bytes(4, "big") + name, hashlib.sha256)
+
+
+class _SigningWriter:
+    def __init__(self, f, mac):
+        self._f, self._mac = f, mac
+
+    def write(self, data) -> int:
+        self._mac.update(data)
+        self._f.write(data)
+        return memoryview(data).nbytes
+
+
+def dump_signed(store_: BlobStore, key: str, obj: Any, eng=None) -> None:
+    """Pickle `obj` to `key`, signed."""
+    mac = _mac_for(store_, key, eng)
+    with store_.open_write(key) as f:
+        f.write(_MAGIC)
+        pickle.dump(obj, _SigningWriter(f, mac), protocol=pickle.HIGHEST_PROTOCOL)
+        f.write(mac.digest())
+
+
+def load_signed(store_: BlobStore, key: str, eng=None) -> Any:
+    """The object `dump_signed` wrote to `key`. FileNotFoundError when there
+    is none; BadSignature, before anything is unpickled, when it is not one
+    these servers wrote."""
+    with store_.open_read(key) as f:
+        end = f.seek(0, os.SEEK_END) - _MAC_BYTES
+        f.seek(0)
+        if end < len(_MAGIC) or f.read(len(_MAGIC)) != _MAGIC:
+            raise BadSignature(f"{key} is not a file these servers wrote")
+        mac = _mac_for(store_, key, eng)
+        left = end - len(_MAGIC)
+        while left:
+            data = f.read(min(left, 1 << 20))
+            if not data:
+                raise BadSignature(f"{key} is cut short")
+            mac.update(data)
+            left -= len(data)
+        if not hmac.compare_digest(mac.digest(), f.read(_MAC_BYTES)):
+            raise BadSignature(f"{key} has been altered, or was signed by another installation")
+        f.seek(len(_MAGIC))
+        return pickle.load(f)  # nosec B301 - the signature was checked just above
+
+
 def stream(f: BinaryIO, chunk: int = 1 << 20) -> Iterator[bytes]:
     while True:
         data = f.read(chunk)
@@ -367,5 +455,5 @@ def stream(f: BinaryIO, chunk: int = 1 << 20) -> Iterator[bytes]:
         yield data
 
 
-__all__ = ["Blob", "BlobStore", "LocalBlobStore", "S3BlobStore", "Prefixed", "store",
-           "folder", "set_store", "stream"]
+__all__ = ["BadSignature", "Blob", "BlobStore", "LocalBlobStore", "S3BlobStore", "Prefixed",
+           "dump_signed", "folder", "load_signed", "set_store", "store", "stream"]

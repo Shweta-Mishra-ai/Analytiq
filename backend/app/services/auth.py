@@ -22,7 +22,9 @@ import logging
 import hmac
 import threading
 import time
+from typing import Optional
 
+from starlette.concurrency import run_in_threadpool
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse
@@ -69,35 +71,38 @@ class AuthMiddleware(BaseHTTPMiddleware):
                 or request.method == "OPTIONS"):
             return await call_next(request)
 
-        if _open_mode():
-            request.state.username = LOCAL_OWNER
-            request.state.is_admin = True
-            return await call_next(request)
-
         header = request.headers.get("authorization", "")
-        token = header[7:] if header.lower().startswith("bearer ") else ""
-
-        if path.startswith("/api/admin"):
-            if token and check_admin_key(token):
-                request.state.username = "admin"
-                request.state.is_admin = True
-                return await call_next(request)
-            # also allow a regular admin-flagged user account
-            user = _user_for_token(token)
-            if user and user.is_admin:
-                request.state.username = user.username
-                request.state.is_admin = True
-                return await call_next(request)
-            return JSONResponse(
-                {"detail": "Admin key required"}, status_code=401)
-
-        user = _user_for_token(token)
-        if user is None:
-            return JSONResponse(
-                {"detail": "Not authenticated"}, status_code=401)
-        request.state.username = user.username
-        request.state.is_admin = False
+        from app.services import db
+        if db.enabled():
+            # Looking the account up is a round trip to the database: off the
+            # event loop, or every other request waits for it.
+            who, refusal = await run_in_threadpool(_identify, path, header)
+        else:
+            who, refusal = _identify(path, header)
+        if who is None:
+            return JSONResponse({"detail": refusal}, status_code=401)
+        request.state.username, request.state.is_admin = who
         return await call_next(request)
+
+
+def _identify(path: str, header: str) -> tuple[Optional[tuple[str, bool]], str]:
+    """Who an /api request is from, as (username, is_admin), or None and the
+    reason it is refused."""
+    if _open_mode():
+        return (LOCAL_OWNER, True), ""
+    token = header[7:] if header.lower().startswith("bearer ") else ""
+    if path.startswith("/api/admin"):
+        if token and check_admin_key(token):
+            return ("admin", True), ""
+        # also allow a regular admin-flagged user account
+        user = _user_for_token(token)
+        if user and user.is_admin:
+            return (user.username, True), ""
+        return None, "Admin key required"
+    user = _user_for_token(token)
+    if user is None:
+        return None, "Not authenticated"
+    return (user.username, False), ""
 
 
 def _user_for_token(token: str):

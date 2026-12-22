@@ -10,7 +10,7 @@ from typing import List, Optional
 
 from app.config import config
 from app.rag.extractors import IMAGE_EXTS, VIDEO_EXTS, extract
-from app.rag.vector_store import KnowledgeBase, kb_lock
+from app.rag.vector_store import KnowledgeBase
 
 logger = logging.getLogger(__name__)
 
@@ -91,13 +91,12 @@ def ingest_file(kb: KnowledgeBase, filename: str, data: bytes) -> dict:
         raise ValueError(f"No text could be extracted from {filename}")
     chunks = chunk_passages(passages)
     kind = file_kind(filename)
-    # Extraction above is the slow part and runs unlocked; the check and the
-    # append must happen together or concurrent uploads race (see kb_lock).
-    with kb_lock(kb):
-        replaced = sum(1 for c in kb.chunks if c.get("source") == filename)
-        check_ingest_limits(kb, len(chunks) - replaced,
-                            replacing=any(f.get("filename") == filename for f in kb.files))
-        kb.add_chunks(chunks, filename, kind)
+
+    def check(current) -> None:
+        already = sum(1 for c in current.chunks if c.get("source") == filename)
+        check_ingest_limits(current, len(chunks) - already,
+                            replacing=any(f.get("filename") == filename for f in current.files))
+    replaced = kb.add_chunks(chunks, filename, kind, check)
     preview = passages[0]["text"][:600]
     return {"filename": filename, "kind": kind, "replaced": bool(replaced),
             "chunks_added": len(chunks), "preview": preview,
@@ -188,10 +187,10 @@ Rules:
 - Answer ONLY from the provided context. The context is the entire world;
   your own knowledge of the subject is not evidence and must not appear in
   the answer.
-- If the context does not contain the answer, say exactly what is missing
-  and stop. A short "the uploaded material does not cover X" is a correct
-  and useful answer — a plausible answer assembled from adjacent material
-  is not.
+- If the context does not contain the answer, reply with one line starting
+  "NOT COVERED:" that says exactly what is missing, and stop. "NOT COVERED:
+  the uploaded material does not mention X" is a correct and useful answer —
+  a plausible answer assembled from adjacent material is not.
 - Cite sources inline like [1], [2] matching the numbered context blocks.
   Every factual claim needs a citation.
 - Quote exact numbers from the context, never invent, round or estimate
@@ -206,6 +205,19 @@ NOT_IN_KB = (
     "left unanswered. Upload the document that covers it, or rephrase using "
     "the wording your documents use."
 )
+
+
+_NOT_COVERED = "NOT COVERED:"
+
+
+def _not_covered(answer: str) -> Optional[str]:
+    """The model's explanation when it says the documents do not hold the
+    answer (see QA_SYSTEM), else None."""
+    text = (answer or "").strip().lstrip("*_#> ")
+    if not text.upper().startswith(_NOT_COVERED):
+        return None
+    why = text[len(_NOT_COVERED):].strip().lstrip("*_ ").strip()
+    return why[:1].upper() + why[1:] if why else NOT_IN_KB
 
 
 def _citation_count(answer: str) -> int:
@@ -280,10 +292,15 @@ def answer_question(kb: KnowledgeBase, question: str, k: int = 6) -> dict:
     except NoModelAvailable as e:
         answer, extractive = _extractive_answer(question, hits, str(e)), True
 
+    # The passages were near the question and still did not answer it. This
+    # used to be shown as an answer that cites no source, with a warning not
+    # to trust it, when it is the most trustworthy reply there is.
+    missing = None if extractive else _not_covered(answer)
+    if missing:
+        return {"answer": missing, "sources": [], "grounded": False}
+
     # An answer citing nothing was not written from the passages supplied,
-    # whatever it says. Flagging it is honest; suppressing it would throw
-    # away a legitimate "the material does not cover this" reply, which
-    # also carries no citation.
+    # whatever it says: shown, and flagged.
     cited = _citation_count(answer)
     return {
         "answer": answer,

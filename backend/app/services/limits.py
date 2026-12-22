@@ -19,7 +19,6 @@ All are settings (see config.py) so they can follow the size of the server.
 from __future__ import annotations
 
 import logging
-import os
 import shutil
 import threading
 import time
@@ -80,26 +79,17 @@ def heavy_job(what: str = "request"):
 
 # ── storage ──────────────────────────────────────────────
 
-def _dir_bytes(path: str) -> int:
-    total = 0
-    for root, _dirs, files in os.walk(path):
-        for name in files:
-            try:
-                total += os.path.getsize(os.path.join(root, name))
-            except OSError:
-                pass
-    return total
-
-
 def owner_usage(owner: str) -> dict:
-    """What a client stores: bytes on disk and number of datasets."""
+    """What a client stores: bytes held (datasets and knowledge bases) and
+    number of datasets."""
     from app.services.dataset_store import store
-    ds_dir = os.path.join(store.base_dir, store._safe(owner))
-    rag_dir = os.path.join(config.data_dir, "rag", store._safe(owner))
-    used = (_dir_bytes(ds_dir) if os.path.isdir(ds_dir) else 0) + \
-           (_dir_bytes(rag_dir) if os.path.isdir(rag_dir) else 0)
-    n = len([d for d in os.listdir(ds_dir)]) if os.path.isdir(ds_dir) else 0
-    return {"used_mb": round(used / 2**20, 1), "datasets": n,
+    used = store.bytes_stored(owner)
+    try:
+        from app.rag.vector_store import rag_store
+        used += rag_store.bytes_stored(owner)
+    except ImportError:
+        pass  # RAG deps not installed in this environment
+    return {"used_mb": round(used / 2**20, 1), "datasets": store.count(owner),
             "quota_mb": config.max_storage_mb_per_owner,
             "max_datasets": config.max_datasets_per_owner}
 
@@ -124,6 +114,9 @@ def check_storage(owner: str, incoming_bytes: int) -> None:
             413, "This upload would pass your storage limit ({:.0f} MB used of {} MB). "
                  "Delete datasets you no longer need, then upload again.".format(
                      usage["used_mb"], config.max_storage_mb_per_owner))
+    from app.services import blobs
+    if blobs.store().kind != "local":
+        return            # object storage has no disk to fill
     try:
         free_mb = shutil.disk_usage(config.data_dir).free / 2**20
     except OSError:
