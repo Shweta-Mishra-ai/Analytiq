@@ -1,0 +1,187 @@
+"""
+services/status.py — whether this server is set up and working: what it logs
+when it starts, what /api/health answers and what the admin screen shows.
+
+With several servers the answers depend on the shared database and storage,
+which can be out of reach just when somebody looks. Nothing here waits long
+for them or fails because of them: a health check that failed with the
+database would have every server restarted for a fault none of them has.
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import shutil
+import threading
+import time
+from typing import Any, Callable, List, Optional, TypeVar
+
+from app.config import config
+from app.services import blobs, db
+
+logger = logging.getLogger(__name__)
+
+T = TypeVar("T")
+
+
+def is_outage(e: BaseException) -> bool:
+    """Whether an error means the shared database or object storage could
+    not be reached, which passes, rather than a fault in the app."""
+    return db.is_unavailable(e) or type(e).__module__.startswith("botocore")
+
+
+def _reason(e: BaseException) -> str:
+    return (str(getattr(e, "orig", None) or e).strip().splitlines() or [type(e).__name__])[0][:300]
+
+
+# ── what needs the operator's attention ──────────────────
+
+def problems() -> List[str]:
+    """What is wrong with how this server is set up, in words for whoever
+    runs it."""
+    from app.services.auth import setup_required
+    from app.services.user_store import user_store
+    out: List[str] = []
+    if db.enabled():
+        try:
+            db.engine()
+        except Exception as e:
+            return [f"The shared database (DATABASE_URL) cannot be reached: {_reason(e)}"]
+    if setup_required():
+        out.append("APP_ADMIN_KEY is not set and there are no accounts: every request is "
+                   "refused until it is set (REQUIRE_AUTH is on).")
+    if db.enabled():
+        try:
+            blobs.store().check()
+            if not blobs.belongs_here():
+                out.append("The file storage belongs to another installation's database. "
+                           "Clients' files will not be found, and nothing in it is cleaned "
+                           "up. Check DATABASE_URL, S3_BUCKET and S3_PREFIX.")
+        except Exception as e:
+            out.append(f"The file storage cannot be used: {_reason(e)}")
+        if os.path.exists(os.path.join(config.data_dir, "users.pkl")) and user_store.is_empty():
+            out.append("DATA_DIR holds the accounts and data of a single server, and the "
+                       "shared database is empty. Run: python -m app.migrate")
+    return out
+
+
+def log_problems() -> None:
+    """At startup: say what is wrong now, not at the first client's request."""
+    try:
+        for p in problems():
+            logger.error("%s", p)
+    except Exception:
+        logger.exception("the startup checks could not be completed")
+
+
+# ── /api/health ───────────────────────────────────────────
+
+_FRESH_SEC = 5
+_WAIT_SEC = 3
+_seen: dict = {"at": 0.0, "state": None}
+_looking = threading.Lock()
+
+
+def _look() -> dict:
+    from app.services.auth import _open_mode, setup_required
+    state = {"setup_required": setup_required(), "auth_required": not _open_mode()}
+    if db.enabled():
+        state["database"] = "ok" if db.ping() else "unreachable"
+    return state
+
+
+def _look_once() -> Optional[dict]:
+    """Ask the database, unless another request is asking it already."""
+    if not _looking.acquire(blocking=False):
+        return _seen["state"]
+    try:
+        _seen["state"], _seen["at"] = _look(), time.time()
+        return _seen["state"]
+    finally:
+        _looking.release()
+
+
+async def sign_in_state() -> dict:
+    """Whether signing in is needed and possible. Anyone may ask, and load
+    balancers do all the time, so the database is asked at most every few
+    seconds and never waited on for long."""
+    if not db.enabled():
+        return _look()
+    if _seen["state"] is not None and time.time() - _seen["at"] < _FRESH_SEC:
+        return _seen["state"]
+    try:
+        state = await asyncio.wait_for(asyncio.to_thread(_look_once), _WAIT_SEC)
+        if state is not None:
+            return state
+    except Exception as e:
+        logger.warning("health: the shared database did not answer: %s", _reason(e))
+    return {"setup_required": False, "auth_required": True, "database": "unreachable"}
+
+
+# ── the admin screen ──────────────────────────────────────
+
+def _memory_mb() -> Optional[int]:
+    try:
+        with open("/proc/self/status") as f:
+            for line in f:
+                if line.startswith("VmRSS"):
+                    return int(line.split()[1]) // 1024
+    except OSError:
+        pass
+    return None
+
+
+def overview() -> dict:
+    """What the server is doing, how much room it has and what is wrong. A
+    part that cannot be read is listed under `problems`; the rest still
+    shows, as this is where somebody looks when things are broken."""
+    from app.services.alerts import recent_errors
+    from app.services.backups import list_backups
+    from app.services.dataset_store import store as dataset_store
+    from app.services.limits import job_gate
+    from app.services.user_store import user_store
+    wrong: List[str] = []
+
+    def part(what: str, fn: Callable[[], T], default: T) -> T:
+        try:
+            return fn()
+        except Exception as e:
+            logger.warning("admin status: %s unavailable", what, exc_info=True)
+            wrong.append(f"{what} could not be read: {_reason(e)}")
+            return default
+
+    wrong += part("The setup", problems, [])
+    disk = part("The data disk", lambda: shutil.disk_usage(_disk_folder()), None)
+    out: dict[str, Any] = {
+        "memory_mb": _memory_mb(), "heavy_jobs": job_gate.stats(),
+        "datasets_in_memory": dataset_store.memory_stats(),
+        "disk_free_mb": disk.free // 2**20 if disk else 0,
+        "disk_total_mb": disk.total // 2**20 if disk else 0,
+        "clients": part("The accounts", lambda: len(user_store.list()), 0),
+        "recent_errors": recent_errors()[:20],
+        "alerts_configured": bool(config.alert_webhook_url),
+        "backups": part("The backups", list_backups, []),
+        "backup_every_hours": config.backup_every_hours,
+        "server": db.INSTANCE_ID,
+        "storage": {"database": _database_kind(), "files": part(
+            "The file storage", lambda: blobs.store().kind, "unknown")},
+        "limits": {"max_file_mb": config.max_file_mb,
+                   "max_storage_mb_per_client": config.max_storage_mb_per_owner,
+                   "max_datasets_per_client": config.max_datasets_per_owner,
+                   "data_ttl_days": config.data_ttl_days}}
+    out["problems"] = wrong
+    return out
+
+
+def _disk_folder() -> str:
+    """The folder whose disk fills up: the data, or with object storage the
+    temporary files."""
+    import tempfile
+    return config.data_dir if os.path.isdir(config.data_dir) else tempfile.gettempdir()
+
+
+def _database_kind() -> str:
+    if not db.enabled():
+        return "files"
+    return "sqlite" if db.normalize_url(config.database_url).startswith("sqlite") else "postgresql"

@@ -31,6 +31,7 @@ from dataclasses import dataclass
 from typing import Any, BinaryIO, Iterator, List, Optional
 
 from app.config import config
+from app.services.files import replacing
 
 logger = logging.getLogger(__name__)
 
@@ -78,6 +79,13 @@ class BlobStore:
         """A file on this server's disk holding `key`, when there is one."""
         return None
 
+    def check(self) -> None:
+        """Raise, with the reason, if the store cannot be used."""
+
+    def sweep_temporary(self, older_than: float = 6 * 3600) -> int:
+        """Delete half-written files a server that was killed left behind."""
+        return 0
+
     # conveniences ---------------------------------------------------------
     def read_bytes(self, key: str) -> Optional[bytes]:
         try:
@@ -119,16 +127,8 @@ class LocalBlobStore(BlobStore):
     def open_write(self, key: str) -> Iterator[BinaryIO]:
         final = self.path(key)
         os.makedirs(os.path.dirname(final), exist_ok=True)
-        tmp = "{}.tmp-{}".format(final, uuid.uuid4().hex[:8])
-        try:
-            with open(tmp, "wb") as f:
-                yield f
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(tmp, final)
-        finally:
-            if os.path.exists(tmp):
-                os.unlink(tmp)
+        with replacing(final) as f:
+            yield f
 
     @contextmanager
     def open_read(self, key: str) -> Iterator[BinaryIO]:
@@ -162,6 +162,23 @@ class LocalBlobStore(BlobStore):
 
     def exists(self, key: str) -> bool:
         return os.path.isfile(self.path(key))
+
+    def check(self) -> None:
+        if not os.access(self.root, os.W_OK):
+            raise PermissionError(f"{self.root} is not writable")
+
+    def sweep_temporary(self, older_than: float = 6 * 3600) -> int:
+        cutoff, n = time.time() - older_than, 0
+        for folder, _dirs, files in os.walk(self.root):
+            for name in files:
+                full = os.path.join(folder, name)
+                try:
+                    if ".tmp-" in name and os.path.getmtime(full) < cutoff:
+                        os.unlink(full)
+                        n += 1
+                except OSError:
+                    logger.warning("could not remove %s", full, exc_info=True)
+        return n
 
     def list(self, prefix: str = "") -> List[Blob]:
         # Walk only the folder the prefix is in.
@@ -366,8 +383,53 @@ class Prefixed(BlobStore):
 
 
 def folder(name: str) -> BlobStore:
-    """The deployment's store, under `name/` (datasets, rag, mcp_reports...)."""
-    return Prefixed(store(), name)
+    """The deployment's store, under `name/` (datasets, rag, mcp_reports...).
+
+    Several servers use folders of their own, under `shared/`. On a DATA_DIR
+    that a single server used before, its files would otherwise be in the
+    shared store's folders with nothing in the database pointing at them,
+    and the cleanup would delete them as leftovers: every client's data,
+    before anyone had run app.migrate."""
+    from app.services import db
+    return Prefixed(store(), "shared/" + name if db.enabled() else name)
+
+
+# ── whose storage this is ────────────────────────────────
+
+_MARKER = "shared/installation"
+
+
+def installation_id(eng=None) -> str:
+    """The id of the shared database's installation."""
+    from app.services import db
+    return bytes(db.setting("installation_id", lambda: uuid.uuid4().hex.encode("ascii"),
+                            eng)).decode("ascii")
+
+
+def storage_owner(store_: Optional[BlobStore] = None) -> Optional[str]:
+    """The installation whose servers used this storage first; None when no
+    server has yet."""
+    mark = (store_ or store()).read_bytes(_MARKER)
+    return mark.decode("ascii", "replace").strip() if mark is not None else None
+
+
+def mark_storage(ident: str, store_: Optional[BlobStore] = None) -> None:
+    (store_ or store()).write_bytes(_MARKER, ident.encode("ascii"))
+
+
+def belongs_here(store_: Optional[BlobStore] = None, eng=None) -> bool:
+    """Whether the storage is this database's.
+
+    The cleanup deletes files no row of the database points at. Run against
+    storage that belongs to another installation (a test server given the
+    production bucket, a new database put in front of old files) that would
+    be every client's data. So the first server to use the storage marks it
+    with its database's id, and where the two differ nothing is cleaned."""
+    mine, marked = installation_id(eng), storage_owner(store_)
+    if marked is None:
+        mark_storage(mine, store_)
+        return True
+    return marked == mine
 
 
 # ── signed objects ───────────────────────────────────────
@@ -456,4 +518,5 @@ def stream(f: BinaryIO, chunk: int = 1 << 20) -> Iterator[bytes]:
 
 
 __all__ = ["BadSignature", "Blob", "BlobStore", "LocalBlobStore", "S3BlobStore", "Prefixed",
-           "dump_signed", "folder", "load_signed", "set_store", "store", "stream"]
+           "belongs_here", "dump_signed", "folder", "installation_id", "load_signed",
+           "mark_storage", "set_store", "storage_owner", "store", "stream"]

@@ -15,7 +15,6 @@ confirm the setup with your CA.
 from __future__ import annotations
 
 import io
-import json
 import logging
 import os
 import threading
@@ -24,6 +23,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 from app.config import config
+from app.services import files
 
 logger = logging.getLogger(__name__)
 
@@ -68,24 +68,28 @@ class InvoiceBook:
                                  "invoices.json")
         os.makedirs(os.path.dirname(self.path), exist_ok=True)
         with self._lock:
-            self._data = {"invoices": [], "counters": {}}
-            if os.path.exists(self.path):
-                with open(self.path, encoding="utf-8") as f:
-                    self._data = json.load(f)
+            self._data = self._load()
+
+    def _load(self) -> dict:
+        return files.load_json(self.path, {"invoices": [], "counters": {}})
 
     def _save(self):
-        tmp = self.path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(self._data, f)
-        os.replace(tmp, self.path)
+        try:
+            files.save_json(self.path, self._data)
+        except BaseException:
+            # An invoice that is not on disk was not issued: its number goes
+            # to the next one, so nobody may be shown it meanwhile.
+            self._data = self._load()
+            raise
 
     def issue(self, *, user: str, email: str, description: str, credits: int,
-              amount: int, currency: str, provider: str, ref: str) -> dict:
-        """The invoice for payment `ref`, issued now if it has none yet."""
+              amount: int, currency: str, provider: str, ref: str) -> tuple[dict, bool]:
+        """The invoice for payment `ref`, issued now if it has none yet;
+        and whether it was issued now."""
         with self._lock:
             for inv in self._data["invoices"]:
                 if inv["ref"] == ref:
-                    return dict(inv)
+                    return dict(inv), False
             now = time.time()
             fy = _fy(now)
             seq = self._data["counters"].get(fy, 0) + 1
@@ -95,7 +99,7 @@ class InvoiceBook:
                                currency=currency, provider=provider, ref=ref)
             self._data["invoices"].append(inv)
             self._save()
-            return dict(inv)
+            return dict(inv), True
 
     def for_user(self, user: str) -> list[dict]:
         with self._lock:
@@ -108,10 +112,10 @@ class InvoiceBook:
                     return dict(i)
         return None
 
-    def all(self) -> list[dict]:
-        """Every invoice, newest first (the admin's sales overview)."""
+    def all(self, since: float = 0.0) -> list[dict]:
+        """Every invoice issued after `since`, newest first."""
         with self._lock:
-            return [dict(i) for i in self._data["invoices"]][::-1]
+            return [dict(i) for i in self._data["invoices"] if i["issued_at"] > since][::-1]
 
 
 class SqlInvoiceBook(InvoiceBook):
@@ -158,7 +162,7 @@ class SqlInvoiceBook(InvoiceBook):
         return self._inv(row) if row is not None else None
 
     def issue(self, *, user: str, email: str, description: str, credits: int,
-              amount: int, currency: str, provider: str, ref: str) -> dict:
+              amount: int, currency: str, provider: str, ref: str) -> tuple[dict, bool]:
         from sqlalchemy import insert, select, update
         from sqlalchemy.exc import IntegrityError
         t, ctr = self._db.invoices, self._db.invoice_counters
@@ -170,7 +174,7 @@ class SqlInvoiceBook(InvoiceBook):
         def run(c):
             found = existing(c)
             if found:
-                return found
+                return found, False
             now = time.time()
             fy = _fy(now)
             self._db.insert_ignore(c, ctr, {"fy": fy, "seq": 0}, ["fy"])
@@ -180,13 +184,13 @@ class SqlInvoiceBook(InvoiceBook):
             # waited for the counter.
             found = existing(c)
             if found:
-                return found
+                return found, False
             c.execute(update(ctr).where(ctr.c.fy == fy).values(seq=seq))
             inv = _new_invoice(number_fy=fy, seq=seq, now=now, user=user, email=email,
                                description=description, credits=credits, amount=amount,
                                currency=currency, provider=provider, ref=ref)
             c.execute(insert(t).values(**self._row(inv)))
-            return inv
+            return inv, True
         try:
             return self._db.atomic(run, self._eng())
         except IntegrityError:
@@ -194,7 +198,7 @@ class SqlInvoiceBook(InvoiceBook):
             # moment (its transaction, counter included, is rolled back).
             found = self._by("ref", ref)
             if found:
-                return found
+                return found, False
             raise
 
     def for_user(self, user: str) -> list[dict]:
@@ -208,11 +212,12 @@ class SqlInvoiceBook(InvoiceBook):
     def get(self, number: str) -> Optional[dict]:
         return self._by("number", number)
 
-    def all(self) -> list[dict]:
+    def all(self, since: float = 0.0) -> list[dict]:
         from sqlalchemy import select
         t = self._db.invoices
         with self._db.transaction(self._eng()) as c:
-            rows = c.execute(select(t).order_by(t.c.issued_at.desc())).all()
+            rows = c.execute(select(t).where(t.c.issued_at > since)
+                             .order_by(t.c.issued_at.desc())).all()
         return [self._inv(r) for r in rows]
 
 
@@ -294,17 +299,18 @@ def render_pdf(inv: dict) -> bytes:
 
 def issue_and_send(*, user: str, description: str, credits: int, amount: int,
                    currency: str, provider: str, ref: str) -> dict:
-    """Issue the invoice for a completed payment and email it, if mail is
-    set up and the account has an address. Mail trouble never undoes the
-    payment: the invoice stays downloadable on the Billing page."""
+    """Issue the invoice for a completed payment, unless it has one, and
+    email a new one, if mail is set up and the account has an address. Mail
+    trouble never undoes the payment: the invoice stays downloadable on the
+    Billing page."""
     from app.services.user_store import user_store
     account = user_store.get(user)
     email = account.email if account else ""
-    inv = invoice_book.issue(user=user, email=email, description=description,
-                             credits=credits, amount=amount, currency=currency,
-                             provider=provider, ref=ref)
+    inv, new = invoice_book.issue(user=user, email=email, description=description,
+                                  credits=credits, amount=amount, currency=currency,
+                                  provider=provider, ref=ref)
     from app.services import emails
-    if email and emails.enabled():
+    if new and email and emails.enabled():
         try:
             emails.send(email, f"Your {config.app_name} receipt {inv['number']}",
                         f"Hello {user},\n\nThank you for your payment of "

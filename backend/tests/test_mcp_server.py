@@ -128,11 +128,12 @@ def test_links_to_private_addresses_are_refused():
 
 def test_download_links_are_signed_and_expire(tmp_path, monkeypatch):
     from app import mcp_server
-    monkeypatch.setattr(mcp_server, "report_dir", lambda: str(tmp_path))
+    from app.services.blobs import LocalBlobStore
+    monkeypatch.setattr(mcp_server, "_reports", lambda: LocalBlobStore(str(tmp_path)))
     (tmp_path / "r.pdf").write_bytes(b"%PDF-1.4")
     exp = int(time.time()) + 60
     good = mcp_server._sign("r.pdf", exp)
-    assert mcp_server.verify_download("r.pdf", exp, good) == str(tmp_path / "r.pdf")
+    assert mcp_server.verify_download("r.pdf", exp, good) == b"%PDF-1.4"
     assert mcp_server.verify_download("r.pdf", exp, "0" * 32) is None
     assert mcp_server.verify_download("r.pdf", exp + 1, good) is None
     past = int(time.time()) - 1

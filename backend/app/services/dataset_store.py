@@ -596,6 +596,28 @@ class DatasetStore:
         that opens a dataset's files together (the backup); keep it short."""
         return self._lock
 
+    def sweep_orphans(self, older_than: float = 86400) -> int:
+        """Delete the folders of uploads that never finished and of datasets
+        a delete left part of: no metadata, nothing changed for `older_than`
+        seconds. They are in no list, so nothing else would ever remove them,
+        and they count against their owner's storage."""
+        import shutil
+        cutoff, removed = time.time() - older_than, 0
+        for owner in os.listdir(self.base_dir):
+            owner_dir = os.path.join(self.base_dir, owner)
+            for ds_id in (os.listdir(owner_dir) if os.path.isdir(owner_dir) else ()):
+                d = os.path.join(owner_dir, ds_id)
+                with self._lock:
+                    if not os.path.isdir(d) or os.path.exists(os.path.join(d, "meta.pkl")):
+                        continue
+                    times = [os.path.getmtime(os.path.join(d, n)) for n in os.listdir(d)]
+                    if max(times, default=os.path.getmtime(d)) < cutoff:
+                        shutil.rmtree(d, ignore_errors=True)
+                        removed += 1
+        if removed:
+            logger.info("removed %d unfinished or half-deleted datasets", removed)
+        return removed
+
     def _list(self, owner: Optional[str]) -> list[DatasetMeta]:
         if owner is None:
             out: list[DatasetMeta] = []
@@ -907,7 +929,7 @@ class SharedDatasetStore(DatasetStore):
                            owner, ds_id, exc_info=True)
         return existed
 
-    def sweep_orphans(self, older_than: float = 6 * 3600) -> int:
+    def sweep_orphans(self, older_than: float = 86400) -> int:
         """Delete files no dataset row points at: left by a server that
         stopped mid-upload or mid-change, or by a delete storage refused.
         Only files older than `older_than` seconds, since an upload writes

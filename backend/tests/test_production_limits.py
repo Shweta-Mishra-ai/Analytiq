@@ -292,12 +292,11 @@ def test_connector_keys_need_an_account_and_survive_nonsense(client):
 # ── backups ──────────────────────────────────────────────
 
 def test_snapshots_are_kept_on_disk_pruned_and_never_nest(client, tenant, monkeypatch):
-    import os
     from app.services import backups
     headers, _ = tenant
     assert _upload(client, headers).status_code == 200
     for b in backups.list_backups():
-        os.unlink(os.path.join(backups.backup_dir(), b["name"]))
+        backups.delete_backup(b["name"])
     monkeypatch.setattr(config, "backup_keep", 2)
     stamps = iter(["20260101-000001", "20260101-000002", "20260101-000003"])
     monkeypatch.setattr(backups.time, "strftime", lambda _f: next(stamps))
@@ -312,7 +311,7 @@ def test_snapshots_are_kept_on_disk_pruned_and_never_nest(client, tenant, monkey
     assert client.get("/api/admin/backups/..%2Fusers.pkl", headers=ADMIN).status_code == 404
     assert client.get(f"/api/admin/backups/{listed[0]['name']}", headers=headers).status_code == 401
     for b in backups.list_backups():
-        os.unlink(os.path.join(backups.backup_dir(), b["name"]))
+        backups.delete_backup(b["name"])
 
 
 def test_a_snapshot_is_skipped_when_it_would_fill_the_disk(monkeypatch):

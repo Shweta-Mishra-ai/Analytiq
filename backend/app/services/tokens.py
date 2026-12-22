@@ -47,10 +47,12 @@ def _get_secret() -> bytes:
         with open(path, "rb") as f:
             _secret_cache = f.read()
     else:
-        _secret_cache = os.urandom(32)
-        with open(path, "wb") as f:
-            f.write(_secret_cache)
-        os.chmod(path, 0o600)
+        from app.services.files import replacing
+        fresh = os.urandom(32)
+        with replacing(path) as f:
+            os.chmod(f.name, 0o600)       # before there is anything to read
+            f.write(fresh)
+        _secret_cache = fresh
     return _secret_cache
 
 

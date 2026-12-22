@@ -33,6 +33,7 @@ import logging
 import os
 import random
 import socket
+import threading
 import time
 import uuid
 from contextlib import contextmanager
@@ -284,7 +285,7 @@ def make_engine(url: str) -> Engine:
             raise ValueError("DATABASE_URL must name a SQLite file that every worker "
                              "opens, not an in-memory database.")
         eng = create_engine(url, connect_args={"timeout": 60, "check_same_thread": False},
-                            pool_pre_ping=True)
+                            pool_pre_ping=True, hide_parameters=True)
 
         @event.listens_for(eng, "connect")
         def _sqlite_connect(dbapi_conn, _record):
@@ -306,40 +307,113 @@ def make_engine(url: str) -> Engine:
     return create_engine(
         url, pool_pre_ping=True, pool_recycle=1800,
         pool_size=max(1, config.db_pool_size), max_overflow=max(0, config.db_pool_size * 2),
-        pool_timeout=30)
+        pool_timeout=30,
+        # An error's text goes to the log and the admin screen: without the
+        # password hashes and addresses of the statement that failed.
+        hide_parameters=True,
+        connect_args={
+            # A database that does not answer is an error in seconds, not a
+            # request that hangs for minutes.
+            "connect_timeout": 5,
+            "keepalives": 1, "keepalives_idle": 30, "keepalives_interval": 10,
+            "keepalives_count": 3,
+            # Prepared statements belong to one connection; a pooler in
+            # transaction mode (Neon, Supabase, PgBouncer) hands the next
+            # statement to another, which does not know them.
+            "prepare_threshold": None})
+
+
+class Unavailable(RuntimeError):
+    """The database could not be reached a moment ago."""
+
+
+_engine_lock = threading.Lock()
+_last_failure = (0.0, "")            # when the first connection last failed, and why
+_RECONNECT_SEC = 3
 
 
 def engine() -> Engine:
-    """The shared engine (created, with the schema, on first use)."""
-    global _engine
-    if _engine is None:
-        if not enabled():
-            raise RuntimeError("DATABASE_URL is not set")
-        eng = make_engine(config.database_url)
-        create_schema(eng)
-        _engine = eng
+    """The shared engine (created, with the schema, on first use).
+
+    While the database cannot be reached, one request in a few seconds
+    tries it and the rest are told at once: they would otherwise queue for
+    this lock, each waiting out the connection timeout in turn."""
+    global _engine, _last_failure
+    if _engine is not None:
+        return _engine
+    with _engine_lock:
+        if _engine is None:
+            if not enabled():
+                raise RuntimeError("DATABASE_URL is not set")
+            when, why = _last_failure
+            if time.time() - when < _RECONNECT_SEC:
+                raise Unavailable("the database cannot be reached: " + why)
+            eng = make_engine(config.database_url)
+            try:
+                create_schema(eng)
+            except Exception as e:
+                eng.dispose()
+                _last_failure = (time.time(), str(getattr(e, "orig", None) or e))
+                raise
+            _engine = eng
     return _engine
 
 
 def set_engine(eng: Optional[Engine]) -> None:
     """Point the module at another engine (tests)."""
-    global _engine
-    _engine = eng
+    global _engine, _last_failure
+    _engine, _last_failure = eng, (0.0, "")
 
 
 def create_schema(eng: Engine) -> None:
-    """Create any missing table. Safe on every start of every server: two
-    servers starting together may both try, and the loser's error is the
-    table now existing."""
+    """Create any missing table, and any column a newer release added to one
+    that exists. Safe on every start of every server: two servers starting
+    together may both try, and the loser's error is that it now exists."""
     for attempt in range(5):
         try:
             metadata.create_all(eng)
+            _add_missing_columns(eng)
             return
         except DBAPIError as e:
-            if attempt == 4:
+            # SQLite reports "table already exists" as the same kind of error
+            # Postgres uses for a server that is not there.
+            away = eng.dialect.name != "sqlite" and is_unavailable(e)
+            if attempt == 4 or away:
                 raise
             logger.info("schema creation raced another server (%s); retrying", e.orig)
             time.sleep(0.2 * (attempt + 1))
+
+
+def _add_missing_columns(eng: Engine) -> None:
+    """create_all leaves an existing table as it is, so a release that adds
+    a column would fail on every database made by an earlier one. A column
+    added to a table above must therefore be nullable or have a default that
+    is a plain value."""
+    from sqlalchemy import inspect
+    from sqlalchemy.schema import CreateColumn
+    found = inspect(eng)
+    for table in metadata.sorted_tables:
+        have = {c["name"] for c in found.get_columns(table.name)}
+        for col in table.columns:
+            if col.name in have:
+                continue
+            ddl = "ALTER TABLE {} ADD COLUMN {}".format(
+                table.name, CreateColumn(col).compile(eng))
+            if not col.nullable:
+                default = col.default.arg if col.default is not None else None
+                if isinstance(default, bool):
+                    literal = "TRUE" if default else "FALSE"
+                elif isinstance(default, (int, float)):
+                    literal = repr(default)
+                elif isinstance(default, str):
+                    literal = "'{}'".format(default.replace("'", "''"))
+                else:
+                    raise RuntimeError(f"{table.name}.{col.name} is new and required, "
+                                       "but has no plain default to give existing rows")
+                ddl += " DEFAULT " + literal
+            with eng.begin() as conn:
+                conn.exec_driver_sql(ddl)
+            logger.info("database updated: added %s.%s", table.name, col.name)
 
 
 def dialect(conn: Connection) -> str:
@@ -386,15 +460,41 @@ def is_unavailable(e: BaseException) -> bool:
     """Whether `e` means the database could not be reached or had no
     connection free, rather than a statement it refused."""
     from sqlalchemy.exc import InterfaceError, TimeoutError as PoolTimeout
-    return (isinstance(e, (OperationalError, InterfaceError, PoolTimeout))
+    return (isinstance(e, (Unavailable, OperationalError, InterfaceError, PoolTimeout))
             or (isinstance(e, DBAPIError) and e.connection_invalidated))
+
+
+_open = threading.local()       # the engines this thread has a transaction on
 
 
 @contextmanager
 def transaction(eng: Optional[Engine] = None) -> Iterator[Connection]:
-    """One transaction: committed on success, rolled back on any error."""
-    with (eng or engine()).begin() as conn:
-        yield conn
+    """One transaction: committed on success, rolled back on any error.
+
+    Never one inside another: on SQLite the inner one would wait for the
+    outer one's lock until it gave up, and on Postgres a busy server would
+    run out of connections with every request holding one and waiting for
+    another. Code that needs both passes the connection along."""
+    eng = eng or engine()
+    held = _open.__dict__.setdefault("engines", set())
+    if id(eng) in held:
+        raise RuntimeError("a database transaction was opened inside another")
+    held.add(id(eng))
+    try:
+        with eng.begin() as conn:
+            yield conn
+    finally:
+        held.discard(id(eng))
+
+
+def _bound_waits(conn: Connection) -> None:
+    """A server that freezes while it holds a lock must not freeze the rest:
+    waiting for a lock ends in an error after 15 seconds, and a transaction
+    left idle for a minute is ended, its locks with it. Set per transaction,
+    as a pooler hands the connection to somebody else afterwards."""
+    if dialect(conn) == "postgresql":
+        conn.execute(text("SELECT set_config('lock_timeout', '15s', true), "
+                          "set_config('idle_in_transaction_session_timeout', '60s', true)"))
 
 
 def atomic(fn: Callable[[Connection], T], eng: Optional[Engine] = None,
@@ -405,6 +505,7 @@ def atomic(fn: Callable[[Connection], T], eng: Optional[Engine] = None,
     for attempt in range(attempts):
         try:
             with transaction(eng) as conn:
+                _bound_waits(conn)
                 return fn(conn)
         except DBAPIError as e:
             if attempt == attempts - 1 or not _retryable(e):
@@ -434,23 +535,34 @@ def put_setting(name: str, value: bytes, eng: Optional[Engine] = None) -> None:
     atomic(run, eng)
 
 
-def try_lease(name: str, seconds: float, eng: Optional[Engine] = None,
-              holder: Optional[str] = None) -> bool:
-    """Take the job `name` for `seconds` unless another server holds it.
-    The scheduled jobs (cleanup, backups) run on one server at a time."""
-    holder = holder or INSTANCE_ID
+def run_when_due(name: str, every: float, job: Callable[[], Any],
+                 eng: Optional[Engine] = None, lease: float = 3600) -> bool:
+    """Run the scheduled job `name`, unless a server has in the last `every`
+    seconds or is running it now. True if it ran here.
 
-    def run(conn):
-        now = time.time()
+    The job is held for `lease` seconds while it runs: one that fails (or
+    returns False: not now), or whose server stops half way through it, is
+    due again after that."""
+    started = time.time()
+    holder = "{} {}".format(INSTANCE_ID, uuid.uuid4().hex[:6])
+
+    def take(conn):
         insert_ignore(conn, leases, {"name": name, "holder": "", "until": 0.0}, ["name"])
-        row = conn.execute(select(leases).where(leases.c.name == name)
-                           .with_for_update()).one()
-        if row.holder != holder and row.until > now:
+        due = conn.execute(select(leases.c.until).where(leases.c.name == name)
+                           .with_for_update()).scalar_one()
+        if due > started:
             return False
         conn.execute(update(leases).where(leases.c.name == name)
-                     .values(holder=holder, until=now + seconds))
+                     .values(holder=holder, until=started + min(lease, every)))
         return True
-    return atomic(run, eng)
+    if not atomic(take, eng):
+        return False
+    if job() is False:
+        return True                  # could not be done now: due when the lease ends
+    atomic(lambda conn: conn.execute(
+        update(leases).where(leases.c.name == name).where(leases.c.holder == holder)
+        .values(until=started + every)), eng)
+    return True
 
 
 def lock_key(conn: Connection, name: str) -> None:

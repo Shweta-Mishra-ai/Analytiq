@@ -174,7 +174,7 @@ class SharedRagStore(RagStore):
     def bytes_stored(self, owner: str) -> int:
         return self.blobs().usage(self._safe(owner) + "/")
 
-    def sweep_orphans(self, older_than: float = 6 * 3600) -> int:
+    def sweep_orphans(self, older_than: float = 86400) -> int:
         """Delete files no knowledge base points at: left by a server that
         stopped half way through a change, or by a delete storage refused."""
         t = db.knowledge_bases

@@ -21,6 +21,7 @@ Several servers: the shared database (SqlCreditStore, services/db.py).
 """
 from __future__ import annotations
 
+import collections
 import json
 import logging
 import os
@@ -34,6 +35,7 @@ from fastapi import HTTPException
 from starlette.requests import Request
 
 from app.config import config
+from app.services import files
 
 logger = logging.getLogger(__name__)
 
@@ -143,28 +145,53 @@ class CreditStore:
         self.ledger_path = os.path.join(self.root, "ledger.jsonl")
         with self._lock:
             self._data = self._load()
+            self._recent = self._read_ledger()
 
     # ── storage ─────────────────────────────────────────
     def _load(self) -> dict:
-        if not os.path.exists(self.path):
-            return {"accounts": {}, "refs": []}
-        with open(self.path, encoding="utf-8") as f:
-            data = json.load(f)
+        data = files.load_json(self.path, {})
         data.setdefault("accounts", {})
         data.setdefault("refs", [])
         return data
 
     def _save(self) -> None:
-        tmp = self.path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(self._data, f)
-        os.replace(tmp, self.path)
+        try:
+            files.save_json(self.path, self._data)
+        except BaseException:
+            # A full disk, most likely. What is on it is what has happened:
+            # a balance kept in memory alone would be gone at the restart.
+            self._data = self._load()
+            raise
+
+    # The latest entries of each account stay in memory: every visit to the
+    # billing page used to read the whole ledger, all accounts, all years.
+    _HISTORY = 50
+
+    def _read_ledger(self) -> dict[str, collections.deque]:
+        recent: dict[str, collections.deque] = {}
+        if os.path.exists(self.ledger_path):
+            with open(self.ledger_path, encoding="utf-8") as f:
+                for line in f:
+                    try:
+                        e = json.loads(line)
+                        who = e["user"]
+                    except (ValueError, KeyError, TypeError):
+                        continue          # a line cut short by a crash
+                    recent.setdefault(who, collections.deque(maxlen=self._HISTORY)).append(e)
+        return recent
 
     def _log(self, username: str, change: int, kind: str, note: str, ref: str = "") -> None:
         entry = {"t": time.time(), "user": username, "change": change, "kind": kind,
                  "note": note, "ref": ref}
-        with open(self.ledger_path, "a", encoding="utf-8") as f:
-            f.write(json.dumps(entry) + "\n")
+        self._recent.setdefault(
+            username, collections.deque(maxlen=self._HISTORY)).append(entry)
+        try:
+            with open(self.ledger_path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(entry) + "\n")
+        except OSError:
+            # The balance is already saved. Failing now would report an error
+            # for a change that was made, and charge for a report not given.
+            logger.exception("ledger entry not written: %s", json.dumps(entry))
 
     def _acct(self, username: str) -> dict:
         a = self._data["accounts"].setdefault(
@@ -222,19 +249,10 @@ class CreditStore:
             return _balance_view(unlimited, allowance, a["free_used"], a["paid"],
                                  self._net_left(a), bool(a.get("unlimited")))
 
-    def history(self, username: str, limit: int = 50) -> list[dict]:
-        if not os.path.exists(self.ledger_path):
-            return []
-        out = []
-        with open(self.ledger_path, encoding="utf-8") as f:
-            for line in f:
-                try:
-                    e = json.loads(line)
-                except ValueError:
-                    continue
-                if e.get("user") == username:
-                    out.append(e)
-        return out[-limit:][::-1]
+    def history(self, username: str, limit: int = _HISTORY) -> list[dict]:
+        """The account's latest entries, newest first (at most _HISTORY)."""
+        with self._lock:
+            return [dict(e) for e in self._recent.get(username, ())][::-1][:limit]
 
     # ── changing ────────────────────────────────────────
     def spend(self, username: str, action: str, is_admin: bool = False) -> dict:
@@ -472,20 +490,22 @@ class SqlCreditStore(CreditStore):
         self._db.atomic(run, self._eng())
 
     def grant(self, username: str, amount: int, note: str, ref: str = "") -> bool:
+        return self._db.atomic(lambda c: self.grant_in(c, username, amount, note, ref),
+                               self._eng())
+
+    def grant_in(self, c, username: str, amount: int, note: str, ref: str = "") -> bool:
+        """`grant` as part of the caller's transaction."""
         if amount <= 0:
             raise ValueError("amount must be positive")
-
-        def run(c):
-            if ref and not self._db.insert_ignore(
-                    c, self._db.credit_refs,
-                    {"ref": ref, "username": username, "t": time.time()}, ["ref"]):
-                return False
-            a = self._locked_account(c, username)
-            a["paid"] += int(amount)
-            self._write_account(c, a)
-            self._ledger(c, username, int(amount), "purchase" if ref else "grant", note, ref)
-            return True
-        return self._db.atomic(run, self._eng())
+        if ref and not self._db.insert_ignore(
+                c, self._db.credit_refs,
+                {"ref": ref, "username": username, "t": time.time()}, ["ref"]):
+            return False
+        a = self._locked_account(c, username)
+        a["paid"] += int(amount)
+        self._write_account(c, a)
+        self._ledger(c, username, int(amount), "purchase" if ref else "grant", note, ref)
+        return True
 
     def deduct(self, username: str, amount: int, note: str) -> int:
         """Take up to `amount` bought credits back (an admin correction or a

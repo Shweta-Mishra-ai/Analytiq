@@ -42,6 +42,7 @@ import httpx
 from fastapi import HTTPException
 
 from app.config import config
+from app.services import files
 from app.services.credits import credit_store
 
 logger = logging.getLogger(__name__)
@@ -106,16 +107,15 @@ class OrderBook:
     def open(self, root: Optional[str] = None) -> None:
         self.path = os.path.join(root or os.path.join(config.data_dir, "billing"), "orders.json")
         os.makedirs(os.path.dirname(self.path), exist_ok=True)
-        self._orders: dict = {}
-        if os.path.exists(self.path):
-            with open(self.path, encoding="utf-8") as f:
-                self._orders = json.load(f)
+        with self._lock:
+            self._orders: dict = files.load_json(self.path, {})
 
     def _save(self):
-        tmp = self.path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(self._orders, f)
-        os.replace(tmp, self.path)
+        try:
+            files.save_json(self.path, self._orders)
+        except BaseException:
+            self._orders = files.load_json(self.path, {})   # see CreditStore._save
+            raise
 
     def add(self, key: str, **fields):
         with self._lock:
@@ -140,10 +140,11 @@ class OrderBook:
                     if o["user"] == username and o["status"] == "pending"
                     and now - o["created"] < PENDING_RECHECK_SEC]
 
-    def all(self) -> list[tuple[str, dict]]:
-        """Every order, newest first (the admin's sales overview)."""
+    def all(self, since: float = 0.0) -> list[tuple[str, dict]]:
+        """Every order made after `since`, newest first."""
         with self._lock:
-            return sorted(((k, dict(o)) for k, o in self._orders.items()),
+            return sorted(((k, dict(o)) for k, o in self._orders.items()
+                           if o.get("created", 0) > since),
                           key=lambda ko: -ko[1].get("created", 0))
 
 
@@ -214,11 +215,12 @@ class SqlOrderBook(OrderBook):
                              .where(t.c.created > since)).all()
         return [(r.key, self._order(r)) for r in rows]
 
-    def all(self) -> list[tuple[str, dict]]:
+    def all(self, since: float = 0.0) -> list[tuple[str, dict]]:
         from sqlalchemy import select
         t = self._db.orders
         with self._db.transaction(self._eng()) as c:
-            rows = c.execute(select(t).order_by(t.c.created.desc())).all()
+            rows = c.execute(select(t).where(t.c.created > since)
+                             .order_by(t.c.created.desc())).all()
         return [(r.key, self._order(r)) for r in rows]
 
 
@@ -230,9 +232,23 @@ def _make_order_book() -> OrderBook:
 order_book = _make_order_book()
 
 
+def _buyer_is_here(username: str, since: float) -> bool:
+    """Whether the account that paid at `since` still exists. An account
+    opened later under a deleted one's name is somebody else's."""
+    from app.services.user_store import user_store
+    account = user_store.get(username)
+    # A minute's grace: the two times can come from two servers' clocks.
+    return account is not None and account.created_at <= since + 60
+
+
 def _fulfil(key: str, order: dict, amount: int, currency: str, provider_ref: str) -> bool:
     """Credit a confirmed payment. The amount and currency the provider
-    reports must be what the server asked for."""
+    reports must be what the server asked for.
+
+    Each step happens once however often this runs, and the order stays
+    pending until the credits are given, so a server that stops half way
+    leaves nothing a second attempt (the provider's webhook, the buyer's
+    next visit, catch_up) does not finish."""
     if int(amount) != int(order["amount"]) or currency.upper() != order["currency"].upper():
         logger.error("payment %s amount mismatch: got %s %s, expected %s %s", key, amount,
                      currency, order["amount"], order["currency"])
@@ -240,28 +256,45 @@ def _fulfil(key: str, order: dict, amount: int, currency: str, provider_ref: str
         raise HTTPException(409, "The payment does not match the order. Nothing was "
                                  "credited; please contact support with reference "
                                  f"{provider_ref}.")
+    if order.get("status") != "paid" and not _buyer_is_here(order["user"], order["created"]):
+        # Credits for a deleted account would wait for whoever takes the
+        # username next.
+        if order.get("status") != "refund":
+            order_book.mark(key, "refund", provider_ref=provider_ref)
+            logger.error("payment %s (%s) is for the deleted account %s", key, provider_ref,
+                         order["user"])
+            _tell_operator("Payment to refund", (
+                "A payment of {:,.2f} {} arrived for '{}', an account that has been deleted. "
+                "Nothing was credited. Refund it in your {} dashboard: reference {}.").format(
+                    order["amount"] / 100, order["currency"], order["user"],
+                    order["provider"].title(), provider_ref))
+        return False
     added = credit_store.grant(order["user"], order["credits"],
                                "{} pack via {}".format(order["pack"], order["provider"]),
                                ref=key)
-    order_book.mark(key, "paid", provider_ref=provider_ref)
+    if order.get("status") != "paid":
+        order_book.mark(key, "paid", provider_ref=provider_ref)
     if added:
         logger.info("credited %s credits to %s for %s", order["credits"], order["user"], key)
-        _invoice(order["user"], order["pack"], order["credits"], order["amount"],
-                 order["currency"], order["provider"], key)
+    _invoice(order["user"], order["pack"], order["credits"], order["amount"],
+             order["currency"], order["provider"], key)
     return added
 
 
-def _invoice(user, pack_id, credits, amount, currency, provider, ref):
-    """Issue the purchase's invoice. A failure here is logged, never undoes
-    the credits: the payment is real either way."""
+def _invoice(user, pack_id, credits, amount, currency, provider, ref) -> bool:
+    """Issue the purchase's invoice, unless it has one. A failure here is
+    logged and never undoes the credits: the payment is real either way, and
+    catch_up issues the invoice later."""
     try:
         from app.services.invoices import issue_and_send
         name = next((p["name"] for p in packs() if p["id"] == pack_id), str(pack_id))
         issue_and_send(user=user, description="{} credits — {} pack".format(credits, name),
                        credits=credits, amount=amount, currency=currency,
                        provider=provider, ref=ref)
+        return True
     except Exception:
         logger.exception("invoice for %s could not be issued", ref)
+        return False
 
 
 # ── HTTP ────────────────────────────────────────────────────
@@ -476,7 +509,10 @@ def paypal_confirm(username: str, order_id: str) -> dict:
         r = _http("GET", f"{_paypal_base()}/v2/checkout/orders/{order_id}", headers=headers)
     if r.status_code == 422:
         raise HTTPException(402, "The payment was not approved on PayPal.")
-    data = _ok(r, "capture PayPal order")
+    return _settle_paypal(key, order, _ok(r, "capture PayPal order"))
+
+
+def _settle_paypal(key: str, order: dict, data: dict) -> dict:
     if data.get("status") != "COMPLETED":
         raise HTTPException(402, "The payment has not gone through yet.")
     cap = data["purchase_units"][0]["payments"]["captures"][0]
@@ -492,8 +528,10 @@ def paypal_confirm(username: str, order_id: str) -> dict:
 
 def reconcile(username: str) -> int:
     """Credit this account's recent orders that were paid but never
-    confirmed (the buyer closed the tab). PayPal orders are not captured
-    here: an order the buyer did not come back to approve is not taken."""
+    confirmed (the buyer closed the tab). A PayPal order is only looked at,
+    never captured here: money is not taken from a buyer who did not come
+    back. One already captured by a server that stopped before crediting it
+    is credited."""
     credited = 0
     for key, order in order_book.pending_for(username):
         provider, ref = key.split(":", 1)
@@ -508,9 +546,48 @@ def reconcile(username: str) -> int:
                         if pay.get("status") in ("captured", "authorized"):
                             credited += _settle_razorpay_payment(key, order, pay)["credited"]
                             break
+            elif provider == "paypal" and providers()["paypal"]:
+                r = _http("GET", f"{_paypal_base()}/v2/checkout/orders/{ref}",
+                          headers=_paypal_headers())
+                if r.status_code < 400 and r.json().get("status") == "COMPLETED":
+                    credited += _settle_paypal(key, order, r.json())["credited"]
         except HTTPException:
             continue
     return credited
+
+
+# How far back a missing invoice is looked for.
+_INVOICE_CATCH_UP_SEC = 30 * 86400
+
+
+def catch_up() -> dict:
+    """Finish what was left unfinished, for every account: credit payments
+    completed while nobody was looking, and issue invoices that could not be
+    issued at the time. Run hourly (services/jobs.py). Without it a buyer who
+    paid, closed the tab and came back after two days was never credited."""
+    now = time.time()
+    credited = invoices = 0
+    pending = {o["user"] for _k, o in order_book.all(now - PENDING_RECHECK_SEC)
+               if o["status"] == "pending"}
+    for username in sorted(pending):
+        try:
+            credited += reconcile(username)
+        except Exception:
+            logger.exception("payments of %s could not be checked", username)
+    from app.services.invoices import invoice_book
+    since = now - _INVOICE_CATCH_UP_SEC
+    invoiced = {i["ref"] for i in invoice_book.all(since)}
+    paid = [(k, o["user"], o["pack"], o["credits"], o["amount"], o["currency"], o["provider"])
+            for k, o in order_book.all(since) if o["status"] == "paid"]
+    paid += [("upi:" + i["utr"], i["user"], i["pack"], i["credits"], i["amount"], "INR", "upi")
+             for i in upi_queue.all(since) if i["status"] == "approved"]
+    for ref, *purchase in paid:
+        if ref not in invoiced:
+            invoices += _invoice(*purchase, ref)
+    if credited or invoices:
+        logger.info("payments catch-up: %d credits added, %d invoices issued",
+                    credited, invoices)
+    return {"credited": credited, "invoices": invoices}
 
 
 # ── direct UPI transfers, approved by hand ──────────────────────────────
@@ -531,16 +608,14 @@ class UpiQueue:
                                  "upi_requests.json")
         os.makedirs(os.path.dirname(self.path), exist_ok=True)
         with self._lock:
-            self._items: list = []
-            if os.path.exists(self.path):
-                with open(self.path, encoding="utf-8") as f:
-                    self._items = json.load(f)
+            self._items: list = files.load_json(self.path, [])
 
     def _save(self):
-        tmp = self.path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(self._items, f)
-        os.replace(tmp, self.path)
+        try:
+            files.save_json(self.path, self._items)
+        except BaseException:
+            self._items = files.load_json(self.path, [])    # see CreditStore._save
+            raise
 
     @staticmethod
     def _checked(pack_id: str, utr: str) -> tuple[str, dict]:
@@ -565,12 +640,24 @@ class UpiQueue:
         _notify_admin(item)
 
     @staticmethod
-    def _credit_approved(item: dict) -> None:
-        ref = "upi:" + item["utr"]
-        if credit_store.grant(item["user"], item["credits"],
-                              "{} pack via UPI transfer".format(item["pack"]), ref=ref):
-            _invoice(item["user"], item["pack"], item["credits"], item["amount"],
-                     "INR", "upi", ref)
+    def _grant_args(item: dict) -> tuple:
+        return (item["user"], item["credits"],
+                "{} pack via UPI transfer".format(item["pack"]), "upi:" + item["utr"])
+
+    @staticmethod
+    def _check_decidable(item: Optional[dict], approve: bool) -> None:
+        if item is None:
+            raise HTTPException(404, "No such UPI payment.")
+        if item["status"] != "pending":
+            raise HTTPException(409, "This payment was already {}.".format(item["status"]))
+        if approve and not _buyer_is_here(item["user"], item["created"]):
+            raise HTTPException(409, "The account '{}' no longer exists. Send the money back "
+                                     "and reject this payment.".format(item["user"]))
+
+    @staticmethod
+    def _decision(approve: bool, note: str) -> dict:
+        return {"status": "approved" if approve else "rejected", "note": note[:200],
+                "decided": time.time()}
 
     def submit(self, username: str, pack_id: str, utr: str) -> dict:
         utr, p = self._checked(pack_id, utr)
@@ -605,16 +692,21 @@ class UpiQueue:
             amounts = {int(round(float(v) * 100)) for v in nums if 0 < abs(float(v)) < 1e9}
             for u in utrs:
                 found.setdefault(u, set()).update(amounts)
-        approved, wrong_amount = [], []
+        approved, wrong_amount, problems = [], [], []
         for item in self.pending():
             amounts = found.get(item["utr"])
             if amounts is None:
                 continue
-            if item["amount"] in amounts:
-                approved.append(self.decide(item["id"], True, "matched in bank statement"))
-            else:
+            if item["amount"] not in amounts:
                 wrong_amount.append(item)
-        return {"approved": approved, "wrong_amount": wrong_amount,
+                continue
+            try:
+                approved.append(self.decide(item["id"], True, "matched in bank statement"))
+            except HTTPException as e:
+                # Decided by somebody else meanwhile, or its account is gone.
+                # One such payment used to stop all the others in the file.
+                problems.append({**item, "reason": e.detail})
+        return {"approved": approved, "wrong_amount": wrong_amount, "problems": problems,
                 "still_pending": self.pending()}
 
     def for_user(self, username: str) -> list:
@@ -626,36 +718,47 @@ class UpiQueue:
             return [dict(i) for i in self._items if i["status"] == "pending"]
 
     def decide(self, item_id: str, approve: bool, note: str = "") -> dict:
+        """Approve or reject a reported payment, once."""
         with self._lock:
             item = next((i for i in self._items if i["id"] == item_id), None)
-            if item is None:
-                raise HTTPException(404, "No such UPI payment.")
-            if item["status"] != "pending":
-                raise HTTPException(409, "This payment was already {}.".format(item["status"]))
-            item["status"] = "approved" if approve else "rejected"
-            item["note"] = note[:200]
-            item["decided"] = time.time()
+            self._check_decidable(item, approve)
+            if approve:
+                # The credits before the status: marked approved first, a
+                # payment whose credits then could not be saved was settled
+                # for good, and the buyer had paid for nothing. This way it
+                # stays pending; approving it again credits it once.
+                credit_store.grant(*self._grant_args(item))
+            item.update(self._decision(approve, note))
             self._save()
-        if approve:
-            self._credit_approved(item)
-        return dict(item)
+            item = dict(item)
+        self._decided(item)
+        return item
 
-    def all(self) -> list:
-        """Every report, newest first (the admin's sales overview)."""
+    @staticmethod
+    def _decided(item: dict) -> None:
+        if item["status"] == "approved":
+            _invoice(item["user"], item["pack"], item["credits"], item["amount"],
+                     "INR", "upi", "upi:" + item["utr"])
+
+    def all(self, since: float = 0.0) -> list:
+        """Every payment reported after `since`, newest first."""
         with self._lock:
-            return [dict(i) for i in self._items][::-1]
+            return [dict(i) for i in self._items if i["created"] > since][::-1]
 
 
 class SqlUpiQueue(UpiQueue):
     """The same queue in the database every server shares. A UTR can be
-    live once (a unique index), and an approval is decided once: the row is
-    locked while its status changes."""
+    live once (a unique index), and a payment is decided once: the row is
+    locked while its status changes, and the credits are added in the same
+    transaction."""
 
     def __init__(self, engine=None):
         from app.services import db
+        from app.services.credits import SqlCreditStore
         self._db = db
         self._engine = engine
         self._lock = threading.RLock()
+        self._credits = SqlCreditStore(engine)
 
     def open(self, root: Optional[str] = None) -> None:
         """Nothing to reopen: the queue is in the database."""
@@ -720,32 +823,39 @@ class SqlUpiQueue(UpiQueue):
                              .order_by(t.c.created)).all()
         return [self._item(r) for r in rows]
 
-    def all(self) -> list:
+    def all(self, since: float = 0.0) -> list:
         from sqlalchemy import select
         t = self._db.upi_requests
         with self._db.transaction(self._eng()) as c:
-            rows = c.execute(select(t).order_by(t.c.created.desc())).all()
+            rows = c.execute(select(t).where(t.c.created > since)
+                             .order_by(t.c.created.desc())).all()
         return [self._item(r) for r in rows]
 
     def decide(self, item_id: str, approve: bool, note: str = "") -> dict:
         from sqlalchemy import select, update
         t = self._db.upi_requests
 
+        def read(c, lock: bool = False) -> Optional[dict]:
+            stmt = select(t).where(t.c.id == item_id)
+            row = c.execute(stmt.with_for_update() if lock else stmt).first()
+            return self._item(row) if row is not None else None
+
+        # Before the transaction that decides it: this looks the account up,
+        # which is a transaction of its own.
+        with self._db.transaction(self._eng()) as c:
+            item = read(c)
+        self._check_decidable(item, approve)
+
         def run(c):
-            row = c.execute(select(t).where(t.c.id == item_id).with_for_update()).first()
-            if row is None:
-                raise HTTPException(404, "No such UPI payment.")
-            if row.status != "pending":
-                raise HTTPException(409, "This payment was already {}.".format(row.status))
-            values = {"status": "approved" if approve else "rejected",
-                      "note": note[:200], "decided": time.time()}
+            item = read(c, lock=True)
+            self._check_decidable(item, False)      # still pending?
+            if approve:
+                self._credits.grant_in(c, *self._grant_args(item))
+            values = self._decision(approve, note)
             c.execute(update(t).where(t.c.id == item_id).values(**values))
-            item = self._item(row)
-            item.update(values)
-            return item
+            return {**item, **values}
         item = self._db.atomic(run, self._eng())
-        if approve:
-            self._credit_approved(item)
+        self._decided(item)
         return item
 
 
@@ -758,18 +868,22 @@ upi_queue = _make_upi_queue()
 
 
 def _notify_admin(item: dict) -> None:
-    """Tell the operator a UPI payment is waiting, so it is not left for
-    days: by email to SUPPORT_EMAIL and by ALERT_WEBHOOK_URL, when set.
-    Never fails the buyer's request."""
-    text = ("UPI payment to check: {} reports Rs {:,.2f} for {} credits, UTR {}. "
-            "Approve or reject it on /admin.").format(
-                item["user"], item["amount"] / 100, item["credits"], item["utr"])
+    """A UPI payment is waiting; it must not be left for days."""
+    _tell_operator("UPI payment to check", (
+        "UPI payment to check: {} reports Rs {:,.2f} for {} credits, UTR {}. "
+        "Approve or reject it on /admin.").format(
+            item["user"], item["amount"] / 100, item["credits"], item["utr"]))
+
+
+def _tell_operator(subject: str, text: str) -> None:
+    """Tell whoever runs the server, by email to SUPPORT_EMAIL and at
+    ALERT_WEBHOOK_URL, when set. Never fails the buyer's request."""
     try:
         from app.services import emails
         if emails.enabled() and config.support_email:
-            emails.send(config.support_email, "UPI payment to check", text)
+            emails.send(config.support_email, subject, text)
     except Exception:
-        logger.warning("UPI notification email not sent", exc_info=True)
+        logger.warning("%r email to the operator not sent", subject, exc_info=True)
     if config.alert_webhook_url:
         import threading as _t
         from app.services.alerts import _post

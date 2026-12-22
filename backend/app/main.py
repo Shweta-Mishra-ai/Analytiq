@@ -5,6 +5,7 @@ Serves the API and (in production) the built React frontend.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import os
 import time
@@ -24,7 +25,7 @@ from pydantic import BaseModel
 from app.config import config
 from app.api import advanced_analytics, analytics, billing, charts, chat, datasets, ml, reports
 from app.services.auth import AuthMiddleware
-from app.services.cleanup import cleanup_loop, sweep_expired
+from app.services.cleanup import sweep_expired
 from app.services.dataset_store import DatasetGone
 from app.services.user_store import user_store
 
@@ -35,29 +36,17 @@ logging.basicConfig(level=logging.INFO)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Background sweep of datasets/RAG knowledge bases past DATA_TTL_DAYS.
-    # Set DATA_TTL_DAYS=0 to disable. Runs once immediately, then on
-    # CLEANUP_INTERVAL_HOURS. Cancelled cleanly on shutdown.
-    from app.services.auth import setup_required
-    if setup_required():
-        logger.error("APP_ADMIN_KEY is not set and there are no accounts: every API "
-                     "request is refused until it is set (REQUIRE_AUTH is on).")
-    task = asyncio.create_task(cleanup_loop())
-    from app.services.backups import backup_loop
-    backups = asyncio.create_task(backup_loop())
+    from app.services import jobs, status
+    # A database or bucket that does not answer is logged, not waited for:
+    # the server starts, and serves again as soon as they are back.
+    tasks = [asyncio.create_task(asyncio.to_thread(status.log_problems)), *jobs.start()]
     try:
-        if _mcp_mount is not None:
-            async with _mcp_mount.running():
-                yield
-        else:
+        async with _mcp_mount.running() if _mcp_mount is not None else contextlib.nullcontext():
             yield
     finally:
-        for t in (task, backups):
+        for t in tasks:
             t.cancel()
-            try:
-                await t
-            except asyncio.CancelledError:
-                pass
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 # Analytiq's tools for Claude (Model Context Protocol) at /mcp; see
@@ -109,13 +98,6 @@ def _caller_key(request: Request) -> str:
     return "ip:" + client_ip(request)
 
 
-def _storage_down(e: Exception) -> bool:
-    """Whether an error means the shared database or object storage could
-    not be reached, which passes, rather than a fault in the app."""
-    from app.services import db
-    return db.is_unavailable(e) or type(e).__module__.startswith("botocore")
-
-
 class GuardMiddleware(BaseHTTPMiddleware):
     """Around every request: a reference id, a request rate, a safe answer
     for any unhandled error, and the security headers.
@@ -156,9 +138,10 @@ class GuardMiddleware(BaseHTTPMiddleware):
             logger.exception("unhandled error ref=%s %s %s user=%s", rid, request.method,
                              path, user)
             from app.services.alerts import record_error
-            await run_in_threadpool(record_error, rid, request.method, path, user, e)
+            from app.services.status import is_outage
+            record_error(rid, request.method, path, user, e)
             contact = f" at {config.support_email}" if config.support_email else ""
-            if _storage_down(e):
+            if is_outage(e):
                 response = JSONResponse(
                     {"detail": "The service is briefly unavailable. Please try again in a "
                                f"minute; if it lasts, contact support{contact} and quote "
@@ -573,12 +556,13 @@ if _mcp_mount is not None:
         is signed and expires after an hour, so it needs no login: it is
         opened in a browser, which has no Analytiq token."""
         from fastapi import HTTPException
-        from fastapi.responses import FileResponse
+        from fastapi.responses import Response
         from app.mcp_server import verify_download
-        path = verify_download(name, exp, sig)
-        if path is None:
+        pdf = verify_download(name, exp, sig)
+        if pdf is None:
             raise HTTPException(404, "This report link is invalid or has expired.")
-        return FileResponse(path, media_type="application/pdf", filename=name)
+        return Response(pdf, media_type="application/pdf",
+                        headers={"Content-Disposition": f'attachment; filename="{name}"'})
 
 
 def _chat_available() -> bool:
@@ -589,13 +573,13 @@ def _chat_available() -> bool:
 @app.get("/api/health")
 async def health():
     from app.ai.local_llm import status as _llm_status
-    from app.services.auth import _open_mode, setup_required
+    from app.services.status import sign_in_state
     return {
         "status": "ok",
-        "setup_required": setup_required(),
+        # setup_required, auth_required and, with several servers, database
+        **await sign_in_state(),
         "app": config.app_name,
         "version": config.app_version,
-        "auth_required": not _open_mode(),
         "groq_configured": bool(config.groq_api_key),
         "claude_configured": bool(config.anthropic_api_key),
         "claude_model": config.claude_model if config.anthropic_api_key else None,
@@ -665,46 +649,23 @@ def reset_client_password(username: str, req: ResetPasswordRequest):
 
 @app.get("/api/admin/status")
 def admin_status():
-    """What the server is doing and how much room it has."""
-    import shutil
-    from app.services.dataset_store import store as dataset_store
-    from app.services.alerts import recent_errors
-    from app.services.backups import list_backups
-    from app.services.limits import job_gate
-    rss_mb = None
-    try:
-        with open("/proc/self/status") as f:
-            for line in f:
-                if line.startswith("VmRSS"):
-                    rss_mb = int(line.split()[1]) // 1024
-    except OSError:
-        pass
-    disk = shutil.disk_usage(config.data_dir)
-    return {"memory_mb": rss_mb, "heavy_jobs": job_gate.stats(),
-            "datasets_in_memory": dataset_store.memory_stats(),
-            "disk_free_mb": disk.free // 2**20, "disk_total_mb": disk.total // 2**20,
-            "clients": len(user_store.list()),
-            "recent_errors": recent_errors()[:20],
-            "alerts_configured": bool(config.alert_webhook_url),
-            "backups": list_backups(),
-            "backup_every_hours": config.backup_every_hours,
-            "limits": {"max_file_mb": config.max_file_mb,
-                       "max_storage_mb_per_client": config.max_storage_mb_per_owner,
-                       "max_datasets_per_client": config.max_datasets_per_owner,
-                       "data_ttl_days": config.data_ttl_days}}
+    """What the server is doing, how much room it has and what is wrong."""
+    from app.services.status import overview
+    return overview()
 
 
 @app.get("/api/admin/backup")
 def admin_backup():
     """Everything the server stores (accounts, the signing key, every
     client's data) as one .tar.gz, to keep somewhere other than this
-    server. Restore by unpacking it into DATA_DIR before starting."""
-    import tempfile
+    server. How to restore it is in docs/OPERATIONS.md."""
+    from fastapi import HTTPException
     from starlette.background import BackgroundTask
-    from app.services.backups import write_archive
-    fd, path = tempfile.mkstemp(suffix=".tar.gz", prefix="analytiq-backup-")
-    os.close(fd)
-    write_archive(path)
+    from app.services.backups import NoRoom, full_backup
+    try:
+        path = full_backup()
+    except NoRoom as e:
+        raise HTTPException(507, f"Not enough free disk space to make the backup: {e}.")
     name = "analytiq-backup-{}.tar.gz".format(time.strftime("%Y%m%d-%H%M"))
     return FileResponse(path, media_type="application/gzip", filename=name,
                         background=BackgroundTask(os.unlink, path))
@@ -712,7 +673,7 @@ def admin_backup():
 
 @app.post("/api/admin/backups")
 def admin_take_backup():
-    """Take a snapshot now, kept on the data disk with the scheduled ones."""
+    """Take a snapshot now, kept with the scheduled ones."""
     from fastapi import HTTPException
     from app.services.backups import take_backup
     made = take_backup()
@@ -724,11 +685,14 @@ def admin_take_backup():
 @app.get("/api/admin/backups/{name}")
 def admin_get_backup(name: str):
     from fastapi import HTTPException
-    from app.services.backups import backup_path
-    path = backup_path(name)
-    if path is None:
+    from fastapi.responses import StreamingResponse
+    from app.services.backups import open_backup
+    found = open_backup(name)
+    if found is None:
         raise HTTPException(404, "No such backup")
-    return FileResponse(path, media_type="application/gzip", filename=name)
+    size, content = found
+    return StreamingResponse(content, media_type="application/gzip", headers={
+        "Content-Length": str(size), "Content-Disposition": f'attachment; filename="{name}"'})
 
 
 @app.delete("/api/admin/users/{username}")
@@ -776,6 +740,7 @@ def run_cleanup():
     return {
         "datasets_deleted": result.datasets_deleted,
         "kbs_deleted": result.kbs_deleted,
+        "leftovers_deleted": result.leftovers_deleted,
         "errors": result.errors,
         "ttl_days": config.data_ttl_days,
     }

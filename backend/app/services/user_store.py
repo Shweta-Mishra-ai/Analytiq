@@ -22,6 +22,7 @@ from dataclasses import dataclass
 from typing import Optional
 
 from app.config import config
+from app.services import files
 
 logger = logging.getLogger(__name__)
 
@@ -199,10 +200,12 @@ class UserStore:
         return users
 
     def _save(self) -> None:
-        tmp = self.path + ".tmp"
-        with open(tmp, "wb") as f:
-            pickle.dump(self._users, f, protocol=pickle.HIGHEST_PROTOCOL)
-        os.replace(tmp, self.path)
+        try:
+            with files.replacing(self.path) as f:
+                pickle.dump(self._users, f, protocol=pickle.HIGHEST_PROTOCOL)
+        except BaseException:
+            self._users = self._load()    # what is on disk is what has happened
+            raise
 
     def is_empty(self) -> bool:
         with self._lock:

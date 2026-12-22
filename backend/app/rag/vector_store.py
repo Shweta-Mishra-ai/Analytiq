@@ -33,6 +33,7 @@ import numpy as np
 from fastapi import HTTPException
 
 from app.config import config
+from app.services.files import replacing
 
 logger = logging.getLogger(__name__)
 
@@ -484,16 +485,8 @@ class KnowledgeBase:
 def _write_file(path: str, write) -> None:
     """Replace the file at `path` whole. Writing over it left a knowledge
     base that could not be opened again if the server stopped half way."""
-    tmp = "{}.tmp-{}".format(path, uuid.uuid4().hex[:8])
-    try:
-        with open(tmp, "wb") as f:
-            write(f)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, path)
-    finally:
-        if os.path.exists(tmp):
-            os.unlink(tmp)
+    with replacing(path) as f:
+        write(f)
 
 
 # ── store ────────────────────────────────────────────────
@@ -621,6 +614,11 @@ class RagStore:
                 except FileNotFoundError:
                     pass
         return existed
+
+    def sweep_orphans(self, older_than: float = 86400) -> int:
+        """Nothing to do for files on this server: a knowledge base is one
+        file, replaced whole."""
+        return 0
 
     def bytes_stored(self, owner: str) -> int:
         """Bytes held for `owner`."""

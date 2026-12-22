@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import http.client
 import io
 import ipaddress
 import logging
@@ -33,6 +34,7 @@ import os
 import secrets
 import socket
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from contextlib import asynccontextmanager
@@ -83,18 +85,21 @@ class AccessError(Exception):
     pass
 
 
+def _is_local(ctx: Optional[Context]) -> bool:
+    """Whether the call came over stdio, from this machine's own user. An
+    error in finding out is raised, not taken for a yes: a local caller reads
+    files by path and needs no key."""
+    return ctx is None or ctx.headers is None
+
+
 def _owner(ctx: Optional[Context]) -> tuple[str, bool]:
     """(owner, is_local). No HTTP headers means stdio: the user's own
     machine, the same owner as the web app in single-user mode. Over HTTP
     the bearer token is verified, not trusted."""
     from app.services.auth import LOCAL_OWNER, _open_mode, _user_for_token
-    headers = None
-    try:
-        headers = ctx.headers if ctx is not None else None
-    except Exception:
-        headers = None
-    if headers is None:
+    if _is_local(ctx):
         return LOCAL_OWNER, True
+    headers = ctx.headers
     auth = headers.get("authorization") or headers.get("Authorization") or ""
     token = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
     user = _user_for_token(token) if token else None
@@ -126,23 +131,49 @@ def _df(owner: str, dataset_id: str) -> pd.DataFrame:
 
 
 def _guard(fn):
-    """Turn expected failures into a plain answer the model can relay."""
+    """Turn expected failures into a plain answer the model can relay, and
+    unexpected ones into a reference the client can quote. The error itself
+    goes to the log: its text can name the database, its host or a file path
+    on the server."""
     import functools
 
     @functools.wraps(fn)
-    def wrapper(*a, **k):
+    def wrapper(ctx: Context, *a, **k):
         try:
-            return fn(*a, **k)
-        except (AccessError, ValueError) as e:
-            return f"**Could not do that:** {e}"
+            return fn(ctx, *a, **k)
         except Exception as e:
-            # The busy and over-quota answers of the web API, in words.
-            detail = getattr(e, "detail", None)
-            if isinstance(detail, str) and getattr(e, "status_code", 0) in (402, 413, 503, 507):
-                return f"**Could not do that:** {detail}"
-            logger.exception("MCP tool %s failed", fn.__name__)
-            return f"**The analysis failed:** {e}"
+            return _explain(e, fn.__name__, ctx)
     return wrapper
+
+
+def _explain(e: Exception, tool: str, ctx: Optional[Context]) -> str:
+    from app.services.dataset_store import DatasetGone
+    if isinstance(e, DatasetGone):
+        return ("**Could not do that:** this dataset has been deleted. "
+                "Call list_datasets to see yours.")
+    if isinstance(e, (AccessError, ValueError)):
+        return f"**Could not do that:** {e}"
+    # The web API's own answers (busy, no credits, over a limit), in words.
+    detail = getattr(e, "detail", None)
+    if isinstance(detail, str) and getattr(e, "status_code", 500) != 500:
+        return f"**Could not do that:** {detail}"
+    if _is_local(ctx):
+        logger.exception("MCP tool %s failed", tool)
+        return f"**The analysis failed:** {e}"
+    from app.services.alerts import record_error
+    from app.services.status import is_outage
+    reference = secrets.token_hex(6)
+    logger.exception("MCP tool %s failed ref=%s", tool, reference)
+    try:
+        who = _owner(ctx)[0]
+    except Exception:
+        who = "-"
+    record_error(reference, "MCP", tool, who, e)
+    if is_outage(e):
+        return ("**The service is briefly unavailable.** Please try again in a minute; if it "
+                f"lasts, contact support and quote reference {reference}.")
+    return ("**The analysis failed** on our side. Please try again; if it keeps happening, "
+            f"contact support and quote reference {reference}.")
 
 
 # ── formatting ───────────────────────────────────────────────────────────
@@ -247,8 +278,17 @@ def _fetch(url: str) -> tuple[str, bytes]:
         raise ValueError("That link points to a private or local address.")
     opener = urllib.request.build_opener(_NoRedirect)
     req = urllib.request.Request(url, headers={"User-Agent": "Analytiq-MCP"})
-    with opener.open(req, timeout=30) as resp:
-        data = resp.read(MAX_URL_BYTES + 1)
+    try:
+        with opener.open(req, timeout=30) as resp:
+            data = resp.read(MAX_URL_BYTES + 1)
+    except urllib.error.HTTPError as e:
+        if 300 <= e.code < 400:
+            raise ValueError("That link redirects to another address. Give the link of the "
+                             "file itself.")
+        raise ValueError(f"The site did not give the file: it answered {e.code} {e.reason}.")
+    except (OSError, http.client.HTTPException) as e:
+        raise ValueError("The file at that link could not be downloaded: "
+                         f"{getattr(e, 'reason', None) or e}.")
     if len(data) > MAX_URL_BYTES:
         raise ValueError("The file at that link is larger than 50 MB.")
     name = os.path.basename(parts.path) or "download.csv"
@@ -500,38 +540,35 @@ def _sign(name: str, exp: int) -> str:
     return hmac.new(_download_secret(), f"{name}|{exp}".encode(), "sha256").hexdigest()[:32]
 
 
-def report_dir() -> str:
-    from app.config import config
-    d = os.path.join(config.data_dir, "mcp_reports")
-    os.makedirs(d, exist_ok=True)
-    return d
+def _reports():
+    """Where the PDFs behind download links are kept: with several servers,
+    the link may be opened on a different one than wrote the report."""
+    from app.services import blobs
+    return blobs.folder("mcp_reports")
 
 
 def sweep_reports(now: Optional[float] = None) -> int:
-    """Delete report files whose download links have expired. They used to
-    stay on disk forever after the one-hour link stopped working."""
+    """Delete report files whose download links have expired (run by the
+    scheduled cleanup)."""
     now = time.time() if now is None else now
-    removed = 0
-    d = report_dir()
-    for name in os.listdir(d):
-        path = os.path.join(d, name)
-        try:
-            if name.endswith(".pdf") and now - os.path.getmtime(path) > DOWNLOAD_TTL:
-                os.remove(path)
-                removed += 1
-        except OSError:
-            logger.warning("could not remove expired report %s", name, exc_info=True)
+    reports, removed = _reports(), 0
+    for b in reports.list():
+        if b.key.endswith(".pdf") and now - b.mtime > DOWNLOAD_TTL:
+            try:
+                removed += bool(reports.delete(b.key))
+            except Exception:
+                logger.warning("could not remove expired report %s", b.key, exc_info=True)
     return removed
 
 
-def verify_download(name: str, exp: int, sig: str) -> Optional[str]:
-    """The file a download link names, if the link is genuine and current."""
-    if exp < time.time() or not hmac.compare_digest(sig, _sign(name, exp)):
+def verify_download(name: str, exp: int, sig: str) -> Optional[bytes]:
+    """The PDF a download link names, if the link is genuine and current."""
+    if exp < time.time() or not hmac.compare_digest(
+            sig.encode("utf-8", "replace"), _sign(name, exp).encode("ascii")):
         return None
     if os.path.basename(name) != name or not name.endswith(".pdf"):
         return None
-    path = os.path.join(report_dir(), name)
-    return path if os.path.isfile(path) else None
+    return _reports().read_bytes(name)
 
 
 def _base_url(ctx: Context) -> str:
@@ -595,9 +632,7 @@ def generate_report(ctx: Context, dataset_id: str, kind: str = "analysis",
             f.write(pdf)
         return f"Saved the {pages}-page {kind} report to `{target}`."
     name = f"{stem}_{secrets.token_hex(6)}.pdf"
-    sweep_reports()
-    with open(os.path.join(report_dir(), name), "wb") as f:
-        f.write(pdf)
+    _reports().write_bytes(name, pdf)
     exp = int(time.time()) + DOWNLOAD_TTL
     link = "{}/api/mcp-reports/{}?exp={}&sig={}".format(_base_url(ctx), name, exp, _sign(name, exp))
     return f"The {pages}-page {kind} report is ready: {link} (valid for one hour)."

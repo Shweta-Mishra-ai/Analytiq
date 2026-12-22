@@ -82,7 +82,8 @@ def test_stale_cache_files_are_deleted_on_a_new_revision(tmp_path):
 
 def test_expired_report_downloads_are_removed(tmp_path, monkeypatch):
     from app import mcp_server
-    monkeypatch.setattr(mcp_server, "report_dir", lambda: str(tmp_path))
+    from app.services.blobs import LocalBlobStore
+    monkeypatch.setattr(mcp_server, "_reports", lambda: LocalBlobStore(str(tmp_path)))
     old, new = tmp_path / "old.pdf", tmp_path / "new.pdf"
     old.write_bytes(b"%PDF")
     new.write_bytes(b"%PDF")

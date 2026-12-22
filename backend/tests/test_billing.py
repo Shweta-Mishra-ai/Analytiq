@@ -422,9 +422,9 @@ def test_a_purchase_gets_one_numbered_invoice_with_gst_shown(client, world, fake
 def test_invoice_numbers_run_in_order_and_without_gst_it_is_a_receipt(client, world, fake, monkeypatch):
     monkeypatch.setattr(config, "gstin", "")
     from app.services.invoices import invoice_book
-    a = invoice_book.issue(user="x", email="", description="d", credits=1, amount=100,
+    a, _ = invoice_book.issue(user="x", email="", description="d", credits=1, amount=100,
                            currency="INR", provider="razorpay", ref="r1")
-    b = invoice_book.issue(user="x", email="", description="d", credits=1, amount=100,
+    b, _ = invoice_book.issue(user="x", email="", description="d", credits=1, amount=100,
                            currency="INR", provider="razorpay", ref="r2")
     assert int(b["number"][-5:]) == int(a["number"][-5:]) + 1
     assert not a["tax_invoice"] and a["gst"] == 0

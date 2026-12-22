@@ -1,17 +1,18 @@
 """
-services/cleanup.py — storage lifecycle for uploaded datasets and RAG
-knowledge bases.
+services/cleanup.py — deleting what is no longer wanted.
 
-Without this, `DatasetStore`/`RagStore` write to disk forever with no
-expiry — fine for a demo, but a real deployment needs old data to age
-out automatically. This sweeps anything past `DATA_TTL_DAYS` old.
+  - datasets and knowledge bases older than DATA_TTL_DAYS;
+  - report downloads whose links have expired;
+  - what a server that was killed, or a delete the disk refused, left behind:
+    half-written files, uploads that never finished, files of datasets that
+    no longer exist;
+  - with several servers, expired counters and locks in the shared database.
 
-Runs on a background loop from app startup (see main.py's lifespan)
-and can also be triggered on demand via POST /api/admin/cleanup.
+Runs on the schedule (services/jobs.py) and on demand from
+POST /api/admin/cleanup.
 """
 from __future__ import annotations
 
-import asyncio
 import logging
 import time
 from dataclasses import dataclass, field
@@ -22,11 +23,17 @@ from app.services.wording import count
 
 logger = logging.getLogger(__name__)
 
+# Files nothing points at are kept this long: an upload writes its files
+# before its record, and a database restored by mistake can still be put
+# right the same day.
+LEFTOVER_AGE_SEC = 86400
+
 
 @dataclass
 class CleanupResult:
     datasets_deleted: list[str] = field(default_factory=list)
     kbs_deleted: list[str] = field(default_factory=list)
+    leftovers_deleted: int = 0
     errors: list[str] = field(default_factory=list)
 
     @property
@@ -34,67 +41,90 @@ class CleanupResult:
         return len(self.datasets_deleted) + len(self.kbs_deleted)
 
 
+def _rag_store():
+    """The shared instance (see delete_client_user in main.py for why a
+    fresh one would leave deleted knowledge bases being served); None when
+    the knowledge-base packages are not installed."""
+    try:
+        from app.rag.vector_store import rag_store
+        return rag_store
+    except ImportError:
+        return None
+
+
+def _sweep_leftovers(result: CleanupResult) -> None:
+    from app.services import blobs, db
+
+    def step(what: str, fn) -> None:
+        """One failing step must not keep the others from running."""
+        try:
+            result.leftovers_deleted += int(fn() or 0)
+        except Exception as e:
+            logger.warning("cleanup of %s failed", what, exc_info=True)
+            result.errors.append(f"{what}: {e}")
+
+    def reports() -> int:
+        try:
+            from app.mcp_server import sweep_reports
+        except ImportError:            # the MCP package is optional
+            return 0
+        return sweep_reports()
+
+    step("report downloads", reports)
+    step("half-written files", lambda: blobs.store().sweep_temporary(LEFTOVER_AGE_SEC))
+    if db.enabled():
+        step("expired counters", lambda: db.prune() and 0)
+        try:
+            ours = blobs.belongs_here()
+        except Exception as e:
+            result.errors.append(f"storage: {e}")
+            return
+        if not ours:
+            # See blobs.belongs_here: deleting here would delete another
+            # installation's clients' data.
+            logger.error("this storage belongs to another installation's database; its "
+                         "files are left alone. Check DATABASE_URL and S3_BUCKET.")
+            result.errors.append("storage: it belongs to another installation's database, "
+                                 "so nothing in it was cleaned")
+            return
+    step("dataset files", lambda: dataset_store.sweep_orphans(LEFTOVER_AGE_SEC))
+    kbs = _rag_store()
+    if kbs is not None:
+        step("knowledge-base files", lambda: kbs.sweep_orphans(LEFTOVER_AGE_SEC))
+
+
 def sweep_expired(ttl_days: int | None = None) -> CleanupResult:
-    """Delete datasets and RAG knowledge bases older than the TTL.
-    Synchronous and safe to call directly (e.g. from a test or an
-    admin endpoint) as well as from the background loop."""
+    """Delete leftovers, and datasets and knowledge bases older than the
+    TTL."""
     ttl = ttl_days if ttl_days is not None else config.data_ttl_days
     cutoff = time.time() - ttl * 86400
     result = CleanupResult()
+    _sweep_leftovers(result)
 
-    try:
-        # Expired MCP download files go whatever the dataset TTL is: their
-        # links stop working after an hour.
-        from app.mcp_server import sweep_reports
-        sweep_reports()
-    except Exception as e:  # the MCP package is optional
-        logger.debug("report sweep skipped: %s", e)
-
-    if ttl <= 0:
-        return result  # 0 or negative disables expiry entirely
-
-    for meta in dataset_store.list_all_meta():
-        if meta.uploaded_at < cutoff:
-            try:
-                if dataset_store.delete(meta.owner, meta.dataset_id):
-                    result.datasets_deleted.append(meta.dataset_id)
-            except Exception as e:
-                result.errors.append(f"dataset {meta.dataset_id}: {e}")
-
-    try:
-        # The shared instance — see delete_client_user in main.py for why
-        # a fresh RagStore() here would leave expired KBs being served.
-        from app.rag.vector_store import rag_store
-        for kb in rag_store.list_all():
+    if ttl > 0:                        # 0 or negative disables expiry entirely
+        for meta in dataset_store.list_all_meta():
+            if meta.uploaded_at < cutoff:
+                try:
+                    if dataset_store.delete(meta.owner, meta.dataset_id):
+                        result.datasets_deleted.append(meta.dataset_id)
+                except Exception as e:
+                    result.errors.append(f"dataset {meta.dataset_id}: {e}")
+        kbs = _rag_store()
+        for kb in (kbs.list_all() if kbs is not None else ()):
             if kb.get("created_at", 0) < cutoff:
                 try:
-                    if rag_store.delete(kb["owner"], kb["kb_id"]):
+                    if kbs.delete(kb["owner"], kb["kb_id"]):
                         result.kbs_deleted.append(kb["kb_id"])
                 except Exception as e:
                     result.errors.append(f"kb {kb.get('kb_id')}: {e}")
-    except ImportError:
-        pass  # RAG deps not installed in this environment
 
     if result.total_deleted:
         logger.info(
             "Cleanup: removed %s and %s older than %s",
             count(len(result.datasets_deleted), "dataset"),
             count(len(result.kbs_deleted), "knowledge base"), count(ttl, "day"))
+    if result.leftovers_deleted:
+        logger.info("Cleanup: removed %s", count(result.leftovers_deleted, "leftover file"))
     if result.errors:
-        logger.warning(f"Cleanup errors: {result.errors}")
+        logger.warning("Cleanup errors: %s", result.errors)
     return result
-
-
-async def cleanup_loop(interval_hours: float | None = None) -> None:
-    """Background task: sweep on startup, then every `interval_hours`.
-    Cancelled cleanly on app shutdown (see main.py lifespan)."""
-    interval = interval_hours if interval_hours is not None \
-        else config.cleanup_interval_hours
-    while True:
-        try:
-            # Off the event loop: the sweep walks and deletes directories,
-            # and on a large DATA_DIR that blocked every request meanwhile.
-            await asyncio.to_thread(sweep_expired)
-        except Exception:
-            logger.exception("Scheduled cleanup sweep failed")
-        await asyncio.sleep(max(interval, 0.1) * 3600)
