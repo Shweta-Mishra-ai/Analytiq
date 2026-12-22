@@ -18,7 +18,7 @@ import re
 import secrets
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Optional
 
 from app.config import config
@@ -47,6 +47,9 @@ class User:
     # made before verification existed and on accounts an admin created:
     # those are trusted as they are.
     email_verified: Optional[bool] = None
+    # When the owner accepted the Terms and Privacy Policy at sign-up (0 for
+    # accounts an admin made, which accept them by contract instead).
+    terms_accepted_at: float = 0.0
 
 
 @dataclass
@@ -121,6 +124,46 @@ class UserStoreCorrupt(RuntimeError):
     """users.pkl exists but cannot be read."""
 
 
+def _new_user(username: str, password: str, is_admin: bool, email: str,
+              email_verified: Optional[bool], terms_accepted_at: float) -> User:
+    """A checked, hashed new account (not yet stored)."""
+    username = username.strip().lower()
+    if not username or not password:
+        raise ValueError("Username and password are required")
+    if not _USERNAME_RE.match(username):
+        raise ValueError(
+            "Username must be 1-64 characters of a-z, 0-9, '.', '_' or "
+            "'-', starting with a letter or digit")
+    if username in _RESERVED_USERNAMES:
+        raise ValueError(f"'{username}' is reserved")
+    check_password(password, username)
+    salt = secrets.token_bytes(16)
+    return User(username=username, salt=salt,
+                password_hash=_hash_password(password, salt),
+                created_at=time.time(), is_admin=is_admin, email=email,
+                email_verified=email_verified,
+                terms_accepted_at=float(terms_accepted_at or 0.0))
+
+
+def _connector_key_for(username: str) -> tuple[str, bytes]:
+    name = base64.urlsafe_b64encode(username.encode()).rstrip(b"=").decode()
+    key = f"{CONNECTOR_KEY_PREFIX}{name}-{secrets.token_urlsafe(32)}"
+    return key, hashlib.sha256(key.encode()).digest()
+
+
+def _connector_key_owner(key: str) -> Optional[tuple[str, bytes]]:
+    """(username, digest) a connector key claims, or None for anything that
+    is not shaped like one. The key comes straight from a request header."""
+    try:
+        if not key.startswith(CONNECTOR_KEY_PREFIX) or len(key) > 400:
+            return None
+        name = key[len(CONNECTOR_KEY_PREFIX):].split("-", 1)[0]
+        username = base64.urlsafe_b64decode(name + "=" * (-len(name) % 4)).decode()
+        return username, hashlib.sha256(key.encode()).digest()
+    except (ValueError, UnicodeError):
+        return None
+
+
 class UserStore:
     """Thread-safe, disk-backed store of client accounts."""
 
@@ -171,33 +214,19 @@ class UserStore:
 
     def create(self, username: str, password: str,
                is_admin: bool = False, email: str = "",
-               email_verified: Optional[bool] = None) -> PublicUser:
-        username = username.strip().lower()
-        if not username or not password:
-            raise ValueError("Username and password are required")
-        if not _USERNAME_RE.match(username):
-            raise ValueError(
-                "Username must be 1-64 characters of a-z, 0-9, '.', '_' or "
-                "'-', starting with a letter or digit")
-        if username in _RESERVED_USERNAMES:
-            raise ValueError(f"'{username}' is reserved")
-        check_password(password, username)
+               email_verified: Optional[bool] = None,
+               terms_accepted_at: float = 0.0) -> PublicUser:
+        user = _new_user(username, password, is_admin, email, email_verified,
+                         terms_accepted_at)
         with self._lock:
-            if username in self._users:
-                raise ValueError(f"User '{username}' already exists")
+            if user.username in self._users:
+                raise ValueError(f"User '{user.username}' already exists")
             if email and self._by_email(email) is not None:
                 raise ValueError("An account with that email address already exists")
-            salt = secrets.token_bytes(16)
-            user = User(
-                username=username,
-                salt=salt,
-                password_hash=_hash_password(password, salt),
-                created_at=time.time(),
-                is_admin=is_admin,
-                email=email,
-                email_verified=email_verified,
-            )
-            self._users[username] = user
+            # Created now, not when the password was hashed above: a token
+            # issued while this account was being made must not open it.
+            user.created_at = time.time()
+            self._users[user.username] = user
             self._save()
         return _public(user)
 
@@ -227,9 +256,8 @@ class UserStore:
             user = self._users.get(username)
             if user is None:
                 raise ValueError("No such user")
-            name = base64.urlsafe_b64encode(username.encode()).rstrip(b"=").decode()
-            key = f"{CONNECTOR_KEY_PREFIX}{name}-{secrets.token_urlsafe(32)}"
-            user.connector_key_hash = hashlib.sha256(key.encode()).digest()
+            key, digest = _connector_key_for(username)
+            user.connector_key_hash = digest
             user.connector_key_at = time.time()
             self._save()
         return key
@@ -248,14 +276,10 @@ class UserStore:
     def user_for_connector_key(self, key: str) -> Optional[PublicUser]:
         """The account a connector key belongs to, or None. The key comes
         straight from a request header, so anything can be in it."""
-        try:
-            if not key.startswith(CONNECTOR_KEY_PREFIX) or len(key) > 400:
-                return None
-            name = key[len(CONNECTOR_KEY_PREFIX):].split("-", 1)[0]
-            username = base64.urlsafe_b64decode(name + "=" * (-len(name) % 4)).decode()
-            digest = hashlib.sha256(key.encode()).digest()
-        except (ValueError, UnicodeError):
+        claimed = _connector_key_owner(key)
+        if claimed is None:
             return None
+        username, digest = claimed
         with self._lock:
             user = self._users.get(username)
         stored = getattr(user, "connector_key_hash", b"") if user else b""
@@ -300,6 +324,22 @@ class UserStore:
             user.email_verified = True
             self._save()
 
+    def set_email(self, username: str, email: str, verified: Optional[bool]) -> PublicUser:
+        """Change the account's address. `verified` False: unconfirmed until
+        the link sent to it is opened."""
+        username = username.strip().lower()
+        with self._lock:
+            user = self._users.get(username)
+            if user is None:
+                raise ValueError("No such user")
+            other = self._by_email(email) if email else None
+            if other is not None and other.username != username:
+                raise ValueError("An account with that email address already exists")
+            user.email = email
+            user.email_verified = verified
+            self._save()
+            return _public(user)
+
     def password_changed_at(self, username: str) -> float:
         with self._lock:
             user = self._users.get(username.strip().lower())
@@ -326,4 +366,212 @@ class UserStore:
         return False
 
 
-user_store = UserStore()
+class SqlUserStore:
+    """The same accounts, in the database every server shares
+    (services/db.py). Uniqueness of usernames and email addresses is the
+    database's, so two sign-ups racing on two servers cannot both win."""
+
+    def __init__(self, engine=None):
+        from app.services import db
+        self._db = db
+        self._engine = engine
+
+    def _eng(self):
+        return self._engine or self._db.engine()
+
+    def _tx(self, fn):
+        return self._db.atomic(fn, self._eng())
+
+    def _row(self, username: str):
+        from sqlalchemy import select
+        t = self._db.users
+        with self._db.transaction(self._eng()) as c:
+            return c.execute(select(t).where(t.c.username == username.strip().lower())).first()
+
+    @staticmethod
+    def _user(row) -> User:
+        return User(username=row.username, salt=bytes(row.salt),
+                    password_hash=bytes(row.password_hash), created_at=row.created_at,
+                    is_admin=bool(row.is_admin),
+                    password_changed_at=row.password_changed_at or 0.0,
+                    connector_key_hash=bytes(row.connector_key_hash or b""),
+                    connector_key_at=row.connector_key_at or 0.0,
+                    email=row.email or "", email_verified=row.email_verified,
+                    terms_accepted_at=row.terms_accepted_at or 0.0)
+
+    @staticmethod
+    def _email_key(email: str) -> Optional[str]:
+        from app.services.emails import normalize_email
+        return normalize_email(email) or None
+
+    def is_empty(self) -> bool:
+        from sqlalchemy import select
+        t = self._db.users
+        with self._db.transaction(self._eng()) as c:
+            return c.execute(select(t.c.username).limit(1)).first() is None
+
+    def exists(self, username: str) -> bool:
+        return self._row(username) is not None
+
+    def create(self, username: str, password: str, is_admin: bool = False,
+               email: str = "", email_verified: Optional[bool] = None,
+               terms_accepted_at: float = 0.0) -> PublicUser:
+        from sqlalchemy import insert, select
+        from sqlalchemy.exc import IntegrityError
+        user = _new_user(username, password, is_admin, email, email_verified,
+                         terms_accepted_at)
+        t = self._db.users
+        key = self._email_key(email) if email else None
+
+        def run(c):
+            if c.execute(select(t.c.username).where(t.c.username == user.username)).first():
+                raise ValueError(f"User '{user.username}' already exists")
+            if key and c.execute(select(t.c.username).where(t.c.email_key == key)).first():
+                raise ValueError("An account with that email address already exists")
+            user.created_at = time.time()
+            c.execute(insert(t).values(
+                username=user.username, salt=user.salt, password_hash=user.password_hash,
+                created_at=user.created_at, is_admin=user.is_admin,
+                password_changed_at=0.0, connector_key_hash=b"", connector_key_at=0.0,
+                email=email, email_key=key, email_verified=email_verified,
+                terms_accepted_at=user.terms_accepted_at or None))
+        try:
+            self._tx(run)
+        except IntegrityError:
+            # Another server created it between the checks and the insert.
+            if self.exists(user.username):
+                raise ValueError(f"User '{user.username}' already exists")
+            raise ValueError("An account with that email address already exists")
+        return _public(user)
+
+    def _update(self, username: str, **values) -> User:
+        from sqlalchemy import select, update
+        t = self._db.users
+        username = username.strip().lower()
+
+        def run(c):
+            if c.execute(update(t).where(t.c.username == username).values(**values)).rowcount != 1:
+                raise ValueError("No such user")
+            return self._user(c.execute(select(t).where(t.c.username == username)).one())
+        return self._tx(run)
+
+    def set_password(self, username: str, new_password: str) -> PublicUser:
+        username = username.strip().lower()
+        check_password(new_password, username)
+        salt = secrets.token_bytes(16)
+        digest = _hash_password(new_password, salt)
+        return _public(self._update(username, salt=salt, password_hash=digest,
+                                    password_changed_at=time.time()))
+
+    def new_connector_key(self, username: str) -> str:
+        username = username.strip().lower()
+        key, digest = _connector_key_for(username)
+        self._update(username, connector_key_hash=digest, connector_key_at=time.time())
+        return key
+
+    def revoke_connector_key(self, username: str) -> bool:
+        from sqlalchemy import update
+        t = self._db.users
+        username = username.strip().lower()
+
+        def run(c):
+            return c.execute(update(t).where(t.c.username == username)
+                             .where(t.c.connector_key_hash != b"")
+                             .values(connector_key_hash=b"", connector_key_at=0.0)).rowcount == 1
+        return self._tx(run)
+
+    def user_for_connector_key(self, key: str) -> Optional[PublicUser]:
+        claimed = _connector_key_owner(key)
+        if claimed is None:
+            return None
+        username, digest = claimed
+        row = self._row(username)
+        stored = bytes(row.connector_key_hash or b"") if row is not None else b""
+        if not stored or not hmac.compare_digest(stored, digest):
+            return None
+        return _public(self._user(row))
+
+    def verify(self, username: str, password: str) -> Optional[PublicUser]:
+        row = self._row(username)
+        if row is None:
+            hmac.compare_digest(_hash_password(password, _DUMMY_SALT), _DUMMY_HASH)
+            return None
+        user = self._user(row)
+        if not hmac.compare_digest(_hash_password(password, user.salt), user.password_hash):
+            return None
+        return _public(user)
+
+    def find_by_email(self, email: str) -> Optional[PublicUser]:
+        from sqlalchemy import select
+        key = self._email_key(email)
+        if not key:
+            return None
+        t = self._db.users
+        with self._db.transaction(self._eng()) as c:
+            row = c.execute(select(t).where(t.c.email_key == key)).first()
+        return _public(self._user(row)) if row is not None else None
+
+    def set_email_verified(self, username: str) -> None:
+        self._update(username, email_verified=True)
+
+    def set_email(self, username: str, email: str, verified: Optional[bool]) -> PublicUser:
+        from sqlalchemy.exc import IntegrityError
+        key = self._email_key(email) if email else None
+        current = self.find_by_email(email) if key else None
+        if current is not None and current.username != username.strip().lower():
+            raise ValueError("An account with that email address already exists")
+        try:
+            return _public(self._update(username, email=email, email_key=key,
+                                        email_verified=verified))
+        except IntegrityError:
+            raise ValueError("An account with that email address already exists")
+
+    def password_changed_at(self, username: str) -> float:
+        row = self._row(username)
+        return float(row.password_changed_at or 0.0) if row is not None else -1.0
+
+    def get(self, username: str) -> Optional[PublicUser]:
+        row = self._row(username)
+        return _public(self._user(row)) if row is not None else None
+
+    def get_full(self, username: str) -> Optional[User]:
+        row = self._row(username)
+        return self._user(row) if row is not None else None
+
+    def list(self) -> list[PublicUser]:
+        from sqlalchemy import select
+        t = self._db.users
+        with self._db.transaction(self._eng()) as c:
+            rows = c.execute(select(t).order_by(t.c.created_at)).all()
+        return [_public(self._user(r)) for r in rows]
+
+    def delete(self, username: str) -> bool:
+        from sqlalchemy import delete
+        t = self._db.users
+        username = username.strip().lower()
+        return self._tx(lambda c: c.execute(delete(t).where(t.c.username == username))
+                        .rowcount == 1)
+
+    def put_user(self, user: User) -> bool:
+        """Store an account exactly as it is (the migration from files).
+        False if the username is taken."""
+        from app.services.db import insert_ignore
+        key = self._email_key(user.email) if getattr(user, "email", "") else None
+        return self._tx(lambda c: insert_ignore(c, self._db.users, dict(
+            username=user.username, salt=user.salt, password_hash=user.password_hash,
+            created_at=user.created_at, is_admin=bool(user.is_admin),
+            password_changed_at=float(getattr(user, "password_changed_at", 0.0) or 0.0),
+            connector_key_hash=bytes(getattr(user, "connector_key_hash", b"") or b""),
+            connector_key_at=float(getattr(user, "connector_key_at", 0.0) or 0.0),
+            email=getattr(user, "email", "") or "", email_key=key,
+            email_verified=getattr(user, "email_verified", None),
+            terms_accepted_at=float(getattr(user, "terms_accepted_at", 0.0) or 0.0) or None),
+            ["username"]))
+
+
+def _make_store():
+    from app.services import db
+    return SqlUserStore() if db.enabled() else UserStore()
+
+
+user_store = _make_store()

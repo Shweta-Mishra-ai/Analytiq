@@ -125,7 +125,12 @@ class GuardMiddleware(BaseHTTPMiddleware):
         started = time.time()
         if is_api and path != "/api/health" and request.method != "OPTIONS":
             from app.services.limits import rate_limiter
-            wait = rate_limiter.allow(_caller_key(request))
+            if getattr(rate_limiter, "shared", False):
+                # A database round trip: off the event loop.
+                from starlette.concurrency import run_in_threadpool
+                wait = await run_in_threadpool(rate_limiter.allow, _caller_key(request))
+            else:
+                wait = rate_limiter.allow(_caller_key(request))
             if wait:
                 response = JSONResponse(
                     {"detail": f"Too many requests. Try again in {wait} s."},
@@ -199,14 +204,14 @@ def login(req: LoginRequest):
         raise HTTPException(
             503, "This server is not set up yet: its administrator must set "
                  "APP_ADMIN_KEY and create your account.")
-    wait = login_throttle.retry_after(req.username)
+    wait = login_throttle.attempt(req.username)
     if wait:
         raise HTTPException(
             429, f"Too many failed sign-in attempts. Try again in {wait} s.",
             headers={"Retry-After": str(wait)})
     user = user_store.verify(req.username, req.password)
     if not user:
-        login_throttle.record_failure(req.username)
+        # The attempt is already counted as a failure.
         raise HTTPException(401, "Wrong username or password")
     login_throttle.record_success(req.username)
     return {"token": issue_token(user.username), "username": user.username,
@@ -247,7 +252,15 @@ class _SignupLimiter:
             return True
 
 
-signup_limiter = _SignupLimiter()
+def _make_signup_limiter():
+    from app.services import db
+    if db.enabled():
+        from app.services.limits import SharedWindowLimiter
+        return SharedWindowLimiter(per_window=5, window_sec=3600, prefix="signup:")
+    return _SignupLimiter()
+
+
+signup_limiter = _make_signup_limiter()
 
 
 @app.post("/api/auth/signup")
@@ -421,13 +434,13 @@ def change_password(req: ChangePasswordRequest, request: Request):
     username = getattr(request.state, "username", LOCAL_OWNER)
     if _open_mode() or not user_store.exists(username):
         raise HTTPException(400, "This sign-in has no password to change.")
-    wait = login_throttle.retry_after(username)
+    wait = login_throttle.attempt(username)
     if wait:
         raise HTTPException(429, f"Too many failed attempts. Try again in {wait} s.",
                             headers={"Retry-After": str(wait)})
     if not user_store.verify(username, req.current_password):
-        login_throttle.record_failure(username)
         raise HTTPException(403, "The current password is not right.")
+    login_throttle.record_success(username)
     try:
         user_store.set_password(username, req.new_password)
     except ValueError as e:

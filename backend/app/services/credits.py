@@ -16,8 +16,8 @@ client is never billed for an error (see `charge`). Every change is written
 to an append-only ledger, and a payment is credited at most once whatever
 number of times its confirmation arrives (`grant(..., ref=...)`).
 
-Single process, like the rest of the app's state: one lock, one JSON file
-written atomically.
+One server: one lock, one JSON file written atomically (CreditStore).
+Several servers: the shared database (SqlCreditStore, services/db.py).
 """
 from __future__ import annotations
 
@@ -71,6 +71,63 @@ class OutOfCredits(HTTPException):
             402, "This needs {} credit{} and you have {}. Your free credits renew "
                  "tomorrow, or buy more on the Billing page.".format(
                      need, "" if need == 1 else "s", have))
+
+
+# ── the rules, shared by both stores ─────────────────────────
+
+def _free_left(allowance: int, free_used: int, net_left: Optional[int]) -> tuple[int, bool]:
+    """(free credits left today, whether the network pool is what limits it)."""
+    free_left = max(0, allowance - int(free_used))
+    limited = net_left is not None and net_left < free_left
+    return (net_left if limited else free_left), limited
+
+
+def _plan_spend(cost: int, allowance: int, free_used: int, paid: int,
+                net_left: Optional[int]) -> tuple[int, int]:
+    """(from free, from paid) for an action costing `cost`, or the 402
+    saying why it cannot be paid for."""
+    free_left, limited = _free_left(allowance, free_used, net_left)
+    if limited and free_left + paid < cost:
+        raise HTTPException(
+            402, "Today's free credits for accounts on your network are "
+                 "used up. They renew tomorrow, or buy credits on the "
+                 "Billing page.")
+    if free_left + paid < cost:
+        if allowance == 0 and config.free_daily_credits > 0 and not paid:
+            raise HTTPException(
+                402, "Confirm your email address to start using your free daily "
+                     "credits: open the link we sent you (or send it again from "
+                     "the banner at the top of the page). You can also buy "
+                     "credits on the Billing page.")
+        raise OutOfCredits(cost, free_left + int(paid))
+    from_free = min(free_left, cost)
+    return from_free, cost - from_free
+
+
+def _balance_view(unlimited: bool, allowance: int, free_used: int, paid: int,
+                  net_left: Optional[int], account_unlimited: bool) -> dict:
+    free_left, limited = _free_left(allowance, free_used, net_left)
+    return {"unlimited": unlimited, "free_left": free_left,
+            "network_limited": limited,
+            "free_daily": allowance, "needs_verification":
+                allowance == 0 and config.free_daily_credits > 0,
+            "paid": int(paid),
+            "total": free_left + int(paid),
+            "account_unlimited": bool(account_unlimited)}
+
+
+def _always_unlimited(username: str, is_admin: bool) -> bool:
+    """Unlimited whatever the store says: admins, the open single-user
+    mode, admin accounts and FREE_USERS."""
+    from app.services.auth import LOCAL_OWNER
+    if is_admin or username in ("admin", LOCAL_OWNER):
+        return True
+    from app.services.user_store import user_store
+    account = user_store.get(username)
+    if account is not None and account.is_admin:
+        return True
+    free = {u.strip().lower() for u in config.free_users.split(",") if u.strip()}
+    return username in free
 
 
 class CreditStore:
@@ -141,15 +198,7 @@ class CreditStore:
 
     # ── reading ─────────────────────────────────────────
     def is_unlimited(self, username: str, is_admin: bool = False) -> bool:
-        from app.services.auth import LOCAL_OWNER
-        if is_admin or username in ("admin", LOCAL_OWNER):
-            return True
-        from app.services.user_store import user_store
-        account = user_store.get(username)
-        if account is not None and account.is_admin:
-            return True
-        free = {u.strip().lower() for u in config.free_users.split(",") if u.strip()}
-        if username in free:
+        if _always_unlimited(username, is_admin):
             return True
         with self._lock:
             return bool(self._data["accounts"].get(username, {}).get("unlimited"))
@@ -170,18 +219,8 @@ class CreditStore:
         allowance = self.free_allowance(username)
         with self._lock:
             a = self._acct(username)
-            free_left = max(0, allowance - a["free_used"])
-            net_left = self._net_left(a)
-            network_limited = net_left is not None and net_left < free_left
-            if network_limited:
-                free_left = net_left
-            return {"unlimited": unlimited, "free_left": free_left,
-                    "network_limited": network_limited,
-                    "free_daily": allowance, "needs_verification":
-                        allowance == 0 and config.free_daily_credits > 0,
-                    "paid": int(a["paid"]),
-                    "total": free_left + int(a["paid"]),
-                    "account_unlimited": bool(a.get("unlimited"))}
+            return _balance_view(unlimited, allowance, a["free_used"], a["paid"],
+                                 self._net_left(a), bool(a.get("unlimited")))
 
     def history(self, username: str, limit: int = 50) -> list[dict]:
         if not os.path.exists(self.ledger_path):
@@ -206,25 +245,8 @@ class CreditStore:
         allowance = self.free_allowance(username)
         with self._lock:
             a = self._acct(username)
-            free_left = max(0, allowance - a["free_used"])
-            net_left = self._net_left(a)
-            if net_left is not None and net_left < free_left:
-                free_left = net_left
-                if free_left + a["paid"] < cost:
-                    raise HTTPException(
-                        402, "Today's free credits for accounts on your network are "
-                             "used up. They renew tomorrow, or buy credits on the "
-                             "Billing page.")
-            if free_left + a["paid"] < cost:
-                if allowance == 0 and config.free_daily_credits > 0 and not a["paid"]:
-                    raise HTTPException(
-                        402, "Confirm your email address to start using your free daily "
-                             "credits: open the link we sent you (or send it again from "
-                             "the banner at the top of the page). You can also buy "
-                             "credits on the Billing page.")
-                raise OutOfCredits(cost, free_left + int(a["paid"]))
-            from_free = min(free_left, cost)
-            from_paid = cost - from_free
+            from_free, from_paid = _plan_spend(cost, allowance, a["free_used"], a["paid"],
+                                               self._net_left(a))
             a["free_used"] += from_free
             self._net_take(a, from_free)
             a["paid"] -= from_paid
@@ -261,6 +283,19 @@ class CreditStore:
             self._log(username, int(amount), "purchase" if ref else "grant", note, ref)
             return True
 
+    def deduct(self, username: str, amount: int, note: str) -> int:
+        """Take up to `amount` bought credits back (an admin correction or a
+        refunded payment); returns how many were taken."""
+        if amount <= 0:
+            raise ValueError("amount must be positive")
+        with self._lock:
+            a = self._acct(username)
+            taken = min(int(amount), max(0, int(a["paid"])))
+            a["paid"] -= taken
+            self._save()
+            self._log(username, -taken, "deduct", note)
+            return taken
+
     def set_unlimited(self, username: str, on: bool) -> None:
         with self._lock:
             self._acct(username)["unlimited"] = bool(on)
@@ -275,7 +310,219 @@ class CreditStore:
                 self._save()
 
 
-credit_store = CreditStore()
+class SqlCreditStore(CreditStore):
+    """The same credits in the database every server shares. Each change
+    locks the account's row (and its network's) first, so two servers
+    spending from one account at once cannot both take the last credit,
+    and a payment reference is credited once by a unique key."""
+
+    def __init__(self, engine=None):
+        from app.services import db
+        self._db = db
+        self._engine = engine
+        self._lock = threading.RLock()     # unused here; kept for the base class
+
+    def open(self, root: Optional[str] = None) -> None:
+        """Nothing to reopen: the records are in the database."""
+
+    def _eng(self):
+        return self._engine or self._db.engine()
+
+    # ── rows ────────────────────────────────────────────
+    def _locked_account(self, c, username: str):
+        """The account's row, locked for this transaction, created if new,
+        with a new day's free credits applied."""
+        from sqlalchemy import select, update
+        t = self._db.credit_accounts
+        self._db.insert_ignore(c, t, {"username": username, "paid": 0, "free_day": "",
+                                      "free_used": 0, "unlimited": False, "net": ""},
+                               ["username"])
+        row = dict(c.execute(select(t).where(t.c.username == username)
+                             .with_for_update()).one()._mapping)
+        if row["free_day"] != _today():
+            row["free_day"], row["free_used"] = _today(), 0
+            c.execute(update(t).where(t.c.username == username)
+                      .values(free_day=row["free_day"], free_used=0))
+        return row
+
+    def _locked_network(self, c, net: str) -> Optional[dict]:
+        """The network pool's row for today, locked; None when there is no
+        pool for this account."""
+        from sqlalchemy import select, update
+        if not net or config.free_credits_per_network <= 0:
+            return None
+        t = self._db.credit_networks
+        self._db.insert_ignore(c, t, {"net": net, "day": _today(), "used": 0}, ["net"])
+        row = dict(c.execute(select(t).where(t.c.net == net).with_for_update()).one()._mapping)
+        if row["day"] != _today():
+            row["day"], row["used"] = _today(), 0
+            c.execute(update(t).where(t.c.net == net).values(day=row["day"], used=0))
+        return row
+
+    @staticmethod
+    def _net_left_of(net_row: Optional[dict]) -> Optional[int]:
+        if net_row is None:
+            return None
+        return max(0, config.free_credits_per_network - int(net_row["used"]))
+
+    def _write_account(self, c, row: dict) -> None:
+        from sqlalchemy import update
+        t = self._db.credit_accounts
+        c.execute(update(t).where(t.c.username == row["username"]).values(
+            paid=row["paid"], free_day=row["free_day"], free_used=row["free_used"],
+            unlimited=row["unlimited"], net=row["net"]))
+
+    def _add_network(self, c, net_row: Optional[dict], n: int) -> None:
+        from sqlalchemy import update
+        if net_row is None or not n:
+            return
+        t = self._db.credit_networks
+        net_row["used"] = max(0, int(net_row["used"]) + n)
+        c.execute(update(t).where(t.c.net == net_row["net"]).values(used=net_row["used"]))
+
+    def _ledger(self, c, username: str, change: int, kind: str, note: str,
+                ref: str = "") -> None:
+        from sqlalchemy import insert
+        c.execute(insert(self._db.credit_ledger).values(
+            t=time.time(), username=username, change=int(change), kind=kind,
+            note=str(note)[:500], ref=ref))
+
+    # ── reading ─────────────────────────────────────────
+    def _peek(self, username: str) -> Optional[dict]:
+        from sqlalchemy import select
+        t = self._db.credit_accounts
+        with self._db.transaction(self._eng()) as c:
+            row = c.execute(select(t).where(t.c.username == username)).first()
+        return dict(row._mapping) if row is not None else None
+
+    def is_unlimited(self, username: str, is_admin: bool = False) -> bool:
+        if _always_unlimited(username, is_admin):
+            return True
+        row = self._peek(username)
+        return bool(row and row["unlimited"])
+
+    def balance(self, username: str, is_admin: bool = False) -> dict:
+        from sqlalchemy import select
+        unlimited = self.is_unlimited(username, is_admin)
+        allowance = self.free_allowance(username)
+        row = self._peek(username) or {"paid": 0, "free_day": "", "free_used": 0,
+                                       "unlimited": False, "net": ""}
+        free_used = row["free_used"] if row["free_day"] == _today() else 0
+        net_left = None
+        if row["net"] and config.free_credits_per_network > 0:
+            t = self._db.credit_networks
+            with self._db.transaction(self._eng()) as c:
+                nr = c.execute(select(t).where(t.c.net == row["net"])).first()
+            used = int(nr.used) if nr is not None and nr.day == _today() else 0
+            net_left = max(0, config.free_credits_per_network - used)
+        return _balance_view(unlimited, allowance, free_used, row["paid"], net_left,
+                             bool(row["unlimited"]))
+
+    def history(self, username: str, limit: int = 50) -> list[dict]:
+        from sqlalchemy import select
+        t = self._db.credit_ledger
+        with self._db.transaction(self._eng()) as c:
+            rows = c.execute(select(t).where(t.c.username == username)
+                             .order_by(t.c.id.desc()).limit(limit)).all()
+        return [{"t": r.t, "user": r.username, "change": r.change, "kind": r.kind,
+                 "note": r.note, "ref": r.ref} for r in rows]
+
+    # ── changing ────────────────────────────────────────
+    def set_network(self, username: str, network: str) -> None:
+        def run(c):
+            row = self._locked_account(c, username)
+            row["net"] = network
+            self._write_account(c, row)
+        self._db.atomic(run, self._eng())
+
+    def spend(self, username: str, action: str, is_admin: bool = False) -> dict:
+        cost = costs().get(action, 0)
+        if cost <= 0 or self.is_unlimited(username, is_admin):
+            return {"free": 0, "paid": 0}
+        allowance = self.free_allowance(username)
+
+        def run(c):
+            a = self._locked_account(c, username)
+            net = self._locked_network(c, a["net"])
+            from_free, from_paid = _plan_spend(cost, allowance, a["free_used"], a["paid"],
+                                               self._net_left_of(net))
+            a["free_used"] += from_free
+            a["paid"] -= from_paid
+            self._write_account(c, a)
+            self._add_network(c, net, from_free)
+            self._ledger(c, username, -cost, "spend", ACTIONS.get(action, action))
+            return {"free": from_free, "paid": from_paid, "day": a["free_day"]}
+        return self._db.atomic(run, self._eng())
+
+    def refund(self, username: str, taken: dict, action: str) -> None:
+        if not (taken.get("free") or taken.get("paid")):
+            return
+
+        def run(c):
+            a = self._locked_account(c, username)
+            net = self._locked_network(c, a["net"])
+            # Free credits come back only on the day they were taken from.
+            if taken.get("day") == a["free_day"]:
+                a["free_used"] = max(0, a["free_used"] - taken["free"])
+                self._add_network(c, net, -taken["free"])
+            a["paid"] += taken["paid"]
+            self._write_account(c, a)
+            self._ledger(c, username, taken["free"] + taken["paid"], "refund",
+                         "{} did not complete".format(ACTIONS.get(action, action)))
+        self._db.atomic(run, self._eng())
+
+    def grant(self, username: str, amount: int, note: str, ref: str = "") -> bool:
+        if amount <= 0:
+            raise ValueError("amount must be positive")
+
+        def run(c):
+            if ref and not self._db.insert_ignore(
+                    c, self._db.credit_refs,
+                    {"ref": ref, "username": username, "t": time.time()}, ["ref"]):
+                return False
+            a = self._locked_account(c, username)
+            a["paid"] += int(amount)
+            self._write_account(c, a)
+            self._ledger(c, username, int(amount), "purchase" if ref else "grant", note, ref)
+            return True
+        return self._db.atomic(run, self._eng())
+
+    def deduct(self, username: str, amount: int, note: str) -> int:
+        """Take up to `amount` bought credits back (an admin correction or a
+        refunded payment); returns how many were taken."""
+        if amount <= 0:
+            raise ValueError("amount must be positive")
+
+        def run(c):
+            a = self._locked_account(c, username)
+            taken = min(int(amount), max(0, int(a["paid"])))
+            a["paid"] -= taken
+            self._write_account(c, a)
+            self._ledger(c, username, -taken, "deduct", note)
+            return taken
+        return self._db.atomic(run, self._eng())
+
+    def set_unlimited(self, username: str, on: bool) -> None:
+        def run(c):
+            a = self._locked_account(c, username)
+            a["unlimited"] = bool(on)
+            self._write_account(c, a)
+            self._ledger(c, username, 0, "unlimited", "on" if on else "off")
+        self._db.atomic(run, self._eng())
+
+    def forget(self, username: str) -> None:
+        from sqlalchemy import delete
+        t = self._db.credit_accounts
+        self._db.atomic(lambda c: c.execute(delete(t).where(t.c.username == username)),
+                        self._eng())
+
+
+def _make_store() -> CreditStore:
+    from app.services import db
+    return SqlCreditStore() if db.enabled() else CreditStore()
+
+
+credit_store = _make_store()
 
 
 @contextmanager

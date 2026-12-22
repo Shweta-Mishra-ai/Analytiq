@@ -164,7 +164,159 @@ class RateLimiter:
             return 0
 
 
-rate_limiter = RateLimiter(config.rate_limit_per_minute)
+# ── counted across servers (DATABASE_URL set) ─────────────
+
+class SharedWindow:
+    """Events per key in a sliding window, kept in the shared database so
+    every server counts every event. `take` checks and records in one step:
+    the key's lock is held while its events are counted, so two servers
+    cannot both allow the last one."""
+
+    def __init__(self, limit: int, window_sec: float, prefix: str, engine=None):
+        from app.services import db
+        self._db = db
+        self.limit = int(limit)
+        self.window_sec = float(window_sec)
+        self.prefix = prefix
+        self._engine = engine
+
+    def _eng(self):
+        return self._engine or self._db.engine()
+
+    def _key(self, key: str) -> str:
+        return (self.prefix + key)[:200]
+
+    def _times(self, c, k: str, now: float) -> list[float]:
+        from sqlalchemy import select
+        t = self._db.throttle_events
+        return [r[0] for r in c.execute(
+            select(t.c.t).where(t.c.key == k).where(t.c.t > now - self.window_sec)
+            .order_by(t.c.t))]
+
+    def _wait(self, times: list[float], now: float) -> int:
+        """Seconds until one more is allowed: until enough of the recent
+        events have aged out of the window; 0 when one is allowed now."""
+        if len(times) < self.limit:
+            return 0
+        must_expire = times[len(times) - self.limit]
+        return max(1, int(self.window_sec - (now - must_expire)))
+
+    def check(self, key: str) -> int:
+        """Like `take`, without recording anything."""
+        now = time.time()
+        with self._db.transaction(self._eng()) as c:
+            return self._wait(self._times(c, self._key(key), now), now)
+
+    def take(self, key: str) -> int:
+        """0 when one more is allowed (and it is recorded), else the seconds
+        until one is."""
+        from sqlalchemy import insert
+        t = self._db.throttle_events
+
+        def run(c):
+            now = time.time()
+            k = self._key(key)
+            self._db.lock_key(c, k)
+            wait = self._wait(self._times(c, k, now), now)
+            if not wait:
+                c.execute(insert(t).values(key=k, t=now))
+            return wait
+        return self._db.atomic(run, self._eng())
+
+    def add(self, key: str) -> None:
+        from sqlalchemy import insert
+        t = self._db.throttle_events
+        self._db.atomic(lambda c: c.execute(insert(t).values(key=self._key(key), t=time.time())),
+                        self._eng())
+
+    def clear(self, key: str) -> None:
+        from sqlalchemy import delete
+        t = self._db.throttle_events
+        self._db.atomic(lambda c: c.execute(delete(t).where(t.c.key == self._key(key))),
+                        self._eng())
+
+
+class SharedWindowLimiter:
+    """At most `per_window` events per key in `window_sec`, counted across
+    every server (sign-ups per address, emails per account)."""
+
+    def __init__(self, per_window: int, window_sec: float, prefix: str, engine=None):
+        self.window = SharedWindow(per_window, window_sec, prefix, engine)
+
+    def allow(self, key: str) -> bool:
+        return self.window.take(key) == 0
+
+
+class SharedRateLimiter(RateLimiter):
+    """The request rate counted across every server: a counter per caller
+    per minute in the shared database, the previous minute weighted by how
+    much of it the sliding minute still covers. The counter row is locked
+    while it is read, so the limit holds exactly however the requests are
+    spread over the servers.
+
+    A database that cannot be reached does not refuse requests: the limit
+    is skipped (and logged) until it is back, as every route that needs the
+    database reports its own error."""
+
+    shared = True
+
+    def __init__(self, per_minute: int, engine=None):
+        from app.services import db
+        self._db = db
+        self.per_minute = per_minute
+        self._engine = engine
+        self._warned = 0.0
+
+    def _eng(self):
+        return self._engine or self._db.engine()
+
+    def allow(self, key: str) -> int:
+        if self.per_minute <= 0:
+            return 0
+        from sqlalchemy import select, update
+        t = self._db.rate_windows
+        key = key[:100]
+
+        def run(c):
+            now = time.time()
+            window = int(now // 60)
+            into = now - window * 60
+            n = self._db.upsert_add(c, t, {"key": key, "window": window, "n": 1},
+                                    ["key", "window"], "n")
+            prev = c.execute(select(t.c.n).where(t.c.key == key)
+                             .where(t.c.window == window - 1)).scalar() or 0
+            before = (n - 1) + prev * (60 - into) / 60
+            if before < self.per_minute:
+                return 0
+            # Not allowed: take this request back off the count.
+            c.execute(update(t).where(t.c.key == key).where(t.c.window == window)
+                      .values(n=t.c.n - 1))
+            counted = n - 1
+            if counted >= self.per_minute or prev <= 0:
+                return max(1, int(60 - into))
+            # Until enough of the previous minute has slid out of the window:
+            # counted + prev * (60 - x) / 60 < per_minute.
+            free_at = 60 - (self.per_minute - counted) * 60 / prev
+            return max(1, int(free_at - into) + 1)
+        try:
+            return self._db.atomic(run, self._eng())
+        except Exception:
+            now = time.time()
+            if now - self._warned > 60:
+                self._warned = now
+                logger.warning("request rate not checked: the database is unavailable",
+                               exc_info=True)
+            return 0
+
+
+def _make_rate_limiter() -> RateLimiter:
+    from app.services import db
+    if db.enabled():
+        return SharedRateLimiter(config.rate_limit_per_minute)
+    return RateLimiter(config.rate_limit_per_minute)
+
+
+rate_limiter = _make_rate_limiter()
 
 
 

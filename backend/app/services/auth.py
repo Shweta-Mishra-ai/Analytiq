@@ -147,15 +147,35 @@ class LoginThrottle:
             self._failures.pop(key, None)
         return recent
 
+    def _wait(self, recent: list[float], now: float) -> int:
+        if len(recent) < self.max_failures:
+            return 0
+        # Until enough failures have aged out to leave room for one more.
+        return max(1, int(self.window_sec - (now - recent[len(recent) - self.max_failures])))
+
     def retry_after(self, username: str) -> int:
         """Seconds until `username` may try again; 0 when it may now."""
         key = username.strip().lower()
         now = time.time()
         with self._lock:
-            recent = self._recent(key, now)
-            if len(recent) < self.max_failures:
-                return 0
-            return max(1, int(self.window_sec - (now - recent[0])))
+            return self._wait(self._recent(key, now), now)
+
+    def attempt(self, username: str) -> int:
+        """Start a password check: 0 when it may go ahead, else the seconds
+        to wait. An attempt that goes ahead is counted as a failure until
+        `record_success` clears it, so a burst of guesses sent at once is
+        held to the same limit as guesses sent one after another (checking
+        and recording separately let every request of a burst through)."""
+        key = username.strip().lower()
+        now = time.time()
+        with self._lock:
+            wait = self._wait(self._recent(key, now), now)
+            if not wait:
+                self._failures.setdefault(key, []).append(now)
+                if len(self._failures) > self._MAX_KEYS:
+                    for k in list(self._failures):
+                        self._recent(k, now)
+            return wait
 
     _MAX_KEYS = 10_000
 
@@ -177,7 +197,39 @@ class LoginThrottle:
             self._failures.pop(username.strip().lower(), None)
 
 
-login_throttle = LoginThrottle()
+class SharedLoginThrottle(LoginThrottle):
+    """The same throttle counted in the shared database, so guesses spread
+    over several servers meet one limit."""
+
+    def __init__(self, max_failures: int = 10, window_sec: float = 900.0, engine=None):
+        from app.services.limits import SharedWindow
+        self.max_failures = max_failures
+        self.window_sec = window_sec
+        self._window = SharedWindow(max_failures, window_sec, "login:", engine)
+
+    @staticmethod
+    def _k(username: str) -> str:
+        return username.strip().lower()
+
+    def retry_after(self, username: str) -> int:
+        return self._window.check(self._k(username))
+
+    def attempt(self, username: str) -> int:
+        return self._window.take(self._k(username))
+
+    def record_failure(self, username: str) -> None:
+        self._window.add(self._k(username))
+
+    def record_success(self, username: str) -> None:
+        self._window.clear(self._k(username))
+
+
+def _make_login_throttle() -> LoginThrottle:
+    from app.services import db
+    return SharedLoginThrottle() if db.enabled() else LoginThrottle()
+
+
+login_throttle = _make_login_throttle()
 
 
 def check_admin_key(candidate: str) -> bool:

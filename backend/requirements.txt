@@ -23,6 +23,12 @@ attrs==26.1.0
     # via
     #   jsonschema
     #   referencing
+boto3==1.45.6
+    # via -r requirements.in
+botocore==1.45.6
+    # via
+    #   boto3
+    #   s3transfer
 certifi==2026.10.23
     # via
     #   httpcore
@@ -100,6 +106,10 @@ interface-meta==2.0.1
     # via formulaic
 jiter==0.18.0
     # via anthropic
+jmespath==1.1.0
+    # via
+    #   boto3
+    #   botocore
 joblib==1.6.0
     # via scikit-learn
 jsonschema==4.26.0
@@ -165,6 +175,10 @@ plotly==7.1.0
     # via -r requirements.in
 pluggy==1.7.0
     # via pytest
+psycopg==3.3.10
+    # via -r requirements.in
+psycopg-binary==3.3.10
+    # via psycopg
 pyasn1==0.6.5
     # via pyasn1-modules
 pyasn1-modules==0.4.2
@@ -201,6 +215,7 @@ python-bidi==0.6.11
     # via -r requirements.in
 python-dateutil==3.0.0
     # via
+    #   botocore
     #   matplotlib
     #   pandas
 python-docx==1.2.0
@@ -229,6 +244,8 @@ rpds-py==2026.9.1
     # via
     #   jsonschema
     #   referencing
+s3transfer==0.19.5
+    # via boto3
 scikit-learn==1.9.1
     # via -r requirements.in
 scipy==1.17.1
@@ -245,6 +262,8 @@ sniffio==1.3.1
     #   anthropic
     #   google-genai
     #   groq
+sqlalchemy==2.1.10
+    # via -r requirements.in
 sse-starlette==3.6.0
     # via mcp
 starlette==1.10.0
@@ -276,11 +295,13 @@ typing-extensions==4.16.0
     #   mcp
     #   mcp-types
     #   opentelemetry-api
+    #   psycopg
     #   pydantic
     #   pydantic-core
     #   pydantic-settings
     #   python-docx
     #   referencing
+    #   sqlalchemy
     #   starlette
     #   typing-inspection
 typing-inspection==0.4.4
@@ -294,7 +315,9 @@ tzdata==2026.6
 uharfbuzz==0.56.3
     # via -r requirements.in
 urllib3==2.8.0
-    # via requests
+    # via
+    #   botocore
+    #   requests
 uvicorn==0.54.0
     # via
     #   -r requirements.in

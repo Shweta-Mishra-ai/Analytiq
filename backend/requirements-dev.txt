@@ -3,3 +3,5 @@
 pytest-cov==7.1.0
 pip-audit==2.10.1
 bandit==1.9.4
+# An in-memory S3 for the storage tests.
+moto[s3]==5.2.7

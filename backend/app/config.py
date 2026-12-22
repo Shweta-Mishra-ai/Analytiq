@@ -75,6 +75,26 @@ class AppConfig(BaseSettings):
     max_rows_llm_context: int = 50
     max_cols_llm_context: int = 20
 
+    # ── Running more than one server (services/db.py, services/blobs.py) ──
+    # Unset: one server, everything in files under DATA_DIR. Set, every
+    # server shares accounts, credits, payments, invoices and throttles
+    # through this database: postgresql://user:password@host:5432/db for
+    # servers on several machines, sqlite:////path/app.db for several
+    # workers on one machine. Copy an existing single server's records in
+    # with `python -m app.migrate` (docs/OPERATIONS.md).
+    database_url: str = Field(default="", alias="DATABASE_URL")
+    db_pool_size: int = Field(default=5, alias="DB_POOL_SIZE")
+    # Uploaded data, knowledge bases and report PDFs in S3-compatible
+    # storage (AWS S3, Cloudflare R2, Backblaze B2, MinIO), which every
+    # server reads. Needs DATABASE_URL. Without a bucket they stay under
+    # DATA_DIR, which every server must then mount.
+    s3_bucket: str = Field(default="", alias="S3_BUCKET")
+    s3_endpoint_url: str = Field(default="", alias="S3_ENDPOINT_URL")   # R2, B2, MinIO
+    s3_region: str = Field(default="", alias="S3_REGION")
+    s3_access_key_id: str = Field(default="", alias="S3_ACCESS_KEY_ID")
+    s3_secret_access_key: str = Field(default="", alias="S3_SECRET_ACCESS_KEY")
+    s3_prefix: str = Field(default="", alias="S3_PREFIX")              # e.g. "analytiq/"
+
     # ── Storage ──────────────────────────────────────────
     data_dir: str = Field(default="./data", alias="DATA_DIR")
     data_ttl_days: int = Field(default=30, alias="DATA_TTL_DAYS")

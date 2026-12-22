@@ -1,0 +1,495 @@
+"""
+services/db.py — the database every server shares, for running more than one.
+
+Unset (the default), each store keeps its own files under DATA_DIR, as a
+single server always has. With DATABASE_URL set, the records that must be
+the same whichever server answers live in one SQL database:
+
+  accounts, credits and their ledger, payment orders, UPI requests,
+  invoices and their numbering, sign-in and sign-up throttles, the request
+  rate, the token-signing key, the index of datasets and knowledge bases,
+  recent errors, and which server runs the scheduled jobs.
+
+    DATABASE_URL=postgresql://user:password@host:5432/analytiq
+        servers on several machines behind a load balancer
+    DATABASE_URL=sqlite:////srv/data/analytiq.db
+        several worker processes on one machine (and the tests)
+
+Files too large for a database row (uploaded data, knowledge bases, report
+PDFs) go to the blob store (services/blobs.py): S3-compatible storage, or a
+directory all the servers mount.
+
+Correctness rules every store here follows:
+  - a read-modify-write locks the row it changes first (SELECT ... FOR
+    UPDATE on Postgres; on SQLite every transaction takes the write lock
+    at BEGIN), so two servers never lose each other's update;
+  - "only once" (a payment credited, an invoice issued, a UTR reported) is
+    a unique key the database enforces, not a check in Python;
+  - transactions that fail on a deadlock or a busy database are retried.
+"""
+from __future__ import annotations
+
+import logging
+import os
+import random
+import socket
+import time
+import uuid
+from contextlib import contextmanager
+from typing import Any, Callable, Iterator, Optional, TypeVar
+
+from app.config import config
+
+logger = logging.getLogger(__name__)
+
+T = TypeVar("T")
+
+# Which server process this is: recorded on the jobs it takes (leases) and
+# on the errors it reports.
+INSTANCE_ID = "{}-{}-{}".format(socket.gethostname()[:40], os.getpid(), uuid.uuid4().hex[:6])
+
+
+def enabled() -> bool:
+    """Whether the shared database is configured."""
+    return bool(config.database_url.strip())
+
+
+def normalize_url(url: str) -> str:
+    """The SQLAlchemy URL for a DATABASE_URL as providers write it.
+    "postgres://" (Heroku, older Render) and "postgresql://" both mean the
+    psycopg 3 driver this app installs; SQLAlchemy would pick psycopg2."""
+    url = url.strip()
+    for prefix in ("postgres://", "postgresql://"):
+        if url.startswith(prefix):
+            return "postgresql+psycopg://" + url[len(prefix):]
+    return url
+
+
+# ── schema ────────────────────────────────────────────────
+
+from sqlalchemy import (  # noqa: E402  (after the module docstring on purpose)
+    BigInteger, Boolean, Column, Float, Index, Integer, LargeBinary, MetaData,
+    String, Table, Text, create_engine, event, select, text, update,
+)
+from sqlalchemy.engine import Connection, Engine  # noqa: E402
+from sqlalchemy.exc import DBAPIError, OperationalError  # noqa: E402
+
+metadata = MetaData()
+
+# An auto-numbered key: BIGINT on Postgres, INTEGER (SQLite's rowid) on SQLite.
+_Serial = BigInteger().with_variant(Integer(), "sqlite")
+
+users = Table(
+    "users", metadata,
+    Column("username", String(64), primary_key=True),
+    Column("salt", LargeBinary, nullable=False),
+    Column("password_hash", LargeBinary, nullable=False),
+    Column("created_at", Float, nullable=False),
+    Column("is_admin", Boolean, nullable=False, default=False),
+    Column("password_changed_at", Float, nullable=False, default=0.0),
+    Column("connector_key_hash", LargeBinary, nullable=False, default=b""),
+    Column("connector_key_at", Float, nullable=False, default=0.0),
+    Column("email", String(320), nullable=False, default=""),
+    # The address as the mailbox sees it (emails.normalize_email); NULL when
+    # there is none. Unique, so two sign-ups racing with one address on two
+    # servers cannot both succeed.
+    Column("email_key", String(320), nullable=True),
+    Column("email_verified", Boolean, nullable=True),
+    Column("terms_accepted_at", Float, nullable=True),
+)
+Index("users_email_key", users.c.email_key, unique=True)
+
+credit_accounts = Table(
+    "credit_accounts", metadata,
+    Column("username", String(64), primary_key=True),
+    Column("paid", Integer, nullable=False, default=0),
+    Column("free_day", String(10), nullable=False, default=""),
+    Column("free_used", Integer, nullable=False, default=0),
+    Column("unlimited", Boolean, nullable=False, default=False),
+    Column("net", String(64), nullable=False, default=""),
+)
+
+# A payment reference credited once, whatever number of times it arrives.
+credit_refs = Table(
+    "credit_refs", metadata,
+    Column("ref", String(200), primary_key=True),
+    Column("username", String(64), nullable=False),
+    Column("t", Float, nullable=False),
+)
+
+credit_ledger = Table(
+    "credit_ledger", metadata,
+    Column("id", _Serial, primary_key=True, autoincrement=True),
+    Column("t", Float, nullable=False),
+    Column("username", String(64), nullable=False),
+    Column("change", Integer, nullable=False),
+    Column("kind", String(32), nullable=False),
+    Column("note", String(500), nullable=False, default=""),
+    Column("ref", String(200), nullable=False, default=""),
+)
+Index("credit_ledger_user", credit_ledger.c.username, credit_ledger.c.id)
+
+credit_networks = Table(
+    "credit_networks", metadata,
+    Column("net", String(64), primary_key=True),
+    Column("day", String(10), nullable=False),
+    Column("used", Integer, nullable=False, default=0),
+)
+
+orders = Table(
+    "orders", metadata,
+    Column("key", String(200), primary_key=True),      # "stripe:cs_...", "razorpay:order_..."
+    Column("username", String(64), nullable=False),
+    Column("pack", String(64), nullable=False),
+    Column("credits", Integer, nullable=False),
+    Column("provider", String(32), nullable=False),
+    Column("amount", Integer, nullable=False),
+    Column("currency", String(8), nullable=False),
+    Column("created", Float, nullable=False),
+    Column("status", String(16), nullable=False),
+    Column("extra", Text, nullable=False, default="{}"),   # JSON: provider_ref, ...
+)
+Index("orders_user_status", orders.c.username, orders.c.status)
+
+upi_requests = Table(
+    "upi_requests", metadata,
+    Column("id", String(16), primary_key=True),
+    Column("username", String(64), nullable=False),
+    Column("pack", String(64), nullable=False),
+    Column("credits", Integer, nullable=False),
+    Column("amount", Integer, nullable=False),
+    Column("utr", String(12), nullable=False),
+    Column("created", Float, nullable=False),
+    Column("status", String(16), nullable=False),
+    Column("note", String(200), nullable=False, default=""),
+    Column("decided", Float, nullable=True),
+)
+# A UTR can be reported again only after the earlier report was rejected.
+Index("upi_utr_live", upi_requests.c.utr, unique=True,
+      postgresql_where=upi_requests.c.status != "rejected",
+      sqlite_where=upi_requests.c.status != "rejected")
+Index("upi_user_status", upi_requests.c.username, upi_requests.c.status)
+
+invoices = Table(
+    "invoices", metadata,
+    Column("number", String(40), primary_key=True),
+    Column("ref", String(200), nullable=False, unique=True),
+    Column("username", String(64), nullable=False),
+    Column("email", String(320), nullable=False, default=""),
+    Column("issued_at", Float, nullable=False),
+    Column("description", String(500), nullable=False),
+    Column("credits", Integer, nullable=False),
+    Column("amount", Integer, nullable=False),
+    Column("currency", String(8), nullable=False),
+    Column("provider", String(32), nullable=False),
+    Column("tax_invoice", Boolean, nullable=False),
+    Column("gst_rate", Float, nullable=False),
+    Column("taxable", Integer, nullable=False),
+    Column("gst", Integer, nullable=False),
+    Column("gstin", String(20), nullable=False, default=""),
+)
+Index("invoices_user", invoices.c.username, invoices.c.issued_at)
+
+invoice_counters = Table(
+    "invoice_counters", metadata,
+    Column("fy", String(8), primary_key=True),
+    Column("seq", Integer, nullable=False),
+)
+
+# Sliding-window throttles (failed sign-ins, sign-ups, emails): one row per
+# event, counted over the window.
+throttle_events = Table(
+    "throttle_events", metadata,
+    Column("id", _Serial, primary_key=True, autoincrement=True),
+    Column("key", String(200), nullable=False),
+    Column("t", Float, nullable=False),
+)
+Index("throttle_events_key_t", throttle_events.c.key, throttle_events.c.t)
+
+# The request rate: a counter per caller per minute.
+rate_windows = Table(
+    "rate_windows", metadata,
+    Column("key", String(100), primary_key=True),
+    Column("window", BigInteger, primary_key=True),
+    Column("n", Integer, nullable=False),
+)
+
+# Named locks: a row held for the rest of a transaction, so a check and the
+# action it allows (count the recent sign-ups, then add one) happen as one
+# step across every server.
+named_locks = Table(
+    "named_locks", metadata,
+    Column("name", String(200), primary_key=True),
+    Column("touched", Float, nullable=False),
+)
+
+leases = Table(
+    "leases", metadata,
+    Column("name", String(64), primary_key=True),
+    Column("holder", String(100), nullable=False, default=""),
+    Column("until", Float, nullable=False, default=0.0),
+)
+
+app_settings = Table(
+    "app_settings", metadata,
+    Column("name", String(64), primary_key=True),
+    Column("value", LargeBinary, nullable=False),
+)
+
+app_errors = Table(
+    "app_errors", metadata,
+    Column("id", _Serial, primary_key=True, autoincrement=True),
+    Column("at", Float, nullable=False),
+    Column("reference", String(32), nullable=False),
+    Column("method", String(10), nullable=False),
+    Column("path", String(500), nullable=False),
+    Column("username", String(64), nullable=False),
+    Column("error", String(500), nullable=False),
+    Column("instance", String(100), nullable=False),
+)
+
+datasets = Table(
+    "datasets", metadata,
+    Column("owner", String(64), primary_key=True),
+    Column("dataset_id", String(32), primary_key=True),
+    Column("meta", Text, nullable=False),               # DatasetMeta as JSON
+    Column("revision", String(32), nullable=False),
+    Column("active_key", String(200), nullable=False),  # the blob holding the working frame
+    Column("uploaded_at", Float, nullable=False),
+    Column("bytes", BigInteger, nullable=False, default=0),
+)
+
+knowledge_bases = Table(
+    "knowledge_bases", metadata,
+    Column("owner", String(64), primary_key=True),
+    Column("kb_id", String(32), primary_key=True),
+    Column("name", String(200), nullable=False),
+    Column("created_at", Float, nullable=False),
+    Column("revision", String(32), nullable=False),
+    Column("blob_key", String(200), nullable=False),
+    Column("files", Integer, nullable=False, default=0),
+    Column("chunks", Integer, nullable=False, default=0),
+    Column("bytes", BigInteger, nullable=False, default=0),
+)
+
+
+# ── engine ────────────────────────────────────────────────
+
+_engine: Optional[Engine] = None
+
+
+def make_engine(url: str) -> Engine:
+    """An engine for `url`, set up for the concurrency rules above."""
+    url = normalize_url(url)
+    if url.startswith("sqlite"):
+        if url in ("sqlite://", "sqlite:///:memory:"):
+            raise ValueError("DATABASE_URL must name a SQLite file that every worker "
+                             "opens, not an in-memory database.")
+        eng = create_engine(url, connect_args={"timeout": 60, "check_same_thread": False},
+                            pool_pre_ping=True)
+
+        @event.listens_for(eng, "connect")
+        def _sqlite_connect(dbapi_conn, _record):
+            # The driver's own transaction handling issues a deferred BEGIN,
+            # which lets two writers read the same row and then fail or
+            # overwrite each other. Turn it off and begin IMMEDIATE below.
+            dbapi_conn.isolation_level = None
+            cur = dbapi_conn.cursor()
+            cur.execute("PRAGMA journal_mode=WAL")
+            cur.execute("PRAGMA synchronous=NORMAL")
+            cur.execute("PRAGMA busy_timeout=60000")
+            cur.close()
+
+        @event.listens_for(eng, "begin")
+        def _sqlite_begin(conn):
+            conn.exec_driver_sql("BEGIN IMMEDIATE")
+
+        return eng
+    return create_engine(
+        url, pool_pre_ping=True, pool_recycle=1800,
+        pool_size=max(1, config.db_pool_size), max_overflow=max(0, config.db_pool_size * 2),
+        pool_timeout=30)
+
+
+def engine() -> Engine:
+    """The shared engine (created, with the schema, on first use)."""
+    global _engine
+    if _engine is None:
+        if not enabled():
+            raise RuntimeError("DATABASE_URL is not set")
+        eng = make_engine(config.database_url)
+        create_schema(eng)
+        _engine = eng
+    return _engine
+
+
+def set_engine(eng: Optional[Engine]) -> None:
+    """Point the module at another engine (tests)."""
+    global _engine
+    _engine = eng
+
+
+def create_schema(eng: Engine) -> None:
+    """Create any missing table. Safe on every start of every server: two
+    servers starting together may both try, and the loser's error is the
+    table now existing."""
+    for attempt in range(5):
+        try:
+            metadata.create_all(eng)
+            return
+        except DBAPIError as e:
+            if attempt == 4:
+                raise
+            logger.info("schema creation raced another server (%s); retrying", e.orig)
+            time.sleep(0.2 * (attempt + 1))
+
+
+def dialect(conn: Connection) -> str:
+    return conn.dialect.name
+
+
+def _insert(conn: Connection):
+    if dialect(conn) == "postgresql":
+        from sqlalchemy.dialects.postgresql import insert
+    else:
+        from sqlalchemy.dialects.sqlite import insert
+    return insert
+
+
+def insert_ignore(conn: Connection, table: Table, values: dict, keys: list) -> bool:
+    """INSERT unless a row with the same `keys` exists. True if inserted."""
+    # RETURNING, not rowcount: psycopg reports -1 for this statement.
+    stmt = (_insert(conn)(table).values(**values).on_conflict_do_nothing(index_elements=keys)
+            .returning(table.c[keys[0]]))
+    return conn.execute(stmt).first() is not None
+
+
+def upsert_add(conn: Connection, table: Table, values: dict, keys: list,
+               column: str, amount: int = 1) -> int:
+    """Insert `values`, or add `amount` to `column` of the existing row;
+    returns the column's new value. One statement, so concurrent callers
+    each see their own increment."""
+    ins = _insert(conn)(table).values(**values)
+    stmt = ins.on_conflict_do_update(
+        index_elements=keys, set_={column: table.c[column] + amount}
+    ).returning(table.c[column])
+    return int(conn.execute(stmt).scalar_one())
+
+
+def _retryable(e: BaseException) -> bool:
+    orig = getattr(e, "orig", None)
+    code = getattr(orig, "sqlstate", None) or getattr(orig, "pgcode", None)
+    if code in ("40001", "40P01"):          # serialization failure, deadlock
+        return True
+    return isinstance(e, OperationalError) and "database is locked" in str(e).lower()
+
+
+@contextmanager
+def transaction(eng: Optional[Engine] = None) -> Iterator[Connection]:
+    """One transaction: committed on success, rolled back on any error."""
+    with (eng or engine()).begin() as conn:
+        yield conn
+
+
+def atomic(fn: Callable[[Connection], T], eng: Optional[Engine] = None,
+           attempts: int = 6) -> T:
+    """Run `fn(conn)` in a transaction, retried when the database reports a
+    deadlock, a serialization failure or (SQLite) that it is busy. `fn` must
+    do nothing outside the database that cannot be repeated."""
+    for attempt in range(attempts):
+        try:
+            with transaction(eng) as conn:
+                return fn(conn)
+        except DBAPIError as e:
+            if attempt == attempts - 1 or not _retryable(e):
+                raise
+            time.sleep(min(2.0, 0.02 * 2 ** attempt) * (0.5 + random.random()))
+    raise AssertionError("unreachable")
+
+
+# ── small shared records ─────────────────────────────────
+
+def setting(name: str, default_factory: Callable[[], bytes],
+            eng: Optional[Engine] = None) -> bytes:
+    """The shared value of `name`, created with `default_factory()` by
+    whichever server asks first; every server then reads that one."""
+    def run(conn):
+        insert_ignore(conn, app_settings, {"name": name, "value": default_factory()}, ["name"])
+        return bytes(conn.execute(select(app_settings.c.value)
+                                  .where(app_settings.c.name == name)).scalar_one())
+    return atomic(run, eng)
+
+
+def put_setting(name: str, value: bytes, eng: Optional[Engine] = None) -> None:
+    def run(conn):
+        if not insert_ignore(conn, app_settings, {"name": name, "value": value}, ["name"]):
+            conn.execute(update(app_settings).where(app_settings.c.name == name)
+                         .values(value=value))
+    atomic(run, eng)
+
+
+def try_lease(name: str, seconds: float, eng: Optional[Engine] = None,
+              holder: Optional[str] = None) -> bool:
+    """Take the job `name` for `seconds` unless another server holds it.
+    The scheduled jobs (cleanup, backups) run on one server at a time."""
+    holder = holder or INSTANCE_ID
+
+    def run(conn):
+        now = time.time()
+        insert_ignore(conn, leases, {"name": name, "holder": "", "until": 0.0}, ["name"])
+        row = conn.execute(select(leases).where(leases.c.name == name)
+                           .with_for_update()).one()
+        if row.holder != holder and row.until > now:
+            return False
+        conn.execute(update(leases).where(leases.c.name == name)
+                     .values(holder=holder, until=now + seconds))
+        return True
+    return atomic(run, eng)
+
+
+def lock_key(conn: Connection, name: str) -> None:
+    """Hold the lock `name` until the transaction `conn` ends; another
+    server asking for the same name waits until then."""
+    ins = _insert(conn)(named_locks).values(name=name[:200], touched=time.time())
+    conn.execute(ins.on_conflict_do_update(index_elements=["name"],
+                                           set_={"touched": ins.excluded.touched}))
+
+
+def prune(eng: Optional[Engine] = None, now: Optional[float] = None) -> dict:
+    """Delete what has aged out: throttle events and request counts past
+    their windows, locks no one has asked for in a day, and all but the
+    latest recent errors. Run by the scheduled cleanup."""
+    from sqlalchemy import delete, func
+    now = now or time.time()
+    out = {}
+
+    def run(conn):
+        out["throttle_events"] = conn.execute(
+            delete(throttle_events).where(throttle_events.c.t < now - 2 * 86400)).rowcount
+        out["rate_windows"] = conn.execute(
+            delete(rate_windows).where(rate_windows.c.window < int(now // 60) - 2)).rowcount
+        out["named_locks"] = conn.execute(
+            delete(named_locks).where(named_locks.c.touched < now - 86400)).rowcount
+        newest = conn.execute(select(func.max(app_errors.c.id))).scalar()
+        if newest is not None:
+            out["app_errors"] = conn.execute(
+                delete(app_errors).where(app_errors.c.id <= newest - ERRORS_KEPT)).rowcount
+        return out
+    return atomic(run, eng)
+
+
+ERRORS_KEPT = 200
+
+
+def ping(eng: Optional[Engine] = None) -> bool:
+    try:
+        with (eng or engine()).connect() as conn:
+            conn.execute(text("SELECT 1"))
+        return True
+    except Exception:
+        logger.warning("database unreachable", exc_info=True)
+        return False
+
+
+def row_dict(row: Any) -> dict:
+    return dict(row._mapping)

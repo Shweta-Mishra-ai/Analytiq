@@ -20,18 +20,42 @@ import logging
 import os
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 from app.config import config
 
 logger = logging.getLogger(__name__)
 
+# Indian Standard Time (no daylight saving). The financial year and the date
+# printed on an invoice are Indian dates whatever clock zone the server runs
+# in: a server on UTC would otherwise date a payment made at 2 a.m. IST the
+# day before, and on 1 April number it in the year that has ended.
+IST = timezone(timedelta(hours=5, minutes=30))
+
+
+def _local(ts: float) -> datetime:
+    return datetime.fromtimestamp(ts, IST)
+
 
 def _fy(ts: float) -> str:
-    d = datetime.fromtimestamp(ts)
+    d = _local(ts)
     start = d.year if d.month >= 4 else d.year - 1
     return f"{start % 100:02d}{(start + 1) % 100:02d}"
+
+
+def _new_invoice(*, number_fy: str, seq: int, now: float, user: str, email: str,
+                 description: str, credits: int, amount: int, currency: str,
+                 provider: str, ref: str) -> dict:
+    taxed = bool(config.gstin) and currency.upper() == "INR"
+    rate = float(config.gst_rate) if taxed else 0.0
+    taxable = round(amount / (1 + rate / 100)) if taxed else amount
+    return {"number": f"{config.invoice_prefix}-{number_fy}-{seq:05d}", "issued_at": now,
+            "user": user, "email": email, "description": description,
+            "credits": credits, "amount": amount, "currency": currency.upper(),
+            "provider": provider, "ref": ref, "tax_invoice": taxed,
+            "gst_rate": rate, "taxable": taxable, "gst": amount - taxable,
+            "gstin": config.gstin if taxed else ""}
 
 
 class InvoiceBook:
@@ -66,15 +90,9 @@ class InvoiceBook:
             fy = _fy(now)
             seq = self._data["counters"].get(fy, 0) + 1
             self._data["counters"][fy] = seq
-            taxed = bool(config.gstin) and currency.upper() == "INR"
-            rate = float(config.gst_rate) if taxed else 0.0
-            taxable = round(amount / (1 + rate / 100)) if taxed else amount
-            inv = {"number": f"{config.invoice_prefix}-{fy}-{seq:05d}", "issued_at": now,
-                   "user": user, "email": email, "description": description,
-                   "credits": credits, "amount": amount, "currency": currency.upper(),
-                   "provider": provider, "ref": ref, "tax_invoice": taxed,
-                   "gst_rate": rate, "taxable": taxable, "gst": amount - taxable,
-                   "gstin": config.gstin if taxed else ""}
+            inv = _new_invoice(number_fy=fy, seq=seq, now=now, user=user, email=email,
+                               description=description, credits=credits, amount=amount,
+                               currency=currency, provider=provider, ref=ref)
             self._data["invoices"].append(inv)
             self._save()
             return dict(inv)
@@ -90,8 +108,120 @@ class InvoiceBook:
                     return dict(i)
         return None
 
+    def all(self) -> list[dict]:
+        """Every invoice, newest first (the admin's sales overview)."""
+        with self._lock:
+            return [dict(i) for i in self._data["invoices"]][::-1]
 
-invoice_book = InvoiceBook()
+
+class SqlInvoiceBook(InvoiceBook):
+    """The same book in the database every server shares. The year's
+    counter row is locked while a number is taken, so two servers issuing
+    at the same moment get consecutive numbers, never the same one and never
+    a gap; a payment's invoice is unique by its reference."""
+
+    def __init__(self, engine=None):
+        from app.services import db
+        self._db = db
+        self._engine = engine
+        self._lock = threading.RLock()
+
+    def open(self, root: Optional[str] = None) -> None:
+        """Nothing to reopen: the invoices are in the database."""
+
+    def _eng(self):
+        return self._engine or self._db.engine()
+
+    @staticmethod
+    def _inv(row) -> dict:
+        return {"number": row.number, "issued_at": row.issued_at, "user": row.username,
+                "email": row.email, "description": row.description, "credits": row.credits,
+                "amount": row.amount, "currency": row.currency, "provider": row.provider,
+                "ref": row.ref, "tax_invoice": bool(row.tax_invoice), "gst_rate": row.gst_rate,
+                "taxable": row.taxable, "gst": row.gst, "gstin": row.gstin}
+
+    @staticmethod
+    def _row(inv: dict) -> dict:
+        return {"number": inv["number"], "ref": inv["ref"], "username": inv["user"],
+                "email": inv["email"], "issued_at": inv["issued_at"],
+                "description": inv["description"][:500], "credits": int(inv["credits"]),
+                "amount": int(inv["amount"]), "currency": inv["currency"],
+                "provider": inv["provider"], "tax_invoice": bool(inv["tax_invoice"]),
+                "gst_rate": float(inv["gst_rate"]), "taxable": int(inv["taxable"]),
+                "gst": int(inv["gst"]), "gstin": inv["gstin"]}
+
+    def _by(self, column: str, value: str) -> Optional[dict]:
+        from sqlalchemy import select
+        t = self._db.invoices
+        with self._db.transaction(self._eng()) as c:
+            row = c.execute(select(t).where(t.c[column] == value)).first()
+        return self._inv(row) if row is not None else None
+
+    def issue(self, *, user: str, email: str, description: str, credits: int,
+              amount: int, currency: str, provider: str, ref: str) -> dict:
+        from sqlalchemy import insert, select, update
+        from sqlalchemy.exc import IntegrityError
+        t, ctr = self._db.invoices, self._db.invoice_counters
+
+        def existing(c):
+            row = c.execute(select(t).where(t.c.ref == ref)).first()
+            return self._inv(row) if row is not None else None
+
+        def run(c):
+            found = existing(c)
+            if found:
+                return found
+            now = time.time()
+            fy = _fy(now)
+            self._db.insert_ignore(c, ctr, {"fy": fy, "seq": 0}, ["fy"])
+            seq = c.execute(select(ctr.c.seq).where(ctr.c.fy == fy)
+                            .with_for_update()).scalar_one() + 1
+            # Another server may have issued this payment's invoice while we
+            # waited for the counter.
+            found = existing(c)
+            if found:
+                return found
+            c.execute(update(ctr).where(ctr.c.fy == fy).values(seq=seq))
+            inv = _new_invoice(number_fy=fy, seq=seq, now=now, user=user, email=email,
+                               description=description, credits=credits, amount=amount,
+                               currency=currency, provider=provider, ref=ref)
+            c.execute(insert(t).values(**self._row(inv)))
+            return inv
+        try:
+            return self._db.atomic(run, self._eng())
+        except IntegrityError:
+            # The same payment's invoice was issued elsewhere at the same
+            # moment (its transaction, counter included, is rolled back).
+            found = self._by("ref", ref)
+            if found:
+                return found
+            raise
+
+    def for_user(self, user: str) -> list[dict]:
+        from sqlalchemy import select
+        t = self._db.invoices
+        with self._db.transaction(self._eng()) as c:
+            rows = c.execute(select(t).where(t.c.username == user)
+                             .order_by(t.c.issued_at.desc())).all()
+        return [self._inv(r) for r in rows]
+
+    def get(self, number: str) -> Optional[dict]:
+        return self._by("number", number)
+
+    def all(self) -> list[dict]:
+        from sqlalchemy import select
+        t = self._db.invoices
+        with self._db.transaction(self._eng()) as c:
+            rows = c.execute(select(t).order_by(t.c.issued_at.desc())).all()
+        return [self._inv(r) for r in rows]
+
+
+def _make_invoice_book() -> InvoiceBook:
+    from app.services import db
+    return SqlInvoiceBook() if db.enabled() else InvoiceBook()
+
+
+invoice_book = _make_invoice_book()
 
 
 def _money(amount: int, currency: str) -> str:
@@ -125,7 +255,7 @@ def render_pdf(inv: dict) -> bytes:
                      Paragraph("<b>No.</b> {}<br/><b>Date</b> {}<br/><b>Paid by</b> {}"
                                "<br/><b>Payment ref.</b> {}".format(
                                    e(inv["number"]),
-                                   datetime.fromtimestamp(inv["issued_at"]).strftime("%d %b %Y"),
+                                   _local(inv["issued_at"]).strftime("%d %b %Y"),
                                    e({"upi": "UPI", "paypal": "PayPal"}.get(
                                        inv["provider"], inv["provider"].title())),
                                    e(inv["ref"].split(":", 1)[-1])),

@@ -140,8 +140,94 @@ class OrderBook:
                     if o["user"] == username and o["status"] == "pending"
                     and now - o["created"] < PENDING_RECHECK_SEC]
 
+    def all(self) -> list[tuple[str, dict]]:
+        """Every order, newest first (the admin's sales overview)."""
+        with self._lock:
+            return sorted(((k, dict(o)) for k, o in self._orders.items()),
+                          key=lambda ko: -ko[1].get("created", 0))
 
-order_book = OrderBook()
+
+class SqlOrderBook(OrderBook):
+    """The same orders in the database every server shares: the buyer may
+    return to a different server than the one that started the checkout,
+    and the provider's webhook to a third."""
+
+    def __init__(self, engine=None):
+        from app.services import db
+        self._db = db
+        self._engine = engine
+        self._lock = threading.RLock()
+
+    def open(self, root: Optional[str] = None) -> None:
+        """Nothing to reopen: the orders are in the database."""
+
+    def _eng(self):
+        return self._engine or self._db.engine()
+
+    _COLUMNS = ("user", "pack", "credits", "provider", "amount", "currency")
+
+    @staticmethod
+    def _order(row) -> dict:
+        o = json.loads(row.extra or "{}")
+        o.update(user=row.username, pack=row.pack, credits=row.credits,
+                 provider=row.provider, amount=row.amount, currency=row.currency,
+                 created=row.created, status=row.status)
+        return o
+
+    def add(self, key: str, **fields):
+        from sqlalchemy import insert
+        extra = {k: v for k, v in fields.items() if k not in self._COLUMNS}
+        self._db.atomic(lambda c: c.execute(insert(self._db.orders).values(
+            key=key, username=fields["user"], pack=fields["pack"],
+            credits=int(fields["credits"]), provider=fields["provider"],
+            amount=int(fields["amount"]), currency=fields["currency"],
+            created=time.time(), status="pending", extra=json.dumps(extra))), self._eng())
+
+    def get(self, key: str) -> Optional[dict]:
+        from sqlalchemy import select
+        t = self._db.orders
+        with self._db.transaction(self._eng()) as c:
+            row = c.execute(select(t).where(t.c.key == key)).first()
+        return self._order(row) if row is not None else None
+
+    def mark(self, key: str, status: str, **extra):
+        from sqlalchemy import select, update
+        t = self._db.orders
+
+        def run(c):
+            row = c.execute(select(t).where(t.c.key == key).with_for_update()).first()
+            if row is None:
+                return
+            merged = json.loads(row.extra or "{}")
+            merged.update(extra)
+            c.execute(update(t).where(t.c.key == key)
+                      .values(status=status, extra=json.dumps(merged)))
+        self._db.atomic(run, self._eng())
+
+    def pending_for(self, username: str) -> list[tuple[str, dict]]:
+        from sqlalchemy import select
+        t = self._db.orders
+        since = time.time() - PENDING_RECHECK_SEC
+        with self._db.transaction(self._eng()) as c:
+            rows = c.execute(select(t).where(t.c.username == username)
+                             .where(t.c.status == "pending")
+                             .where(t.c.created > since)).all()
+        return [(r.key, self._order(r)) for r in rows]
+
+    def all(self) -> list[tuple[str, dict]]:
+        from sqlalchemy import select
+        t = self._db.orders
+        with self._db.transaction(self._eng()) as c:
+            rows = c.execute(select(t).order_by(t.c.created.desc())).all()
+        return [(r.key, self._order(r)) for r in rows]
+
+
+def _make_order_book() -> OrderBook:
+    from app.services import db
+    return SqlOrderBook() if db.enabled() else OrderBook()
+
+
+order_book = _make_order_book()
 
 
 def _fulfil(key: str, order: dict, amount: int, currency: str, provider_ref: str) -> bool:
@@ -456,14 +542,38 @@ class UpiQueue:
             json.dump(self._items, f)
         os.replace(tmp, self.path)
 
-    def submit(self, username: str, pack_id: str, utr: str) -> dict:
+    @staticmethod
+    def _checked(pack_id: str, utr: str) -> tuple[str, dict]:
         if not config.upi_id:
             raise HTTPException(400, "UPI transfers are not switched on.")
         utr = "".join(utr.split())
         if not (utr.isdigit() and len(utr) == 12):
             raise HTTPException(422, "The UPI reference (UTR) is the 12-digit number in "
                                      "your UPI app's payment details.")
-        p = pack(pack_id)
+        return utr, pack(pack_id)
+
+    @staticmethod
+    def _new_item(username: str, p: dict, utr: str) -> dict:
+        return {"id": secrets.token_hex(6), "user": username, "pack": p["id"],
+                "credits": p["credits"], "amount": p["inr"], "utr": utr,
+                "created": time.time(), "status": "pending", "note": ""}
+
+    @staticmethod
+    def _submitted(username: str, item: dict) -> None:
+        logger.info("UPI payment reported by %s: %s credits, UTR ending %s",
+                    username, item["credits"], item["utr"][-4:])
+        _notify_admin(item)
+
+    @staticmethod
+    def _credit_approved(item: dict) -> None:
+        ref = "upi:" + item["utr"]
+        if credit_store.grant(item["user"], item["credits"],
+                              "{} pack via UPI transfer".format(item["pack"]), ref=ref):
+            _invoice(item["user"], item["pack"], item["credits"], item["amount"],
+                     "INR", "upi", ref)
+
+    def submit(self, username: str, pack_id: str, utr: str) -> dict:
+        utr, p = self._checked(pack_id, utr)
         with self._lock:
             if any(i["utr"] == utr for i in self._items if i["status"] != "rejected"):
                 raise HTTPException(409, "That UPI reference has already been submitted.")
@@ -471,14 +581,10 @@ class UpiQueue:
             if len(pending) >= self.MAX_PENDING:
                 raise HTTPException(429, "You have payments waiting to be checked; please "
                                          "wait for them before sending another.")
-            item = {"id": secrets.token_hex(6), "user": username, "pack": p["id"],
-                    "credits": p["credits"], "amount": p["inr"], "utr": utr,
-                    "created": time.time(), "status": "pending", "note": ""}
+            item = self._new_item(username, p, utr)
             self._items.append(item)
             self._save()
-        logger.info("UPI payment reported by %s: %s credits, UTR ending %s",
-                    username, p["credits"], utr[-4:])
-        _notify_admin(item)
+        self._submitted(username, item)
         return dict(item)
 
     def match_statement(self, rows: list[list[str]]) -> dict:
@@ -531,15 +637,130 @@ class UpiQueue:
             item["decided"] = time.time()
             self._save()
         if approve:
-            ref = "upi:" + item["utr"]
-            if credit_store.grant(item["user"], item["credits"],
-                                  "{} pack via UPI transfer".format(item["pack"]), ref=ref):
-                _invoice(item["user"], item["pack"], item["credits"], item["amount"],
-                         "INR", "upi", ref)
+            self._credit_approved(item)
         return dict(item)
 
+    def all(self) -> list:
+        """Every report, newest first (the admin's sales overview)."""
+        with self._lock:
+            return [dict(i) for i in self._items][::-1]
 
-upi_queue = UpiQueue()
+
+class SqlUpiQueue(UpiQueue):
+    """The same queue in the database every server shares. A UTR can be
+    live once (a unique index), and an approval is decided once: the row is
+    locked while its status changes."""
+
+    def __init__(self, engine=None):
+        from app.services import db
+        self._db = db
+        self._engine = engine
+        self._lock = threading.RLock()
+
+    def open(self, root: Optional[str] = None) -> None:
+        """Nothing to reopen: the queue is in the database."""
+
+    def _eng(self):
+        return self._engine or self._db.engine()
+
+    @staticmethod
+    def _item(row) -> dict:
+        d = {"id": row.id, "user": row.username, "pack": row.pack, "credits": row.credits,
+             "amount": row.amount, "utr": row.utr, "created": row.created,
+             "status": row.status, "note": row.note or ""}
+        if row.decided is not None:
+            d["decided"] = row.decided
+        return d
+
+    def submit(self, username: str, pack_id: str, utr: str) -> dict:
+        from sqlalchemy import func, insert, select
+        from sqlalchemy.exc import IntegrityError
+        utr, p = self._checked(pack_id, utr)
+        t = self._db.upi_requests
+        item = self._new_item(username, p, utr)
+
+        def run(c):
+            # One submission per account at a time: lock the account's
+            # credit row, which every account has once it has been charged.
+            self._db.insert_ignore(c, self._db.credit_accounts,
+                                   {"username": username, "paid": 0, "free_day": "",
+                                    "free_used": 0, "unlimited": False, "net": ""},
+                                   ["username"])
+            c.execute(select(self._db.credit_accounts.c.username)
+                      .where(self._db.credit_accounts.c.username == username)
+                      .with_for_update())
+            if c.execute(select(t.c.id).where(t.c.utr == utr)
+                         .where(t.c.status != "rejected")).first():
+                raise HTTPException(409, "That UPI reference has already been submitted.")
+            pending = c.execute(select(func.count()).select_from(t)
+                                .where(t.c.username == username)
+                                .where(t.c.status == "pending")).scalar_one()
+            if pending >= self.MAX_PENDING:
+                raise HTTPException(429, "You have payments waiting to be checked; please "
+                                         "wait for them before sending another.")
+            c.execute(insert(t).values(
+                id=item["id"], username=username, pack=item["pack"], credits=item["credits"],
+                amount=item["amount"], utr=utr, created=item["created"], status="pending",
+                note=""))
+        try:
+            self._db.atomic(run, self._eng())
+        except IntegrityError:
+            # Another account reported the same UTR at the same moment.
+            raise HTTPException(409, "That UPI reference has already been submitted.")
+        self._submitted(username, item)
+        return dict(item)
+
+    def for_user(self, username: str) -> list:
+        from sqlalchemy import select
+        t = self._db.upi_requests
+        with self._db.transaction(self._eng()) as c:
+            rows = c.execute(select(t).where(t.c.username == username)
+                             .order_by(t.c.created.desc()).limit(10)).all()
+        return [self._item(r) for r in rows]
+
+    def pending(self) -> list:
+        from sqlalchemy import select
+        t = self._db.upi_requests
+        with self._db.transaction(self._eng()) as c:
+            rows = c.execute(select(t).where(t.c.status == "pending")
+                             .order_by(t.c.created)).all()
+        return [self._item(r) for r in rows]
+
+    def all(self) -> list:
+        from sqlalchemy import select
+        t = self._db.upi_requests
+        with self._db.transaction(self._eng()) as c:
+            rows = c.execute(select(t).order_by(t.c.created.desc())).all()
+        return [self._item(r) for r in rows]
+
+    def decide(self, item_id: str, approve: bool, note: str = "") -> dict:
+        from sqlalchemy import select, update
+        t = self._db.upi_requests
+
+        def run(c):
+            row = c.execute(select(t).where(t.c.id == item_id).with_for_update()).first()
+            if row is None:
+                raise HTTPException(404, "No such UPI payment.")
+            if row.status != "pending":
+                raise HTTPException(409, "This payment was already {}.".format(row.status))
+            values = {"status": "approved" if approve else "rejected",
+                      "note": note[:200], "decided": time.time()}
+            c.execute(update(t).where(t.c.id == item_id).values(**values))
+            item = self._item(row)
+            item.update(values)
+            return item
+        item = self._db.atomic(run, self._eng())
+        if approve:
+            self._credit_approved(item)
+        return item
+
+
+def _make_upi_queue() -> UpiQueue:
+    from app.services import db
+    return SqlUpiQueue() if db.enabled() else UpiQueue()
+
+
+upi_queue = _make_upi_queue()
 
 
 def _notify_admin(item: dict) -> None:

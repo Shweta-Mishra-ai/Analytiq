@@ -26,12 +26,20 @@ _secret_cache: Optional[bytes] = None
 
 
 def _get_secret() -> bytes:
-    """APP_SECRET env var if set; otherwise a persisted random secret in
-    DATA_DIR so tokens survive restarts without requiring config."""
+    """APP_SECRET env var if set; otherwise a persisted random secret, so
+    tokens survive restarts without requiring config: in the shared database
+    when there is one (every server must sign and check with the same key),
+    else in DATA_DIR."""
     global _secret_cache
     if config.app_secret:
         return config.app_secret.encode("utf-8")
     if _secret_cache is not None:
+        return _secret_cache
+    from app.services import db
+    if db.enabled():
+        # The first server to ask publishes its key; a server moving from
+        # files to the database keeps the key its tokens were signed with.
+        _secret_cache = db.setting("token_secret", _file_secret_or_new)
         return _secret_cache
     path = os.path.join(config.data_dir, ".secret_key")
     os.makedirs(config.data_dir, exist_ok=True)
@@ -44,6 +52,18 @@ def _get_secret() -> bytes:
             f.write(_secret_cache)
         os.chmod(path, 0o600)
     return _secret_cache
+
+
+def _file_secret_or_new() -> bytes:
+    path = os.path.join(config.data_dir, ".secret_key")
+    try:
+        with open(path, "rb") as f:
+            existing = f.read()
+        if len(existing) >= 32:
+            return existing
+    except OSError:
+        pass
+    return os.urandom(32)
 
 
 def _b64url(data: bytes) -> str:
