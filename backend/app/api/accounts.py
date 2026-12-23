@@ -35,7 +35,8 @@ from pydantic import BaseModel, Field
 
 from app.config import config
 from app.services import plans
-from app.services.auth import current_owner
+from app.services.account_data import has_data
+from app.services.auth import RESERVED_USERNAMES, current_owner
 from app.services.load_control import admit
 from app.services.tokens import issue_token
 from app.services.user_store import MIN_PASSWORD_LENGTH, user_store
@@ -50,8 +51,9 @@ router = APIRouter(prefix="/api", tags=["accounts"])
 _EMAIL = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
 # What a username may be. Kept narrow because it appears in paths and in
-# the on-disk layout of the dataset store.
-_USERNAME = re.compile(r"^[a-z0-9][a-z0-9._-]{2,31}$")
+# the on-disk layout of the dataset store — and, at both ends, because
+# "amy." next to "amy" is how one customer is mistaken for another.
+_USERNAME = re.compile(r"^[a-z0-9][a-z0-9._-]{1,30}[a-z0-9]$")
 
 
 class SignupRequest(BaseModel):
@@ -92,8 +94,19 @@ def signup(req: SignupRequest):
 
     if not _USERNAME.match(username):
         raise HTTPException(
-            422, "A username is 3-32 characters: lowercase letters, digits, "
-                 "and . _ - after the first character.")
+            422, "A username is 3-32 characters: lowercase letters and "
+                 "digits, with . _ - allowed in between.")
+    if username in RESERVED_USERNAMES:
+        raise HTTPException(409, "User '{}' already exists".format(username))
+    if not user_store.exists(username) and has_data(username):
+        # To the person signing up this is simply a name that is taken.
+        # To the operator it is worth knowing why.
+        logger.warning(
+            "signup as %r refused: there is no such account, but there is "
+            "data on file under that name. DELETE /api/admin/users/%s "
+            "removes it; creating the account from the System page gives "
+            "it back to its owner.", username, username)
+        raise HTTPException(409, "User '{}' already exists".format(username))
     if not _EMAIL.match(email):
         raise HTTPException(422, "That does not look like an email address.")
 

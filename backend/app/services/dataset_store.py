@@ -251,14 +251,8 @@ class DatasetStore:
         # Both sides. Listing only the local directory is what made a
         # restarted container answer "you have no datasets" to an
         # account whose uploads were sitting safely in object storage.
-        ids = set()
-        owner_dir = os.path.join(self.base_dir, self._safe(owner))
-        if os.path.isdir(owner_dir):
-            ids.update(os.listdir(owner_dir))
-        ids.update(self._durable_ids(owner))
-
         out = []
-        for ds_id in sorted(ids):
+        for ds_id in sorted(self._ids(owner)):
             try:
                 meta = self.get_meta(owner, ds_id)
             except ValueError:
@@ -363,6 +357,32 @@ class DatasetStore:
         # 404 and the row vanished from the list at the same time.
         return bool(existed or had_memory)
 
+    def _ids(self, owner: str) -> set:
+        """Everything filed under this owner, readable or not."""
+        ids = set(self._durable_ids(owner))
+        owner_dir = os.path.join(self.base_dir, self._safe(owner))
+        if os.path.isdir(owner_dir):
+            ids.update(os.listdir(owner_dir))
+        return ids
+
+    def holds_anything_for(self, owner: str) -> bool:
+        return bool(self._ids(owner))
+
+    def delete_all(self, owner: str) -> list:
+        """Remove every dataset this account has. Returns their ids.
+
+        By what is there rather than by what list_meta() shows, which
+        leaves out anything whose metadata cannot be read — and data
+        nobody can see is the worst kind to leave behind.
+        """
+        removed = [ds_id for ds_id in sorted(self._ids(owner))
+                   if self.delete(owner, ds_id)]
+        try:
+            os.rmdir(os.path.join(self.base_dir, self._safe(owner)))
+        except OSError:
+            pass                 # never made, or still holds something
+        return removed
+
     # ── dataframes ───────────────────────────────────────
     def get_df(self, owner: str, ds_id: str) -> Optional[pd.DataFrame]:
         """Active (possibly cleaned) dataframe."""
@@ -410,7 +430,15 @@ class DatasetStore:
     def record_event(self, owner: str, ds_id: str, event: str,
                      detail: Optional[dict] = None) -> None:
         """Note in the audit trail that something used this dataset —
-        a report, an export — without changing it."""
+        a report, an export — without changing it.
+
+        Nothing is noted once the dataset is gone. A report outlives the
+        dataset it was made from, and sharing it used to write a trail
+        for data that had been deleted: a folder nothing listed, nothing
+        expired, and that still named its owner.
+        """
+        if self.get_meta(owner, ds_id) is None:
+            return
         integrity.record_event(self._dir(owner, ds_id), event,
                                self.get_df(owner, ds_id), actor=owner,
                                detail=detail)

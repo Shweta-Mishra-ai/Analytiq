@@ -30,6 +30,7 @@ schedule.
 """
 from __future__ import annotations
 
+import glob
 import json
 import logging
 import os
@@ -98,7 +99,12 @@ class ScheduleStore:
                           json.dumps(asdict(s)).encode("utf-8"))
 
     def get(self, owner: str, schedule_id: str) -> Optional[Schedule]:
-        path = self._path(owner, schedule_id)
+        # Whose it is comes from the record, not from where it was
+        # found: two names can share a directory. See artifacts._load.
+        s = self._read(self._path(owner, schedule_id))
+        return s if s is not None and s.owner == owner else None
+
+    def _read(self, path: str) -> Optional[Schedule]:
         if not os.path.exists(path):
             return None
         try:
@@ -121,19 +127,22 @@ class ScheduleStore:
                     out.append(s)
         return sorted(out, key=lambda s: s.created_at, reverse=True)
 
-    def all_owners(self) -> List[str]:
-        if not os.path.isdir(self.base_dir):
-            return []
-        return [d for d in os.listdir(self.base_dir)
-                if os.path.isdir(os.path.join(self.base_dir, d))]
+    def everyone(self) -> List[Schedule]:
+        """Every account's schedules. For the timed loop, never a request."""
+        found = (self._read(path) for path in sorted(glob.glob(os.path.join(
+            glob.escape(self.base_dir), "*", "*.json"))))
+        return [s for s in found if s is not None]
 
     def delete(self, owner: str, schedule_id: str) -> bool:
-        path = self._path(owner, schedule_id)
         with self._lock:
-            if os.path.exists(path):
-                os.remove(path)
-                return True
-        return False
+            if self.get(owner, schedule_id) is None:
+                return False
+            os.remove(self._path(owner, schedule_id))
+            return True
+
+    def delete_all(self, owner: str) -> int:
+        return sum(self.delete(owner, s.schedule_id)
+                   for s in self.list(owner))
 
 
 store = ScheduleStore()
@@ -203,32 +212,29 @@ def run_due(now: Optional[datetime] = None,
 
     now = now or datetime.now()
     started = 0
-    owners = [only_owner] if only_owner else store.all_owners()
-    for owner in owners:
-        for s in store.list(owner):
-            if not due(s, now):
-                continue
-            claimed = period_key(s.cadence, now)
-            s.last_period = claimed
-            s.last_run_at = time.time()
-            s.last_status = "queued"
-            store.save(s)
-            try:
-                job = submit(s.owner, s.kind, s.dataset_id,
-                             {**s.params, "_schedule_id": s.schedule_id})
-                s.last_status = "queued:{}".format(job.job_id)
-                started += 1
-            except Exception as exc:                       # noqa: BLE001
-                # The window is claimed before submitting so a crash
-                # mid-tick cannot double-send. A submit that RAISED is
-                # a different thing: nothing was queued, so holding the
-                # claim would mean this schedule silently skips the
-                # whole week over a transient failure. Give it back.
-                s.last_period = ""
-                s.last_status = "failed: {}".format(exc)[:200]
-                logger.error("schedule %s could not start: %s",
-                             s.schedule_id, exc, exc_info=True)
-            store.save(s)
+    for s in store.list(only_owner) if only_owner else store.everyone():
+        if not due(s, now):
+            continue
+        s.last_period = period_key(s.cadence, now)
+        s.last_run_at = time.time()
+        s.last_status = "queued"
+        store.save(s)
+        try:
+            job = submit(s.owner, s.kind, s.dataset_id,
+                         {**s.params, "_schedule_id": s.schedule_id})
+            s.last_status = "queued:{}".format(job.job_id)
+            started += 1
+        except Exception as exc:                           # noqa: BLE001
+            # The window is claimed before submitting so a crash
+            # mid-tick cannot double-send. A submit that RAISED is
+            # a different thing: nothing was queued, so holding the
+            # claim would mean this schedule silently skips the
+            # whole week over a transient failure. Give it back.
+            s.last_period = ""
+            s.last_status = "failed: {}".format(exc)[:200]
+            logger.error("schedule %s could not start: %s",
+                         s.schedule_id, exc, exc_info=True)
+        store.save(s)
     if started:
         logger.info("%d scheduled report(s) started", started)
     return started

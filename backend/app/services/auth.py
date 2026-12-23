@@ -26,7 +26,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 from app.config import config
-from app.services.tokens import verify_token
+from app.services.tokens import read_token
 from app.services.user_store import user_store
 
 logger = logging.getLogger(__name__)
@@ -62,8 +62,33 @@ PUBLIC_PREFIXES = ("/api/shared/",)
 LOCAL_OWNER = "local"
 
 
+# Names a stranger may not sign up as. "local" is where single-user mode
+# keeps its data, so on a deployment that later opened signup whoever
+# took the name would have been handed everything its operator had ever
+# uploaded. The rest are names a customer would take for us.
+RESERVED_USERNAMES = frozenset({
+    LOCAL_OWNER, "admin", "administrator", "analytiq", "anonymous",
+    "billing", "help", "root", "security", "support", "system",
+})
+
+
 def _open_mode() -> bool:
     return not config.effective_admin_key and user_store.is_empty()
+
+
+def account_for(token: str):
+    """The account a session token signs in, or None.
+
+    The account it was issued TO, not merely one with the same name. A
+    token names a user and lasts a month; when an account was removed
+    and somebody else signed up under the name, the old owner's browser
+    was still holding a token that opened the new one.
+    """
+    claim = read_token(token) if token else None
+    user = user_store.get(claim.username) if claim else None
+    if user is None or claim.issued_at < user.created_at:
+        return None
+    return user
 
 
 class AuthMiddleware(BaseHTTPMiddleware):
@@ -89,8 +114,7 @@ class AuthMiddleware(BaseHTTPMiddleware):
                 request.state.is_admin = True
                 return await call_next(request)
             # also allow a regular admin-flagged user account
-            username = verify_token(token) if token else None
-            user = user_store.get(username) if username else None
+            user = account_for(token)
             if user and user.is_admin:
                 request.state.username = user.username
                 request.state.is_admin = True
@@ -109,10 +133,11 @@ class AuthMiddleware(BaseHTTPMiddleware):
             return JSONResponse(
                 {"detail": "Admin key required"}, status_code=401)
 
-        username = verify_token(token) if token else None
-        if not username or not user_store.exists(username):
+        user = account_for(token)
+        if user is None:
             return JSONResponse(
                 {"detail": "Not authenticated"}, status_code=401)
+        username = user.username
         request.state.username = username
         request.state.is_admin = False
         # So every log line under this request says who it was for.
@@ -123,7 +148,11 @@ class AuthMiddleware(BaseHTTPMiddleware):
 
 def check_admin_key(candidate: str) -> bool:
     key = config.effective_admin_key
-    return bool(key) and hmac.compare_digest(candidate, key)
+    # Compared as bytes: compare_digest refuses non-ASCII text, so a key
+    # with an accent or a rupee sign in it failed every admin request
+    # with a 500 instead of letting its owner in.
+    return bool(key) and hmac.compare_digest(candidate.encode("utf-8"),
+                                             key.encode("utf-8"))
 
 
 def current_owner(request: Request) -> str:

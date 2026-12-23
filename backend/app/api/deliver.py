@@ -187,7 +187,7 @@ def open_shared(token: str):
     except sharing.ShareError as e:
         raise HTTPException(404, str(e)) from None
 
-    if sharing.is_revoked(owner, artifact_id):
+    if sharing.is_revoked(token):
         raise HTTPException(
             410, "That link has been withdrawn by whoever shared it.")
 
@@ -249,13 +249,18 @@ def _job_json(job) -> dict:
 
 
 def _artifact_json(art) -> dict:
+    from app.services import sharing
+
     return {"artifact_id": art.artifact_id, "kind": art.kind,
             "format": art.fmt, "filename": art.filename, "title": art.title,
             "size_bytes": art.size_bytes, "created_at": art.created_at,
             "expires_at": art.expires_at, "dataset_id": art.dataset_id,
             "shared": bool(art.meta.get("shares")),
             "share_views": art.meta.get("share_views", 0),
-            "shares_revoked": bool(art.meta.get("shares_revoked_at"))}
+            # Withdrawn means nobody can open it any more. A report that
+            # was withdrawn and then sent to somebody else is shared.
+            "shares_revoked": bool(art.meta.get("shares_revoked_at"))
+                              and not sharing.live_links(art)}
 
 
 # ── arriving without being asked ─────────────────────────

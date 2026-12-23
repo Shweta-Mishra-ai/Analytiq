@@ -26,6 +26,7 @@ back to the person who asked for it.
 """
 from __future__ import annotations
 
+import glob
 import json
 import logging
 import os
@@ -45,6 +46,11 @@ logger = logging.getLogger(__name__)
 # cores makes each slower without finishing any sooner — the same
 # reasoning as the request-side gate, and deliberately the same number.
 WORKERS = 2
+
+# How long the record of a finished run is kept. The report it made has
+# its own, equal, retention; a record that outlives it only says that
+# something which no longer exists was once built.
+KEEP_RECORDS_DAYS = 30
 
 # A run that has been going this long has hung. It is marked failed so a
 # client polling it gets an answer rather than "running" forever.
@@ -111,7 +117,12 @@ class JobStore:
                           json.dumps(asdict(job)).encode("utf-8"))
 
     def get(self, owner: str, job_id: str) -> Optional[Job]:
-        path = self._path(owner, job_id)
+        # Whose it is comes from the record, not from where it was
+        # found: two names can share a directory. See artifacts._load.
+        job = self._read(self._path(owner, job_id))
+        return job if job is not None and job.owner == owner else None
+
+    def _read(self, path: str) -> Optional[Job]:
         if not os.path.exists(path):
             return None
         try:
@@ -121,11 +132,27 @@ class JobStore:
             logger.warning("unreadable job record at %s", path, exc_info=True)
             return None
 
-    def all_owners(self) -> List[str]:
-        if not os.path.isdir(self.base_dir):
-            return []
-        return [d for d in os.listdir(self.base_dir)
-                if os.path.isdir(os.path.join(self.base_dir, d))]
+    def everyone(self) -> List[Job]:
+        """Every account's runs. For the timed sweep, never a request."""
+        out = []
+        for path in sorted(glob.glob(os.path.join(
+                glob.escape(self.base_dir), "*", "*.json"))):
+            job = self._read(path)
+            if job is not None:
+                out.append(job)
+        return out
+
+    def delete(self, job: Job) -> None:
+        with self._lock:
+            path = self._path(job.owner, job.job_id)
+            if os.path.exists(path):
+                os.remove(path)
+
+    def delete_all(self, owner: str) -> int:
+        gone = [job for job in self.everyone() if job.owner == owner]
+        for job in gone:
+            self.delete(job)
+        return len(gone)
 
     def list(self, owner: str, dataset_id: str = "", limit: int = 30) -> List[Job]:
         from app.services.artifacts import _safe
@@ -194,6 +221,12 @@ def _run(job: Job) -> None:
         store.save(job)
         try:
             data, filename, fmt, title = _HANDLERS[job.kind](job)
+            if not _still_a_customer(job.owner):
+                # The account was closed while this was being built. Its
+                # data has been removed; storing the report now would
+                # put a piece of it back, for whoever takes the name
+                # next to find.
+                raise LookupError("The account this was for is closed.")
             art = artifacts.put(
                 owner=job.owner, dataset_id=job.dataset_id, kind=job.kind,
                 fmt=fmt, data=data, filename=filename, title=title,
@@ -231,6 +264,12 @@ def _run(job: Job) -> None:
             store.save(job)
 
 
+def _still_a_customer(owner: str) -> bool:
+    from app.services.auth import LOCAL_OWNER
+    from app.services.user_store import user_store
+    return owner == LOCAL_OWNER or user_store.exists(owner)
+
+
 _ABANDONED = ("This run stopped without finishing — the server was "
               "probably restarted while it was working. Start it again.")
 
@@ -243,8 +282,18 @@ def reap_all() -> int:
     *schedule* started: nobody is polling that one, so without this it
     would sit at "queued" in the record for ever and the schedule would
     keep reporting that as its last outcome.
+
+    Also where old records are dropped. Every report leaves one behind,
+    nothing removed them, and listing an account's runs reads them all.
     """
-    return sum(reap_stalled(owner) for owner in store.all_owners())
+    reaped = 0
+    cutoff = time.time() - KEEP_RECORDS_DAYS * 86400
+    for job in store.everyone():
+        if job.terminal and job.created_at < cutoff:
+            store.delete(job)
+        else:
+            reaped += _reap(job)
+    return reaped
 
 
 def reap_stalled(owner: str) -> int:

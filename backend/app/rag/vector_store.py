@@ -17,6 +17,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import threading
 import time
 import uuid
@@ -494,6 +495,27 @@ class RagStore:
                     pass
                 return True
         return False
+
+    def holds_anything_for(self, owner: str) -> bool:
+        owner_dir = os.path.join(self.base_dir, self._safe(owner))
+        return os.path.isdir(owner_dir) and bool(os.listdir(owner_dir))
+
+    def delete_all(self, owner: str) -> List[str]:
+        """Remove every knowledge base this account has.
+
+        By filename, without opening them: one that cannot be read has
+        to go too, and list() would stop at it.
+        """
+        owner_dir = os.path.join(self.base_dir, self._safe(owner))
+        if not os.path.isdir(owner_dir):
+            return []
+        with self._lock:
+            removed = [name[:-5] for name in sorted(os.listdir(owner_dir))
+                       if name.endswith(".json")]
+            for kb_id in removed:
+                self._cache.pop(self._ckey(owner, kb_id), None)
+            shutil.rmtree(owner_dir)
+        return removed
 
 
 rag_store = RagStore()

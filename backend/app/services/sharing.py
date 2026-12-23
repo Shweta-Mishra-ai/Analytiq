@@ -27,7 +27,9 @@ report — which is the smallest a leak of a shareable link can be.
 
 **Revocable.** A link can be withdrawn before it expires, because "we
 sent it to the wrong address" happens and "wait three days" is not an
-answer. Revocation is by artifact, recorded on the artifact itself.
+answer. Revocation is by artifact, recorded on the artifact itself, and
+it is permanent: sharing the report again makes a new link and leaves
+the withdrawn ones withdrawn.
 
 **Recorded.** Creating a link and following one are both audit events.
 Who a report was shared with is exactly the kind of question a client's
@@ -40,8 +42,10 @@ import hashlib
 import hmac
 import json
 import logging
+import threading
 import time
-from typing import Optional, Tuple
+from contextlib import contextmanager
+from typing import List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -83,8 +87,8 @@ def mint(owner: str, artifact_id: str, ttl_days: int = DEFAULT_TTL_DAYS) -> Tupl
     return "{}.{}".format(body, sig), expires
 
 
-def read(token: str) -> Tuple[str, str]:
-    """(owner, artifact_id) for a valid token, or raise ShareError.
+def _claims(token: str) -> dict:
+    """What a valid token says, or raise ShareError.
 
     The signature is checked before anything is parsed, so a malformed
     or forged token costs one HMAC and no disk access.
@@ -98,10 +102,12 @@ def read(token: str) -> Tuple[str, str]:
     # reaching whoever followed the link as a 500 on a public route.
     try:
         signed = body.encode("ascii")
+        expected = hmac.new(_secret(), signed, hashlib.sha256).hexdigest()
+        genuine = hmac.compare_digest(sig.encode("ascii"),
+                                      expected.encode("ascii"))
     except UnicodeEncodeError:
         raise ShareError("That link is not valid.") from None
-    expected = hmac.new(_secret(), signed, hashlib.sha256).hexdigest()
-    if not hmac.compare_digest(sig, expected):
+    if not genuine:
         raise ShareError("That link is not valid.")
 
     try:
@@ -114,63 +120,100 @@ def read(token: str) -> Tuple[str, str]:
             "That link has expired. Ask whoever sent it for a new one — "
             "links are short-lived on purpose, so a report cannot keep "
             "circulating long after the data behind it moved on.")
-
-    owner, artifact_id = payload.get("o"), payload.get("a")
-    if not owner or not artifact_id:
+    if not payload.get("o") or not payload.get("a"):
         raise ShareError("That link is not valid.")
-    return str(owner), str(artifact_id)
+    return payload
+
+
+def read(token: str) -> Tuple[str, str]:
+    """(owner, artifact_id) for a valid token, or raise ShareError."""
+    payload = _claims(token)
+    return str(payload["o"]), str(payload["a"])
+
+
+# ── what has been given out, and taken back ──────────────
+
+# Every change to a report's sharing record goes through _editing().
+# Opening a link counts a view, so a recipient reading the report while
+# its owner withdrew it could write back the record as it was before —
+# and undo the withdrawal at the exact moment it mattered.
+_lock = threading.RLock()
+
+
+@contextmanager
+def _editing(owner: str, artifact_id: str):
+    from app.services.artifacts import store as artifacts
+
+    with _lock:
+        art = artifacts.get(owner, artifact_id)
+        yield art
+        if art is not None:
+            artifacts.update(art)
+
+
+def _withdrawn(art, share: dict) -> bool:
+    """Whether this link was taken back.
+
+    A withdrawal covers every link that existed when it was made, and
+    none made since. It used to be a flag that the next share cleared,
+    so sending the report to the right person brought back the link that
+    had gone to the wrong one.
+    """
+    revoked_at = float(art.meta.get("shares_revoked_at") or 0.0)
+    return bool(revoked_at) and float(share.get("created_at") or 0.0
+                                      ) <= revoked_at
+
+
+def live_links(art, now: Optional[float] = None) -> List[dict]:
+    """The links to this report that still open it."""
+    now = time.time() if now is None else now
+    return [share for share in art.meta.get("shares") or []
+            if float(share.get("expires_at") or 0.0) > now
+            and not _withdrawn(art, share)]
 
 
 def revoke(owner: str, artifact_id: str) -> bool:
     """Withdraw every link to an artifact before it expires."""
-    from app.services.artifacts import store as artifacts
-
-    art = artifacts.get(owner, artifact_id)
-    if art is None:
-        return False
-    art.meta["shares_revoked_at"] = time.time()
-    _persist(art)
+    with _editing(owner, artifact_id) as art:
+        if art is None:
+            return False
+        art.meta["shares_revoked_at"] = time.time()
     logger.info("share links for artifact %s revoked by %s",
                 artifact_id, owner)
     return True
 
 
-def is_revoked(owner: str, artifact_id: str) -> bool:
+def is_revoked(token: str) -> bool:
+    """Whether the link carrying this token was taken back."""
     from app.services.artifacts import store as artifacts
-    art = artifacts.get(owner, artifact_id)
-    return bool(art and art.meta.get("shares_revoked_at"))
+
+    payload = _claims(token)
+    art = artifacts.get(str(payload["o"]), str(payload["a"]))
+    if art is None:
+        return False
+    # A link and its record share an expiry to the microsecond, which
+    # is what identifies it — tokens already in people's inboxes carry
+    # nothing else that could.
+    for share in art.meta.get("shares") or []:
+        if abs(float(share.get("expires_at") or 0.0)
+               - float(payload["exp"])) < 1e-3:
+            return _withdrawn(art, share)
+    return bool(art.meta.get("shares_revoked_at"))
 
 
 def record_share(owner: str, artifact_id: str, expires_at: float,
                  note: str = "") -> None:
     """Note on the artifact that a link exists, and when it dies."""
-    from app.services.artifacts import store as artifacts
-
-    art = artifacts.get(owner, artifact_id)
-    if art is None:
-        return
-    shares = art.meta.setdefault("shares", [])
-    shares.append({"created_at": time.time(), "expires_at": expires_at,
-                   "note": note[:120]})
-    # Minting a new link is also the answer to "we revoked it by
-    # mistake" — the newest link wins over an older revocation.
-    art.meta.pop("shares_revoked_at", None)
-    _persist(art)
+    with _editing(owner, artifact_id) as art:
+        if art is not None:
+            art.meta.setdefault("shares", []).append(
+                {"created_at": time.time(), "expires_at": expires_at,
+                 "note": note[:120]})
 
 
 def record_access(owner: str, artifact_id: str) -> None:
     """Count a follow. Who saw the report is a question clients ask."""
-    from app.services.artifacts import store as artifacts
-
-    art = artifacts.get(owner, artifact_id)
-    if art is None:
-        return
-    art.meta["share_views"] = int(art.meta.get("share_views", 0)) + 1
-    art.meta["last_viewed_at"] = time.time()
-    _persist(art)
-
-
-def _persist(art) -> None:
-    from app.services.artifacts import store as artifacts
-
-    artifacts.update(art)
+    with _editing(owner, artifact_id) as art:
+        if art is not None:
+            art.meta["share_views"] = int(art.meta.get("share_views", 0)) + 1
+            art.meta["last_viewed_at"] = time.time()

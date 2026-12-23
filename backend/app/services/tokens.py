@@ -16,7 +16,7 @@ import hmac
 import json
 import os
 import time
-from typing import Optional
+from typing import NamedTuple, Optional
 
 from app.config import config
 
@@ -57,28 +57,49 @@ def _b64url_decode(s: str) -> bytes:
 
 def issue_token(username: str, ttl_days: Optional[int] = None) -> str:
     ttl = ttl_days if ttl_days is not None else config.token_ttl_days
+    now = time.time()
     payload = json.dumps({
         "u": username,
-        "exp": time.time() + ttl * 86400,
+        "iat": now,
+        "exp": now + ttl * 86400,
     }, separators=(",", ":")).encode("utf-8")
     payload_b64 = _b64url(payload)
     sig = hmac.new(_get_secret(), payload_b64.encode("ascii"), hashlib.sha256).hexdigest()
     return f"{payload_b64}.{sig}"
 
 
-def verify_token(token: str) -> Optional[str]:
-    """Returns the username if the token is valid and unexpired, else None."""
+class Claim(NamedTuple):
+    """What a genuine, unexpired token says."""
+    username: str
+    issued_at: float
+
+
+def read_token(token: str) -> Optional[Claim]:
+    """What this token says, or None if it is not one of ours."""
     if not token or "." not in token:
         return None
     payload_b64, _, sig = token.partition(".")
-    expected = hmac.new(_get_secret(), payload_b64.encode("ascii"), hashlib.sha256).hexdigest()
-    if not hmac.compare_digest(sig, expected):
-        return None
     try:
+        # Whatever a client puts in the header arrives here, and a
+        # stray non-ASCII character is not a reason to answer 500.
+        expected = hmac.new(_get_secret(), payload_b64.encode("ascii"),
+                            hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(sig.encode("ascii"),
+                                   expected.encode("ascii")):
+            return None
         payload = json.loads(_b64url_decode(payload_b64))
+        username, expires = payload.get("u"), float(payload.get("exp") or 0)
+        # Tokens did not always say when they were issued. For one that
+        # does not, it is the lifetime they were all given before that —
+        # and a second, so that rounding cannot place it before the
+        # account it was issued to.
+        issued = float(payload.get("iat")
+                       or expires - config.token_ttl_days * 86400 + 1.0)
     except Exception:
         return None
-    if payload.get("exp", 0) < time.time():
+    if expires < time.time():
         return None
-    username = payload.get("u")
-    return username if isinstance(username, str) and username else None
+    if not isinstance(username, str) or not username:
+        return None
+    return Claim(username, issued)
+

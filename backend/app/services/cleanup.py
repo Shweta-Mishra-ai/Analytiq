@@ -53,8 +53,11 @@ def sweep_expired(ttl_days: int | None = None) -> CleanupResult:
                 result.errors.append(f"dataset {meta.dataset_id}: {e}")
 
     try:
-        from app.rag.vector_store import RagStore
-        rag_store = RagStore()
+        # The store the API reads from, not a second one over the same
+        # folder: it keeps knowledge bases in memory, so deleting them
+        # behind its back left an expired one answering questions until
+        # the next restart.
+        from app.rag.vector_store import rag_store
         for kb in rag_store.list_all():
             if kb.get("created_at", 0) < cutoff:
                 try:

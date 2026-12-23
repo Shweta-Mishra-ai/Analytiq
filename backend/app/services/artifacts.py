@@ -148,7 +148,15 @@ class ArtifactStore:
         return art
 
     # ── reading ──────────────────────────────────────────
-    def get(self, owner: str, artifact_id: str) -> Optional[Artifact]:
+    def _load(self, owner: str, artifact_id: str) -> Optional[Artifact]:
+        """The record as written, expired or not — for its owner only.
+
+        The directory is not proof of ownership. _safe() folds two
+        different names onto one path ("amy" and "amy."), so for as long
+        as being in the right place was enough, anybody could sign up as
+        a neighbour of an existing customer and read their reports. The
+        record says whose it is; this is where that is checked.
+        """
         raw = self.blobs.get(self._meta_key(owner, artifact_id))
         if raw is None:
             return None
@@ -158,7 +166,11 @@ class ArtifactStore:
             logger.warning("unreadable artifact metadata for %s/%s", owner,
                            artifact_id, exc_info=True)
             return None
-        return None if art.expired else art
+        return art if art.owner == owner else None
+
+    def get(self, owner: str, artifact_id: str) -> Optional[Artifact]:
+        art = self._load(owner, artifact_id)
+        return None if art is None or art.expired else art
 
     def read(self, owner: str, artifact_id: str) -> Optional[bytes]:
         if self.get(owner, artifact_id) is None:
@@ -196,7 +208,22 @@ class ArtifactStore:
     # ── housekeeping ─────────────────────────────────────
     def delete(self, owner: str, artifact_id: str) -> bool:
         with self._lock:
+            if self._load(owner, artifact_id) is None:
+                return False
             return self.blobs.delete_prefix(self._prefix(owner, artifact_id))
+
+    def holds_anything_for(self, owner: str) -> bool:
+        return any(self._load(owner, artifact_id) is not None
+                   for artifact_id in self._ids_for(owner))
+
+    def delete_all(self, owner: str) -> int:
+        """Everything this account ever made. Returns how many went.
+
+        One at a time rather than the directory in one go, because the
+        directory may also hold another account's reports.
+        """
+        return sum(self.delete(owner, artifact_id)
+                   for artifact_id in self._ids_for(owner))
 
     def sweep(self) -> int:
         """Remove what has expired. Returns how many went.
