@@ -345,7 +345,7 @@ def _findings_slides(prs, theme, insights: Sequence):
         for j, ins in enumerate(chunk):
             at = top + j * (high + gap)
             sev = str(getattr(ins, "severity", "info"))
-            _card(slide, MARGIN, at, CONTENT_W, high, theme)
+            card = _card(slide, MARGIN, at, CONTENT_W, high, theme)
             title = _fit(getattr(ins, "title", ""), 110)
             _text(slide, MARGIN + pad, at + Inches(0.16), Inches(2),
                   Inches(0.24),
@@ -367,11 +367,16 @@ def _findings_slides(prs, theme, insights: Sequence):
                         for a in acts[:1])
             kept = _that_fit(told, wide, room - int(Pt(least)), size)
             used = sum(_lines(k, wide, size) * size * 1.22 + 7 for k in kept)
+            doing = _that_fit(acts, wide, room - int(Pt(used)), size)
             _text(slide, MARGIN + pad, at + Inches(0.9), wide, room,
                   [(t, size, False, theme.muted, FONT_BODY) for t in kept]
-                  + [(a, size, True, theme.ink, FONT_BODY) for a in
-                     _that_fit(acts, wide, room - int(Pt(used)), size)],
+                  + [(a, size, True, theme.ink, FONT_BODY) for a in doing],
                   spacing=Pt(5))
+            if many == 1 and card is not None:
+                # One finding needs no box as tall as the slide.
+                used += sum(_lines(a, wide, size) * size * 1.22 + 7
+                            for a in doing)
+                card.height = min(high, Inches(1.2) + int(Pt(used)))
         made.append(slide)
     return made
 
@@ -611,7 +616,7 @@ def _actions_slide(prs, theme, actions: Sequence[str], insights: Sequence):
     gap = Inches(0.17)
     high = min(Inches(1.45),
                int((FLOOR - top - gap * (len(rows) - 1)) / len(rows)))
-    size = 18 if len(rows) <= 3 else 16
+    size = 18 if len(rows) <= 3 else 15
     tones = {"CRITICAL": theme.negative, "SHORT TERM": theme.warning}
     for i, (when, action, why) in enumerate(rows):
         at = top + i * (high + gap)
@@ -620,8 +625,10 @@ def _actions_slide(prs, theme, actions: Sequence[str], insights: Sequence):
               [(when, 11, True, tones.get(when, theme.muted), FONT_BODY)],
               anchor=MSO_ANCHOR.MIDDLE)
         wide = CONTENT_W - Inches(2.4)
+        room = high / Pt(1) - 4 - ((size - 3) * 1.22 + 2 if why else 0)
+        lines = max(1, min(2, int(room / (size * 1.22))))
         _text(slide, MARGIN + Inches(2.1), at, wide, high,
-              [(sentence(_within(action, wide, size, 1 if why else 2)),
+              [(sentence(_within(action, wide, size, lines)),
                 size, True, theme.ink, FONT_BODY)]
               + ([("Because: " + _within(why, wide - Inches(0.8), size - 3,
                                          1), size - 3, False,

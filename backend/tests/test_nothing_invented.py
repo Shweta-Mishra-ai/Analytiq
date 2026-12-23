@@ -79,3 +79,42 @@ def test_the_cost_given_is_the_cost_used():
     text = "\n".join("\n".join(_code(p)) for p in
                      (APP / "engines" / "pdf").glob("*.py"))
     assert not re.search(r"avg_salary_k \* (0\.5|2)", text)
+
+
+def test_what_a_customer_spent_is_not_the_prices_they_saw():
+    from app.engines.domains.base import takings_col
+    words = ("revenue", "sales", "amount", "total", "value", "price")
+
+    def pick(*names):
+        return takings_col(pd.DataFrame({n: [1.0, 2.0] for n in names}), words)
+    assert pick("quantity", "unit_price", "revenue") == "revenue"
+    assert pick("discount_amount", "tax_amount", "order_total") == "order_total"
+    assert pick("quantity", "price") is None      # the price of one
+    assert pick("price") == "price"               # one row, one sale
+    assert pick("SalesTarget", "NetSales") == "NetSales"
+
+
+def test_the_last_page_is_not_a_few_lines():
+    """Three lines spilled onto a page of their own; the section that ends
+    the report goes over whole instead."""
+    import io
+    import pdfplumber
+    from reportlab.pdfgen.canvas import Canvas
+    from app.engines.pdf.document import lay_out
+    from app.engines.pdf.primitives import Paragraph, _sec
+    from app.engines.pdf.theme import THEMES, _styles
+    T = THEMES["Corporate Light"]
+    s = _styles(T)
+
+    def section(title, lines):
+        def draw(story):
+            _sec(story, s, T, title)
+            story.extend(Paragraph("A line of text. " * 12, s["body"])
+                         for _ in range(lines))
+        return title, draw
+    for first in range(40, 62, 3):
+        pdf = lay_out([section("One", first), section("Two", 9)], s, T, 480,
+                      Canvas)
+        with pdfplumber.open(io.BytesIO(pdf)) as book:
+            last = book.pages[-1].extract_text() or ""
+        assert last.count("A line of text.") >= 24, (first, last[:200])

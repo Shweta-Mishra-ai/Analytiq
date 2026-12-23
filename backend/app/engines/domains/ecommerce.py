@@ -8,7 +8,8 @@ from typing import Dict, List
 
 import pandas as pd
 
-from app.engines.domains.base import (build_insight, infer_scale_bounds)
+from app.engines.domains.base import (build_insight, infer_scale_bounds,
+                                      takings_col)
 from app.engines.domains.customer_analytics import run_customer_analytics
 from app.engines.industry_benchmarks import lookup_benchmark
 from app.engines.statistics import format_p
@@ -176,8 +177,7 @@ def _insights_ecommerce(df: pd.DataFrame, stats: Dict, corrs: List) -> Dict:
                     None)
     cat_col    = next((c for c in df.select_dtypes(include=["object", "string"]).columns
                        if "category" in c.lower() and df[c].nunique()<=30), None)
-    rev_col    = next((c for c in df.columns
-                       if any(k in c.lower() for k in ["revenue","sales","amount"]) and c in stats), None)
+    rev_col    = takings_col(df, ["revenue", "sales", "amount"], among=stats)
 
     # ── Rating Analysis (scale-aware: works on 1-5, 1-10, 0-100) ──────
     if rating_col and rating_col in stats:

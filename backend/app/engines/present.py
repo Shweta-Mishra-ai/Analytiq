@@ -351,7 +351,7 @@ def sentence(text: Any) -> str:
     if not s:
         return ""
     s = s[:1].upper() + s[1:]
-    if s[-1] not in ".!?:":
+    if s[-1] not in ".!?:…":
         s += "."
     return s
 

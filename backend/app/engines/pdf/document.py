@@ -11,6 +11,7 @@ import logging
 from typing import Callable, Dict, List, Sequence, Tuple
 
 from reportlab.lib.pagesizes import A4
+from reportlab.platypus import PageBreak
 
 from app.engines.pdf.layout import FlowDoc
 from app.engines.pdf.primitives import _toc
@@ -51,14 +52,16 @@ def lay_out(parts: Sequence[Part], s: dict, T: dict, CW: float, canvasmaker,
             out.append((None if level else number, title, level))
         return out
 
-    def assemble(toc, page_index):
+    def assemble(toc, page_index, last_apart=False):
         # Exhibit numbers are handed out during assembly, and the story is
         # assembled more than once. Without this the second pass carried on
         # from where the first left off and opened at "Exhibit 7".
         s["_exhibit"] = {"n": 0}
         story: list = []
         _toc(story, s, T, toc, CW, pages=page_index)
-        for _, draw in parts:
+        for i, (_, draw) in enumerate(parts):
+            if last_apart and i and i == len(parts) - 1:
+                story.append(PageBreak())
             draw(story)
         return story
 
@@ -67,15 +70,15 @@ def lay_out(parts: Sequence[Part], s: dict, T: dict, CW: float, canvasmaker,
         doc.addPageTemplates([page_template(T)])
         return doc
 
-    def tried(toc, snug=1.0):
+    def tried(toc, snug=1.0, last_apart=False):
         probe = document(io.BytesIO(), snug)
-        probe.build(assemble(toc, {}))
+        probe.build(assemble(toc, {}, last_apart))
         return probe
 
     # The first pass finds out where each heading lands and is thrown away.
     # A contents row is as high with a page number as without one, so the
     # last pass breaks its pages where the first did.
-    toc, page_index, snug = contents(), {}, 1.0
+    toc, page_index, snug, last_apart = contents(), {}, 1.0, False
     try:
         for _ in range(2):
             probe = tried(toc)
@@ -93,6 +96,13 @@ def lay_out(parts: Sequence[Part], s: dict, T: dict, CW: float, canvasmaker,
             if shorter.pages < probe.pages:
                 page_index, snug = shorter.section_pages, closer
                 break
+        else:
+            # Where it is not, the last section goes over as one piece:
+            # half a page with a heading ends a report, three lines do not.
+            if probe.ends_badly and len(parts) > 1:
+                apart = tried(toc, last_apart=True)
+                if apart.pages == probe.pages:
+                    page_index, last_apart = apart.section_pages, True
     except Exception:
         # A contents without page numbers still lists the sections; a
         # failed report does not.
@@ -100,6 +110,6 @@ def lay_out(parts: Sequence[Part], s: dict, T: dict, CW: float, canvasmaker,
                        exc_info=True)
 
     out = io.BytesIO()
-    document(out, snug).build(assemble(toc, page_index),
+    document(out, snug).build(assemble(toc, page_index, last_apart),
                               canvasmaker=canvasmaker)
     return out.getvalue()

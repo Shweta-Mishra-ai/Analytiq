@@ -22,7 +22,7 @@ from typing import List, Optional
 import numpy as np
 import pandas as pd
 
-from app.engines.domains.base import build_insight
+from app.engines.domains.base import build_insight, takings_col
 from app.services.dtypes import is_text_dtype
 
 logger = logging.getLogger(__name__)
@@ -35,8 +35,7 @@ _CUSTOMER_KW = ("customer_id", "customerid", "customer_key", "customer",
                 "buyer_id", "user_id", "client_id", "account_id", "member_id")
 _DATE_KW = ("order_date", "date", "created", "purchase", "timestamp",
             "invoice_date", "transaction_date")
-_VALUE_KW = ("revenue", "amount", "sales", "total", "price", "value",
-             "spend", "net_sales")
+_VALUE_KW = ("revenue", "sales", "amount", "total", "spend", "value", "price")
 
 
 def _norm(col: str) -> str:
@@ -77,12 +76,7 @@ def find_date_col(df: pd.DataFrame) -> Optional[str]:
 
 
 def find_value_col(df: pd.DataFrame) -> Optional[str]:
-    for c in df.columns:
-        if (any(k in _norm(c) for k in _VALUE_KW)
-                and pd.api.types.is_numeric_dtype(df[c])
-                and not any(x in _norm(c) for x in ("_id", "count", "qty", "quantity"))):
-            return c
-    return None
+    return takings_col(df, _VALUE_KW)
 
 
 def _as_datetime(s: pd.Series) -> pd.Series:

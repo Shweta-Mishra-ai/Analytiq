@@ -8,7 +8,7 @@ from typing import Dict, List
 
 import pandas as pd
 
-from app.engines.domains.base import build_insight
+from app.engines.domains.base import build_insight, takings_col
 from app.engines.domains._common import fmt
 from app.engines.domains.sales_performance import run_sales_performance
 from app.engines.industry_benchmarks import lookup_benchmark
@@ -160,12 +160,10 @@ def _insights_sales(df: pd.DataFrame, stats: Dict, corrs: List) -> Dict:
     # contain revenue/sales/amount/total. Without them the whole revenue
     # branch below was skipped on ordinary pipeline data and the engine
     # fell back to generic outlier notes.
-    rev_col    = next((c for c in df.columns
-                       if any(k in c.lower().replace("_", "")
-                              for k in ["revenue", "sales", "amount", "total",
-                                        "dealvalue", "dealsize", "opportunityvalue",
-                                        "contractvalue", "acv", "tcv", "bookings"])
-                       and c in stats), None)
+    rev_col    = takings_col(df, ["revenue", "sales", "amount", "bookings",
+                                  "total", "dealvalue", "dealsize",
+                                  "opportunityvalue", "contractvalue",
+                                  "acv", "tcv"], among=stats)
     profit_col = next((c for c in df.columns
                        if any(k in c.lower() for k in ["profit","margin","net"])
                        and c in stats), None)
@@ -187,29 +185,34 @@ def _insights_sales(df: pd.DataFrame, stats: Dict, corrs: List) -> Dict:
     if rev_col and rev_col in stats:
         st   = stats[rev_col]
         skew = st.get("skew",0)
-        cv   = st.get("cv",0)
         mean = st.get("mean",0)
         med  = st.get("median",0)
 
         insights.append(build_insight(
-            title="Revenue Overview: Mean {:.0f} | Median {:.0f} | Range {:.0f}-{:.0f}".format(
-                mean, med, st["min"], st["max"]),
-            problem="Revenue distribution analysis" + (" — high variability detected" if cv>0.5 else ""),
-            cause="Skewness={:.1f} indicates {}".format(
-                skew, "few large deals driving disproportionate revenue (Pareto effect)" if skew>1
-                else "revenue is relatively evenly distributed"),
-            evidence="Mean={:.0f}, Median={:.0f} ({:.0f}% difference). "
-                     "Top 25% of transactions above {:.0f}.".format(
-                mean, med, abs(mean-med)/max(med,1)*100, st["q3"]),
-            action="1. Identify top 20% revenue drivers — protect and replicate  "
-                   "2. Analyze bottom 20% — cut or transform low performers  "
-                   "3. Revenue concentration risk assessment",
+            title="A typical {} is {}; the largest is {}".format(
+                _L(rev_col), _N(med), _N(st["max"])),
+            problem="Half of the {} values lie between {} and {}.".format(
+                _L(rev_col), _N(st["q1"]), _N(st["q3"])),
+            cause=("A few large records pull the average above the typical "
+                   "one." if skew > 1 else
+                   "The average and the typical record are close: no small "
+                   "group of records decides the total."),
+            evidence="Median {}, average {}, across {:,} records.".format(
+                _N(med), _N(mean), int(df[rev_col].notna().sum())),
+            action=("1. List the largest records and what they have in "
+                    "common  2. Plan on the median, not the average  "
+                    "3. Check what the total is without the largest one"
+                    if skew > 1 else
+                    "1. Look for growth in the number of records rather "
+                    "than in a few large ones  2. Watch the median from "
+                    "period to period"),
             impact=("High positive skew means a few large deals dominate revenue in "
                     "this dataset — concentration risk worth quantifying on the Pareto "
                     "page before relying on any single account." if skew > 1 else
                     "Revenue is relatively evenly spread here — low single-account "
                     "concentration risk."),
-            severity="info" if cv<0.5 else "warning",
+            # What the column looks like, not something that went wrong.
+            severity="info",
             category="revenue"
         ))
 
@@ -252,34 +255,48 @@ def _insights_sales(df: pd.DataFrame, stats: Dict, corrs: List) -> Dict:
                        "claim about target attainment.",
                 severity="info", category="target"))
         elif achievement < 80:
+            both = df[[rev_col, target_col]].dropna()
+            both = both[both[target_col] > 0]
+            reached = float(both[rev_col].sum())
+            planned = float(both[target_col].sum())
             insights.append(build_insight(
-                title="Target Gap: {:.0f}% Achievement — {:.0f}pp Below Target".format(
-                    achievement, 100-achievement),
-                problem="Average {:.0f}% quota achievement — team missing targets significantly".format(achievement),
+                title="The typical record reaches {:.0f}% of its target".format(
+                    achievement),
+                problem="Half of the records come in under {:.0f}% of the "
+                        "target set for them.".format(achievement),
                 cause="Possible drivers to investigate (not yet confirmed): targets set "
                       "too high, pipeline quality, or sales-process gaps.",
-                evidence="{}. Achievement={:.0f}%.".format(basis, achievement),
+                evidence="{}.".format(basis),
                 action="1. Check whether targets are realistic against your own historical "
                        "attainment  2. Pipeline quality audit — qualification issues  "
                        "3. Sales-process coaching for bottom-quartile reps",
-                impact="{:.0f}% achievement gap = {:.0f}% revenue shortfall from plan".format(
-                    100-achievement, 100-achievement),
+                impact="Taken together, {} of {} targeted was reached: "
+                       "{:.0f}%.".format(_N(reached), _N(planned),
+                                         reached / planned * 100),
                 severity="critical" if achievement<70 else "warning",
                 category="target"
             ))
-            risks.append("{:.0f}% target achievement — revenue significantly below plan".format(achievement))
+            risks.append("The typical record reaches {:.0f}% of its target; "
+                         "together they reach {:.0f}%.".format(
+                             achievement, reached / planned * 100))
         elif achievement >= 100:
             insights.append(build_insight(
-                title="Targets Exceeded: {:.0f}% Achievement".format(achievement),
-                problem="N/A — exceeding targets",
-                cause="Strong sales execution and/or conservative target setting",
-                evidence="{}. Achievement={:.0f}%.".format(basis, achievement),
+                title="The typical record reaches {:.0f}% of its target".format(
+                    achievement),
+                problem="At least half of the records meet the target set "
+                        "for them.",
+                cause="Either sales ran ahead of plan or the targets were "
+                      "set low; the file does not say which.",
+                evidence="{}.".format(basis),
                 action="1. Review if targets were set too conservatively  "
                        "2. Capture learnings from over-performers and scale",
-                impact="Consistent over-achievement suggests capacity for higher targets",
+                impact="If this holds for another period, the targets no "
+                       "longer tell strong from ordinary.",
                 severity="positive", category="target"
             ))
-            opps.append("{:.0f}% target achievement — review upside potential for next period".format(achievement))
+            opps.append("The typical record reaches {:.0f}% of its target: "
+                        "review the targets for the next period.".format(
+                            achievement))
 
     # ── Regional Analysis (significance-tested, quantified) ──────────
     if region_col and rev_col and rev_col in df.columns:

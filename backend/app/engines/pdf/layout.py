@@ -542,7 +542,7 @@ class FlowDoc(BaseDocTemplate):
     # The styles a table's name can be set in.
     HEADINGS = ("h2", "h3", "exh")
     # A last page with less on it than this looks like one that went wrong.
-    TOO_LITTLE = 0.2
+    TOO_LITTLE = 0.25
 
     def __init__(self, *args, snug: float = 1.0, **kw):
         """`snug` is how much of the space between blocks to keep."""

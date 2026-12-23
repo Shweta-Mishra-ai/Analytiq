@@ -86,6 +86,42 @@ _CLOCK = {"hour", "hours_of_day", "minute", "weekday", "dayofweek",
           "weeknum", "weekno", "quarter", "year", "fiscal_year", "yr"}
 
 
+# Money, but not what was sold for: what is charged each, or taken off.
+_NOT_THE_TAKINGS = {"unit", "per", "each", "avg", "average", "mean", "median",
+                    "rate", "pct", "percent", "percentage", "margin",
+                    "discount", "discounted", "tax", "vat", "gst", "shipping",
+                    "refund", "refunded", "id", "count", "qty", "quantity",
+                    "units", "items", "target", "quota", "goal", "budget",
+                    "forecast", "mrp", "growth", "share", "ratio", "score"}
+
+
+def takings_col(df, keywords, among=None):
+    """The column that says what was taken, looked for word by word.
+
+    Column by column, the first with any of the words won: `unit_price`
+    stands before `revenue` in most exports, and customers were ranked by
+    the sum of the prices they had seen.
+    """
+    import re as _re
+    counted = False
+    names = []
+    for c in df.columns:
+        flat = _re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", str(c)).lower()
+        words = set(_re.split(r"[^a-z0-9]+", flat))
+        counted = counted or bool(words & {"qty", "quantity", "units"})
+        if (words & _NOT_THE_TAKINGS or not pd.api.types.is_numeric_dtype(df[c])
+                or (among is not None and c not in among)):
+            continue
+        names.append((c, _re.sub(r"[^a-z0-9]+", "", flat)))
+    for word in keywords:
+        if word == "price" and counted:
+            continue        # a price beside a quantity is the price of one
+        for c, flat in names:
+            if word.replace("_", "") in flat:
+                return c
+    return None
+
+
 def is_clock(col) -> bool:
     """Whether a numeric column says when, rather than how much. It may
     group or explain; it is not to be averaged."""
