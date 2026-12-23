@@ -137,7 +137,7 @@ export default function WarehouseSource({
         type="password"
         value={url}
         onChange={(e) => setUrl(e.target.value)}
-        placeholder="postgresql+psycopg://user:password@host:5432/database"
+        placeholder="postgresql://user:password@host:5432/database"
         className="mt-1 w-full rounded-lg border border-edge bg-panel2 px-3 py-2 font-mono text-sm text-ink"
       />
       <p className="mt-1 text-xs text-faint">

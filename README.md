@@ -335,7 +335,17 @@ emailed.
 Only `SELECT` and `WITH` are accepted, checked before the statement is
 sent, and the connection is rolled back regardless. The connection URL
 is supplied per request, never stored, and its password is stripped from
-everything the server writes down. SQLAlchemy is included; each
+everything the server writes down.
+
+The URL can say where to connect and nothing else. Options that would
+have a driver read a file on this server, or dial an address other than
+the one in front, are refused, and so is this server's own network.
+Private addresses (`10.x`, `192.168.x`) are allowed until
+`SIGNUP_ENABLED` is on, because from then on the person typing one may be
+a stranger; `WAREHOUSE_ALLOW_PRIVATE_HOSTS` overrides that either way. A
+read is given up on after two minutes.
+
+SQLAlchemy is included; each
 database's own driver (`psycopg[binary]`, `pymysql`,
 `snowflake-sqlalchemy`, `sqlalchemy-bigquery`, `pyodbc`) is optional —
 `GET /api/datasets/warehouse/backends` reports which are installed and

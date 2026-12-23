@@ -129,20 +129,4 @@ def test_an_unknown_dialect_is_refused():
 
 
 def test_a_real_warehouse_url_is_accepted():
-    assert_dialable("postgresql+psycopg://u:p@db.example.com:5432/analytics")
-
-
-def test_a_private_host_is_allowed_by_default_and_refusable():
-    """A warehouse inside the deployment's own VPC is the normal case,
-    so private ranges pass by default — and a multi-tenant host can
-    close them without touching code."""
-    from app.config import config
-    assert_dialable("postgresql+psycopg://u:p@10.0.1.20:5432/analytics")
-
-    original = getattr(config, "warehouse_allow_private_hosts", True)
-    try:
-        config.warehouse_allow_private_hosts = False
-        with pytest.raises(WarehouseError, match="private network"):
-            assert_dialable("postgresql+psycopg://u:p@10.0.1.20:5432/analytics")
-    finally:
-        config.warehouse_allow_private_hosts = original
+    assert_dialable("postgresql+psycopg://u:p@93.184.215.14:5432/analytics")

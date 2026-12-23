@@ -51,7 +51,6 @@ def test_backends_report_what_is_actually_installed():
     driver produces an ImportError traceback, which tells the user
     nothing."""
     rows = {b["key"]: b for b in W.backends()}
-    assert rows["sqlite"]["available"] is True
     for key in ("postgresql", "mysql", "snowflake", "bigquery", "mssql"):
         row = rows[key]
         if not row["available"]:

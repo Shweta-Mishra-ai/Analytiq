@@ -3,6 +3,8 @@ app/config.py — Analytiq backend configuration.
 All values overridable via environment variables (.env supported).
 """
 import logging
+from typing import Optional
+
 from pydantic_settings import BaseSettings
 from pydantic import Field
 
@@ -123,11 +125,12 @@ class AppConfig(BaseSettings):
     # are refused always — nothing a client legitimately analyses lives
     # on the app server's own loopback, and 169.254.169.254 is the cloud
     # metadata endpoint that hands out instance credentials. Private
-    # ranges are allowed by default because a warehouse inside the
-    # deployment's own VPC is the normal case; set this false on a
-    # multi-tenant host where clients must reach public endpoints only.
-    warehouse_allow_private_hosts: bool = Field(
-        default=True, alias="WAREHOUSE_ALLOW_PRIVATE_HOSTS")
+    # ranges depend on who is asking. For colleagues, a warehouse inside
+    # the deployment's own VPC is the normal case; for strangers who
+    # signed up five minutes ago it is somebody else's network. So,
+    # unless this is set, they are open until sign-up is.
+    warehouse_allow_private_hosts: Optional[bool] = Field(
+        default=None, alias="WAREHOUSE_ALLOW_PRIVATE_HOSTS")
     rag_max_files_per_kb: int = Field(default=100, alias="RAG_MAX_FILES")
     rag_max_chunks_per_kb: int = Field(default=8000, alias="RAG_MAX_CHUNKS")
     max_rows_preview: int = 100_000
@@ -219,6 +222,12 @@ class AppConfig(BaseSettings):
         container serves nobody.
         """
         return bool(self.signup_enabled)
+
+    @property
+    def private_warehouses_allowed(self) -> bool:
+        if self.warehouse_allow_private_hosts is not None:
+            return self.warehouse_allow_private_hosts
+        return not self.signup_enabled
 
     @property
     def stripe_configured(self) -> bool:
