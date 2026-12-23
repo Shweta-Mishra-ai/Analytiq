@@ -394,6 +394,8 @@ def test_a_closed_accounts_knowledge_base_is_gone_from_memory(app_client):
 
 def test_an_expired_knowledge_base_is_gone_from_memory(app_client):
     from app.services.cleanup import sweep_expired
+    _account(app_client, "amy")
+    app_client.users._users["amy"].plan_since -= 40 * 86400
     kb = rag_store.create("amy", "Contracts")
     kb.created_at = time.time() - 40 * 86400
     kb.save()

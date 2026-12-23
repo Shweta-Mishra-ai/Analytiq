@@ -21,7 +21,9 @@ import shutil
 import threading
 import time
 import uuid
-from typing import List, Optional
+import weakref
+from collections import OrderedDict
+from typing import Dict, List, Optional
 
 import numpy as np
 
@@ -241,6 +243,14 @@ class KnowledgeBase:
         self.vectors: Optional[np.ndarray] = None
         self.embedder: str = ""
         self.files: List[dict] = []       # {filename,kind,chunks,added_at}
+        # The last report written from it, as it was read: {title, focus,
+        # markdown, sources, written_at}. It cost a report off the month's
+        # allowance, and used to be gone with the page it was shown on.
+        self.report: Optional[dict] = None
+        # Two uploads into one set used to interleave, leaving passages
+        # that answered to another passage's vector.
+        self._changing = threading.RLock()
+        self._deleted = False
 
     # persistence ---------------------------------------------------------
     # A knowledge base is text plus an array of floats, so it is stored as
@@ -253,6 +263,29 @@ class KnowledgeBase:
             else self.path + ".vec.npy"
 
     def save(self):
+        with self._changing:
+            if not self._deleted:
+                self._write()
+            if self._deleted:
+                # Deleted while this was being written, by somebody who
+                # was told it is gone.
+                self._remove()
+
+    def forget(self):
+        """Delete it, and let nothing still at work on it bring it back."""
+        self._deleted = True
+        self._remove()
+
+    def _remove(self):
+        # The embeddings live in a sibling file; deleting only the
+        # manifest would leave the user's document vectors behind.
+        for path in (self.path, self._vec_path):
+            try:
+                os.remove(path)
+            except FileNotFoundError:
+                pass
+
+    def _write(self):
         payload = {
             "kb_id": self.kb_id,
             "name": self.name,
@@ -261,6 +294,7 @@ class KnowledgeBase:
             "chunks": self.chunks,
             "embedder": self.embedder,
             "files": self.files,
+            "report": self.report,
         }
         tmp = self.path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
@@ -287,6 +321,7 @@ class KnowledgeBase:
         kb.chunks = payload.get("chunks", [])
         kb.embedder = payload.get("embedder", "")
         kb.files = payload.get("files", [])
+        kb.report = payload.get("report")
         if os.path.exists(kb._vec_path):
             # allow_pickle stays off: a .npy is only ever an array here,
             # and the flag is the whole point of not using a pickle.
@@ -295,7 +330,25 @@ class KnowledgeBase:
         return kb
 
     # ops -----------------------------------------------------------------
+    def summary(self) -> dict:
+        return _summary({"kb_id": self.kb_id, "name": self.name,
+                         "files": self.files, "chunks": self.chunks,
+                         "created_at": self.created_at,
+                         "report": self.report})
+
+    def keep_report(self, title: str, focus: str, written: dict) -> dict:
+        self.report = {"title": title, "focus": focus,
+                       "markdown": written["markdown"],
+                       "sources": written["sources"],
+                       "written_at": time.time()}
+        self.save()
+        return self.report
+
     def add_chunks(self, chunks: List[dict], filename: str, kind: str):
+        with self._changing:
+            self._add_chunks(chunks, filename, kind)
+
+    def _add_chunks(self, chunks: List[dict], filename: str, kind: str):
         texts = [c["text"] for c in chunks]
         vecs, backend = embed(texts, "retrieval_document")
         if self.vectors is not None and self.embedder and backend != self.embedder:
@@ -408,12 +461,38 @@ class KnowledgeBase:
         return index
 
 
+def _summary(kb: dict) -> dict:
+    """What a list says about a document set."""
+    used = [float(kb.get("created_at") or 0.0),
+            float((kb.get("report") or {}).get("written_at") or 0.0)]
+    used += [float(f.get("added_at") or 0.0) for f in kb.get("files", [])]
+    return {"kb_id": kb["kb_id"], "name": kb["name"],
+            "files": len(kb.get("files", [])),
+            "chunks": len(kb.get("chunks", [])),
+            "created_at": used[0],
+            # The last time anything was put into it or written from it.
+            "used_at": max(used)}
+
+
+# How many document sets are held in memory at a time. One is its
+# passages and a vector for each: tens of megabytes when it is full.
+KEEP_LOADED = 24
+
+
 class RagStore:
     def __init__(self, base_dir: Optional[str] = None):
         self.base_dir = base_dir or os.path.join(config.data_dir, "rag")
         os.makedirs(self.base_dir, exist_ok=True)
         self._lock = threading.RLock()
-        self._cache: dict[str, KnowledgeBase] = {}  # cache key: "owner/kb_id"
+        # Every set that something is using, by "owner/kb_id", so that two
+        # requests never work on two copies of one — and the last few
+        # used, which is all that keeps the others from being let go.
+        # Each one ever opened used to stay for good, and the cleanup
+        # opened everybody's.
+        self._cache: "weakref.WeakValueDictionary[str, KnowledgeBase]" = (
+            weakref.WeakValueDictionary())
+        self._recent: "OrderedDict[str, KnowledgeBase]" = OrderedDict()
+        self._summaries: Dict[str, tuple] = {}
 
     @staticmethod
     def _safe(part: str) -> str:
@@ -438,21 +517,50 @@ class RagStore:
         kb.owner = owner
         with self._lock:
             kb.save()
-            self._cache[self._ckey(owner, kb_id)] = kb
+            self._hold(self._ckey(owner, kb_id), kb)
         return kb
+
+    def _hold(self, ckey: str, kb: KnowledgeBase) -> None:
+        self._cache[ckey] = kb
+        self._recent[ckey] = kb
+        self._recent.move_to_end(ckey)
+        while len(self._recent) > KEEP_LOADED:
+            self._recent.popitem(last=False)
 
     def get(self, owner: str, kb_id: str) -> Optional[KnowledgeBase]:
         ckey = self._ckey(owner, kb_id)
         with self._lock:
-            if ckey in self._cache:
-                return self._cache[ckey]
-            p = self._path(owner, kb_id)
-            if not os.path.exists(p):
-                return None
-            kb = KnowledgeBase.load(p)
-            kb.path = p
-            self._cache[ckey] = kb
+            kb = self._cache.get(ckey)
+            if kb is None:
+                p = self._path(owner, kb_id)
+                if not os.path.exists(p):
+                    return None
+                kb = KnowledgeBase.load(p)
+                kb.path = p
+            self._hold(ckey, kb)
             return kb
+
+    def _summary(self, owner: str, kb_id: str) -> Optional[dict]:
+        """What a list says about one, without holding the set itself."""
+        with self._lock:
+            kb = self._cache.get(self._ckey(owner, kb_id))
+        if kb is not None:
+            return kb.summary()
+        path = self._path(owner, kb_id)
+        try:
+            stamp = os.stat(path).st_mtime_ns
+            known = self._summaries.get(path)
+            if known is None or known[0] != stamp:
+                with open(path, "r", encoding="utf-8") as f:
+                    known = (stamp, _summary(json.load(f)))
+                self._summaries[path] = known
+            return dict(known[1])
+        except FileNotFoundError:
+            return None          # deleted since it was listed
+        except Exception:
+            logger.warning("unreadable knowledge base %s/%s", owner, kb_id,
+                           exc_info=True)
+            return None
 
     def list(self, owner: str) -> List[dict]:
         out = []
@@ -461,12 +569,9 @@ class RagStore:
             return out
         for fn in os.listdir(owner_dir):
             if fn.endswith(".json"):
-                kb = self.get(owner, fn[:-5])
-                if kb:
-                    out.append({"kb_id": kb.kb_id, "name": kb.name,
-                                "files": len(kb.files),
-                                "chunks": len(kb.chunks),
-                                "created_at": kb.created_at})
+                said = self._summary(owner, fn[:-5])
+                if said:
+                    out.append(said)
         out.sort(key=lambda x: x["created_at"], reverse=True)
         return out
 
@@ -483,18 +588,14 @@ class RagStore:
 
     def delete(self, owner: str, kb_id: str) -> bool:
         with self._lock:
-            self._cache.pop(self._ckey(owner, kb_id), None)
             p = self._path(owner, kb_id)
-            if os.path.exists(p):
-                os.unlink(p)
-                # The embeddings live in a sibling file; deleting only the
-                # manifest would leave the user's document vectors behind.
-                try:
-                    os.remove(p[:-5] + ".vec.npy")
-                except FileNotFoundError:
-                    pass
-                return True
-        return False
+            held = os.path.exists(p)
+            ckey = self._ckey(owner, kb_id)
+            kb = self._cache.pop(ckey, None) or KnowledgeBase(kb_id, "", p)
+            self._recent.pop(ckey, None)
+            self._summaries.pop(p, None)
+            kb.forget()
+            return held
 
     def holds_anything_for(self, owner: str) -> bool:
         owner_dir = os.path.join(self.base_dir, self._safe(owner))
@@ -513,7 +614,7 @@ class RagStore:
             removed = [name[:-5] for name in sorted(os.listdir(owner_dir))
                        if name.endswith(".json")]
             for kb_id in removed:
-                self._cache.pop(self._ckey(owner, kb_id), None)
+                self.delete(owner, kb_id)
             shutil.rmtree(owner_dir)
         return removed
 

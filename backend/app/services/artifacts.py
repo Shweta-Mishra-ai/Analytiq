@@ -44,7 +44,7 @@ import threading
 import time
 import uuid
 from dataclasses import asdict, dataclass, field
-from typing import Dict, List, Optional
+from typing import Dict, List, NamedTuple, Optional
 
 from app.config import config
 from app.services.blobstore import (BlobStore, LocalBlobStore,
@@ -65,6 +65,18 @@ MEDIA_TYPES = {
     "xlsx": ("application/vnd.openxmlformats-officedocument"
              ".spreadsheetml.sheet"),
 }
+
+
+class Built(NamedTuple):
+    """A finished report, on its way to whoever asked for it: a browser,
+    a schedule, the list of reports."""
+    data: bytes
+    filename: str
+    fmt: str                          # "pdf" | "pptx"
+    title: str
+    # What the list says about it: who it is for, and which sections
+    # could not be made.
+    meta: Optional[Dict] = None
 
 
 @dataclass

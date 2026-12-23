@@ -19,6 +19,7 @@ from reportlab.platypus import (
 
 logger = logging.getLogger(__name__)
 
+from app.engines.imprint import named, pdf_info
 from app.engines.present import truncate as _fit
 
 from app.engines.pdf.theme import (
@@ -123,8 +124,9 @@ def build_pdf(
     config["domain"]     = domain
     config["theme_name"] = theme_name
 
-    report_title = config.get("title", "Data Analysis Report")
-    client_name  = config.get("client_name", "Client")
+    report_title = named(config, "title") or "Data Analysis Report"
+    client_name  = named(config, "client_name")
+    agency_name  = named(config, "agency_name")
     report_date  = datetime.now().strftime("%B %d, %Y")
 
     # ── KPI preview for cover ─────────────────────────────
@@ -182,7 +184,7 @@ def build_pdf(
     try:
         from app.ai import imagery
         cover_art = imagery.generate_cover(
-            title=config.get("title", "Data Analysis Report"),
+            title=report_title,
             domain=str(domain or ""))
     except Exception:
         logger.warning("cover artwork step failed — using the flat cover",
@@ -210,8 +212,9 @@ def build_pdf(
                              client_name=client_name,
                              report_date=report_date,
                              confidential=bool(config.get("confidential")),
-                             agency_name=config.get("agency_name")
-                             or "Analytiq", **kw)
+                             agency_name=agency_name,
+                             subtitle=named(config, "subtitle"),
+                             mark=named(config, "mark"), **kw)
 
     class _PageIndexDoc(BaseDocTemplate):
         """Records the page each section heading came to rest on.
@@ -429,6 +432,9 @@ def build_pdf(
         writer.add_page(pg)
     for pg in PdfReader(content_buf).pages:
         writer.add_page(pg)
+
+    writer.add_metadata(pdf_info(
+        report_title, agency_name or named(config, "prepared_by")))
 
     out = io.BytesIO()
     writer.write(out)

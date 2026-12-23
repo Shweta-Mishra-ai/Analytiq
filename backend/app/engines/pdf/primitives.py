@@ -7,25 +7,80 @@ emit raw flowables, so spacing and colour stay consistent across the
 report.
 """
 import logging
-
+import re
 
 from reportlab.lib.units import mm
 from reportlab.lib.colors import HexColor
 from reportlab.lib.enums import TA_CENTER, TA_RIGHT
 from reportlab.lib.styles import ParagraphStyle
 from reportlab.platypus import (
-    Paragraph, Spacer, Table, TableStyle,
+    Paragraph as _RLParagraph, Spacer, Table, TableStyle,
     HRFlowable, KeepTogether,
 )
 
 logger = logging.getLogger(__name__)
 
 from app.engines.pdf.theme import (
-    _c, FONT_BODY, FONT_BOLD, FONT_ITALIC,
+    _c, FONT_BODY, FONT_BOLD, FONT_ITALIC, in_serif,
 )
 
 # Shared with the health report builder so both describe the same columns.
 from app.engines.pdf_primitives import is_id_col, truncate_label  # noqa: F401
+from app.engines.present import printable
+
+
+# ══════════════════════════════════════════════════════════
+#  TEXT
+# ══════════════════════════════════════════════════════════
+
+# The markup the reports write themselves. Anything else in angle
+# brackets came out of somebody's file.
+_OURS = (r"</?[bi]>|<br/>|</font>"
+         r"|<font(?: (?:color|name|face)=\"[#\w-]+\"| size=\d{1,2})+>")
+_ENTITY = r"&(?:amp|lt|gt|quot|nbsp|#\d{1,7});"
+_MARKUP = re.compile("({}|{})".format(_OURS, _ENTITY))
+
+
+def _escape(text: str) -> str:
+    return (text.replace("&", "&amp;")
+                .replace("<", "&lt;").replace(">", "&gt;"))
+
+
+def _ours_only(text: str) -> str:
+    """`text` with our own markup left to work and the rest made literal."""
+    parts = _MARKUP.split(printable(text))
+    # split() on one group: what is between the matches, then the match.
+    return "".join(part if i % 2 else _escape(part)
+                   for i, part in enumerate(parts))
+
+
+class Paragraph(_RLParagraph):
+    """A paragraph whose text cannot stop the report or do anything else.
+
+    ReportLab reads text as markup, and the text here is made of column
+    names, cells, file names and what people typed into a form. A lab
+    result of "<LOD" vanished from the page, a cell holding "</b>" ended
+    the whole report with an error, and "<img src=…>" typed as a client's
+    name put a picture off this machine's own disk into the document.
+
+    Every report module takes this one instead of ReportLab's, so that a
+    line which forgets to escape a name costs nothing.
+    """
+
+    def __init__(self, text, style=None, *args, **kw):
+        # ReportLab makes a new one with no text when it splits a
+        # paragraph over two pages.
+        if not isinstance(text, str):
+            super().__init__(text, style, *args, **kw)
+            return
+        try:
+            super().__init__(_ours_only(text), style, *args, **kw)
+        except Exception:
+            # A value that is one of our own tags, and has no partner.
+            logger.info("printed a paragraph without its markup",
+                        exc_info=True)
+            super().__init__(_escape(re.sub(_OURS, "", printable(text))),
+                             style, *args, **kw)
 
 
 # ══════════════════════════════════════════════════════════
@@ -35,7 +90,7 @@ from app.engines.pdf_primitives import is_id_col, truncate_label  # noqa: F401
 def _sec_flowables(s: dict, T: dict, title: str, sub: str = "") -> list:
     """The section header as a list, for callers that need to keep it with
     the content beneath it."""
-    head = Paragraph(title, s["h2"])
+    head = Paragraph(in_serif(title), s["h2"])
     # Tagged so the document can record which page it landed on. Without
     # this the contents could only number the sections 1..n, which tells
     # the reader the order of a document they are already holding and not
@@ -59,7 +114,11 @@ def _kpi_row(story: list, s: dict, T: dict, kpis: list, CW: float):
     cw   = CW / cols
     vals = [Paragraph(
                 "<b>{}</b>".format(k.get("value", "")),
+                # Without a line height of its own a paragraph gets twelve
+                # points, and the row under it cut the feet off every
+                # figure.
                 ParagraphStyle("kv", fontName=FONT_BOLD, fontSize=18,
+                               leading=22,
                                textColor=HexColor(k.get("color", T["accent"])),
                                alignment=TA_CENTER))
             for k in kpis[:cols]]
@@ -369,6 +428,5 @@ def _clean(text: str) -> str:
     same way: ReportLab does not treat it as a line break, it treats it
     as a glyph it has no font for.
     """
-    s = str(text or "").replace("**", "").replace("\u2028", " ")
-    return (s.replace("&", "&amp;")
-             .replace("<", "&lt;").replace(">", "&gt;")).strip()
+    return _escape(str(text or "").replace("**", "")
+                   .replace("\u2028", " ")).strip()

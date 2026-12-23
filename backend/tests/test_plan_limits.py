@@ -22,139 +22,13 @@ import time
 from datetime import datetime, timedelta, timezone
 
 import pytest
-from fastapi.testclient import TestClient
+from customers import (  # noqa: F401  the fixtures by name
+    CSV, finished, kb, listed, model, plan_of, post, quick, quickly, refused,
+    run_schedules, scheduled, service, TABLE)
 
 from app.config import config
-from app.rag.vector_store import rag_store
-from app.services import (artifacts, jobs, plans, quota, report_jobs,
-                          schedules, sharing, usage)
-from app.services.blobstore import LocalBlobStore
+from app.services import (artifacts, jobs, plans, quota, schedules, sharing)
 from app.services.dataset_store import store as datasets
-from app.services.load_control import limiter
-from app.services.user_store import UserStore
-
-PASSWORD = "a-good-password-1"
-CSV = b"region,amount\nNorth,10\nSouth,20\nEast,30\nWest,40\n" * 10
-
-assert report_jobs, "importing it is what registers the kinds of job"
-
-
-# ══════════════════════════════════════════════════════════
-#  A deployment with customers
-# ══════════════════════════════════════════════════════════
-
-class Customer:
-    """One account, and what it may still do."""
-
-    def __init__(self, http, users, name):
-        self.http, self.users, self.name = http, users, name
-        token = http.post("/api/auth/login", json={
-            "username": name, "password": PASSWORD}).json()["token"]
-        self.headers = {"Authorization": "Bearer " + token}
-
-    def on(self, plan, **limits):
-        self.users.grant_plan(self.name, plan)
-        return self
-
-    def call(self, method, path, **kw):
-        return self.http.request(method, path, headers=self.headers, **kw)
-
-    def get(self, path):
-        return self.call("GET", path)
-
-    def post(self, path, body=None, **kw):
-        return self.call("POST", path, json=body, **kw)
-
-    def delete(self, path):
-        return self.call("DELETE", path)
-
-    def send(self, path, name, data):
-        return self.call("POST", path, files={"file": (name, data)})
-
-    def dataset(self, name="d.csv"):
-        r = self.send("/api/datasets/upload", name, CSV)
-        assert r.status_code == 200, r.text
-        return r.json()["meta"]["dataset_id"]
-
-    def used(self, event):
-        return quota.usage_store.used(self.name, event)
-
-    def report(self):
-        """One already made, without the seconds it takes to make it."""
-        return artifacts.store.put(self.name, "ds1", "report", "pdf",
-                                   b"%PDF-1.4 x", "r.pdf",
-                                   "Numbers").artifact_id
-
-
-@pytest.fixture()
-def service(monkeypatch, tmp_path):
-    monkeypatch.setattr(config, "app_admin_key", "operator-key",
-                        raising=False)
-    monkeypatch.setattr(config, "signup_enabled", True, raising=False)
-
-    import app.api.accounts as accounts_api
-    import app.api.admin as admin_api
-    import app.api.billing as billing_api
-    import app.main as main
-    import app.services.auth as auth
-    import app.services.user_store as us
-    users = UserStore(str(tmp_path / "users.json"))
-    for module in (us, accounts_api, admin_api, billing_api, auth, main):
-        monkeypatch.setattr(module, "user_store", users, raising=False)
-
-    monkeypatch.setattr(quota, "usage_store",
-                        usage.UsageStore(str(tmp_path / "usage.json")))
-    monkeypatch.setattr(artifacts.store, "blobs",
-                        LocalBlobStore(str(tmp_path / "artifacts")))
-    monkeypatch.setattr(artifacts.store, "_known", {})
-    monkeypatch.setattr(datasets, "base_dir", str(tmp_path / "datasets"))
-    monkeypatch.setattr(rag_store, "base_dir", str(tmp_path / "rag"))
-    monkeypatch.setattr(jobs.store, "base_dir", str(tmp_path / "jobs"))
-    monkeypatch.setattr(schedules.store, "base_dir",
-                        str(tmp_path / "schedules"))
-    monkeypatch.setattr(jobs, "_HANDLERS", dict(jobs._HANDLERS))
-    for name in ("SMTP_HOST", "SMTP_PORT", "SMTP_USER", "SMTP_FROM",
-                 "SMTP_STARTTLS", "PUBLIC_BASE_URL"):
-        monkeypatch.delenv(name, raising=False)
-    http = TestClient(main.app, raise_server_exceptions=False)
-
-    def customer(name="amy", plan="free"):
-        users.create(name, PASSWORD, email=name + "@example.com",
-                     plan="free")
-        return Customer(http, users, name).on(plan)
-
-    yield customer
-    # Whatever was started has to be over before the stores go back.
-    _until(lambda: not quota.usage_store._held)
-
-
-@pytest.fixture()
-def plan_of(monkeypatch):
-    """A plan of our own making, so that a test can say "two" and not
-    depend on what is on sale this month."""
-    def make(**limits):
-        base = {name: None for name in plans.CEILINGS}
-        monkeypatch.setitem(plans.PLANS, "solo", plans.Plan(
-            key="solo", label="Solo", price_inr_month=1,
-            branding=False, **{**base, **limits}))
-    return make
-
-
-def _until(ready, seconds=20):
-    deadline = time.time() + seconds
-    while time.time() < deadline:
-        if ready():
-            return True
-        time.sleep(0.02)
-    return False
-
-
-def _refused(response, limit):
-    assert response.status_code == 402, response.text
-    detail = response.json()["detail"]
-    assert detail["limit"] == limit, detail
-    assert detail["upgrade"]
-    return detail
 
 
 # ══════════════════════════════════════════════════════════
@@ -238,7 +112,7 @@ def test_a_file_too_large_for_the_plan_is_refused_by_size(service, plan_of):
     plan_of(max_upload_mb=1)
     amy = service(plan="solo")
     big = b"a,b\n" + b"1,2\n" * 300_000
-    detail = _refused(amy.send("/api/datasets/upload", "big.csv", big),
+    detail = refused(amy.send("/api/datasets/upload", "big.csv", big),
                       "max_upload_mb")
     assert "1.1 MB" in detail["error"] and "up to 1 MB" in detail["error"]
     assert amy.send("/api/datasets/extract-from-image", "p.png",
@@ -299,11 +173,11 @@ def test_a_table_longer_than_the_plan_analyses_is_refused(service, plan_of,
                                                           model):
     plan_of(rows_per_dataset=2)
     amy = service(plan="solo")
-    detail = _refused(amy.send("/api/datasets/upload", "d.csv", CSV),
+    detail = refused(amy.send("/api/datasets/upload", "d.csv", CSV),
                       "rows_per_dataset")
     assert "has 49 rows" in detail["error"] and "up to 2 " in detail["error"]
     # Whichever way it arrived.
-    _refused(amy.send("/api/datasets/extract-from-image", "p.png", _png()),
+    refused(amy.send("/api/datasets/extract-from-image", "p.png", _png()),
              "rows_per_dataset")
     assert datasets.list_meta(amy.name) == []
 
@@ -315,7 +189,7 @@ def test_a_full_plan_is_said_before_the_file_is_read(service, plan_of,
     amy.dataset()
     monkeypatch.setattr("app.api.datasets.load_file",
                         lambda *a, **k: pytest.fail("read it anyway"))
-    _refused(amy.send("/api/datasets/upload", "2.csv", CSV), "datasets")
+    refused(amy.send("/api/datasets/upload", "2.csv", CSV), "datasets")
 
 
 # ══════════════════════════════════════════════════════════
@@ -357,7 +231,7 @@ def test_a_database_is_asked_for_what_the_plan_can_hold(service, plan_of,
     assert warehouse == [100, 10]
 
     # No room left, and the customer's database is not troubled for it.
-    _refused(amy.post("/api/datasets/warehouse/import", ask), "datasets")
+    refused(amy.post("/api/datasets/warehouse/import", ask), "datasets")
     assert warehouse == [100, 10]
 
 
@@ -365,8 +239,6 @@ def test_a_database_is_asked_for_what_the_plan_can_hold(service, plan_of,
 #  What a model is asked to read
 # ══════════════════════════════════════════════════════════
 
-TABLE = ('{"found": true, "columns": ["region", "amount"], '
-         '"rows": [["North", 10], ["South", 20], ["East", 30]]}')
 
 
 def _png(colour="white"):
@@ -374,41 +246,6 @@ def _png(colour="white"):
     buf = io.BytesIO()
     Image.new("RGB", (8, 8), colour).save(buf, format="PNG")
     return buf.getvalue()
-
-
-@pytest.fixture()
-def model(monkeypatch):
-    """A model that can see, answering whatever the test last said."""
-    from app.ai import multimodal, routing
-
-    class Model:
-        answer, asked = TABLE, 0
-
-        def look(self, *a, **k):
-            self.asked += 1
-            if isinstance(self.answer, Exception):
-                raise self.answer
-            return self.answer
-
-        # The chat client's name for it.
-        def chat(self, messages, system):
-            return self.look()
-
-        def chat_task(self, **k):
-            try:
-                return self.look()
-            except Exception:
-                return None
-
-    it = Model()
-    monkeypatch.setattr(multimodal, "describe_image", it.look)
-    monkeypatch.setattr(multimodal, "understand_video", it.look)
-    # It reads. Building the search index is somebody else's job.
-    monkeypatch.setattr(routing, "resolve_models", lambda task: (
-        [] if "embed" in task else ["one"]))
-    monkeypatch.setattr("app.api.chat.get_client", lambda *a: it)
-    monkeypatch.setattr("app.ai.llm_client.get_client", lambda *a: it)
-    return it
 
 
 def test_a_photo_costs_one_request_once_it_has_been_read(service, model):
@@ -440,7 +277,7 @@ def test_a_photo_there_is_no_room_for_is_not_read_first(service, plan_of,
     plan_of(datasets=1)
     amy = service(plan="solo")
     amy.dataset()
-    _refused(amy.send("/api/datasets/extract-from-image", "p.png", _png()),
+    refused(amy.send("/api/datasets/extract-from-image", "p.png", _png()),
              "datasets")
     assert model.asked == 0 and amy.used("ai_requests") == 0
 
@@ -469,7 +306,7 @@ def test_a_video_has_one_price_however_many_stills_it_takes(
     assert video().status_code == 422
     assert amy.used("ai_requests") == 2 * quota.AI_PER_VIDEO
 
-    detail = _refused(video(), "ai_requests_per_month")
+    detail = refused(video(), "ai_requests_per_month")
     assert "takes 5 AI requests, and you have 1 of 11 left" in detail["error"]
 
 
@@ -518,17 +355,6 @@ def _scan(pages):
     return buf.getvalue()
 
 
-@pytest.fixture()
-def kb(service, plan_of):
-    def make(**limits):
-        plan_of(**limits)
-        amy = service(plan="solo")
-        r = amy.post("/api/rag/kb", {"name": "Contracts"})
-        assert r.status_code == 200, r.text
-        return amy, "/api/rag/kb/" + r.json()["kb_id"]
-    return make
-
-
 def test_scanned_pages_are_all_read_or_none_are(kb, model):
     amy, base = kb(ai_requests_per_month=5)
     model.answer = "Clause 4. Payment within thirty days of the invoice."
@@ -537,7 +363,7 @@ def test_scanned_pages_are_all_read_or_none_are(kb, model):
     assert amy.used("ai_requests") == 3
 
     asked = model.asked
-    detail = _refused(amy.send(base + "/files", "b.pdf", _scan(3)),
+    detail = refused(amy.send(base + "/files", "b.pdf", _scan(3)),
                       "ai_requests_per_month")
     assert "Reading the 3 scanned pages in b.pdf" in detail["error"]
     assert model.asked == asked and amy.used("ai_requests") == 3
@@ -618,41 +444,13 @@ def test_the_report_in_the_pdf_is_the_one_that_was_read(kb, model):
     assert model.asked == asked and amy.used("reports") == 1
 
     # Without a text there is one to write, and none left to write it on.
-    _refused(amy.post(base + "/report/pdf", {"title": "T"}),
+    refused(amy.post(base + "/report/pdf", {"title": "T"}),
              "reports_per_month")
 
 
 # ══════════════════════════════════════════════════════════
 #  Reports made in the background
 # ══════════════════════════════════════════════════════════
-
-@pytest.fixture()
-def quick():
-    """A kind of report that takes no time, and fails when told to."""
-    class Quick:
-        fails, made = None, 0
-
-        def __call__(self, job):
-            if self.fails:
-                raise self.fails
-            self.made += 1
-            return b"%PDF-1.4 q", "q.pdf", "pdf", "Quick numbers"
-
-    it = Quick()
-    return it
-
-
-@pytest.fixture()
-def quickly(service, quick):
-    jobs.register("quick", quick)
-    return service
-
-
-def _finished(owner, n=1):
-    assert _until(lambda: len([j for j in jobs.store.list(owner)
-                               if j.terminal]) >= n), "never finished"
-    assert _until(lambda: not quota.usage_store.held(owner, "reports"))
-
 
 def test_a_background_report_is_a_report(quickly, quick, plan_of):
     plan_of(reports_per_month=1)
@@ -661,14 +459,14 @@ def test_a_background_report_is_a_report(quickly, quick, plan_of):
 
     quick.fails = RuntimeError("no")
     assert amy.post("/api/jobs", ask).status_code == 200
-    _finished(amy.name, 1)
+    finished(amy.name, 1)
     assert amy.used("reports") == 0
 
     quick.fails = None
     assert amy.post("/api/jobs", ask).status_code == 200
-    _finished(amy.name, 2)
+    finished(amy.name, 2)
     assert amy.used("reports") == 1
-    _refused(amy.post("/api/jobs", ask), "reports_per_month")
+    refused(amy.post("/api/jobs", ask), "reports_per_month")
 
 
 def test_asking_for_a_background_report_does_not_wait_for_a_slot(quickly):
@@ -687,7 +485,7 @@ def test_asking_for_a_background_report_does_not_wait_for_a_slot(quickly):
     finally:
         for _ in range(DEFAULT_CONCURRENCY):
             heavy.__exit__(None, None, None)
-    _finished(amy.name)
+    finished(amy.name)
 
 
 def test_a_request_cannot_pass_itself_off_as_a_scheduled_run(quickly):
@@ -699,7 +497,7 @@ def test_a_request_cannot_pass_itself_off_as_a_scheduled_run(quickly):
                          recipients=["cfo@client.com"])
     amy.post("/api/jobs", {"dataset_id": ds, "kind": "quick", "params": {
         "_schedule_id": s.schedule_id, "title": "Mine"}})
-    _finished(amy.name)
+    finished(amy.name)
     assert jobs.store.list(amy.name)[0].params == {"title": "Mine"}
     assert schedules.store.get(amy.name, s.schedule_id).last_status == ""
 
@@ -708,25 +506,10 @@ def test_a_request_cannot_pass_itself_off_as_a_scheduled_run(quickly):
 #  Schedules
 # ══════════════════════════════════════════════════════════
 
-def _schedule(who, ds, **about):
-    """One that owes its next report: the week it was set up in is over."""
-    r = who.post("/api/schedules", {
-        "dataset_id": ds, "kind": "quick", "cadence": "weekly", "hour": 0,
-        **about})
-    if r.status_code == 200:
-        schedules.store.edit(who.name, r.json()["schedule_id"],
-                             last_period="")
-    return r
-
-
-def _listed(who):
-    return who.get("/api/schedules").json()["schedules"]
-
-
 def test_a_plan_without_schedules_has_none(quickly):
     amy = quickly()
     ds = amy.dataset()
-    detail = _refused(_schedule(amy, ds), "scheduled_reports")
+    detail = refused(scheduled(amy, ds), "scheduled_reports")
     assert "does not include scheduled reports" in detail["error"]
 
 
@@ -734,10 +517,10 @@ def test_the_last_schedule_is_the_last(quickly, plan_of):
     plan_of(scheduled_reports=2)
     amy = quickly(plan="solo")
     ds = amy.dataset()
-    ids = [_schedule(amy, ds).json()["schedule_id"] for _ in range(2)]
-    _refused(_schedule(amy, ds), "scheduled_reports")
+    ids = [scheduled(amy, ds).json()["schedule_id"] for _ in range(2)]
+    refused(scheduled(amy, ds), "scheduled_reports")
     amy.delete("/api/schedules/" + ids[0])
-    assert _schedule(amy, ds).status_code == 200
+    assert scheduled(amy, ds).status_code == 200
 
 
 def test_a_smaller_plan_pauses_schedules_and_a_larger_one_resumes_them(
@@ -745,23 +528,23 @@ def test_a_smaller_plan_pauses_schedules_and_a_larger_one_resumes_them(
     plan_of(scheduled_reports=3)
     amy = quickly(plan="solo")
     ds = amy.dataset()
-    ids = [_schedule(amy, ds).json()["schedule_id"] for _ in range(3)]
+    ids = [scheduled(amy, ds).json()["schedule_id"] for _ in range(3)]
 
     plan_of(scheduled_reports=1)
-    said = {s["schedule_id"]: s for s in _listed(amy)}
+    said = {s["schedule_id"]: s for s in listed(amy)}
     assert said[ids[0]]["paused"] == "" and said[ids[0]]["next_run_at"] > 0
     for later in ids[1:]:
         assert "allows 1 scheduled reports at a time" \
             in said[later]["paused"]
         assert said[later]["next_run_at"] == 0
     assert schedules.run_due() == 1
-    _finished(amy.name)
+    finished(amy.name)
     assert schedules.store.get(amy.name, ids[0]).last_status == "ready"
 
     plan_of(scheduled_reports=3)
     assert schedules.run_due() == 2, "the plan has room and they do not run"
-    _finished(amy.name, 3)
-    assert not any(s["paused"] for s in _listed(amy))
+    finished(amy.name, 3)
+    assert not any(s["paused"] for s in listed(amy))
 
 
 def test_a_schedule_waits_out_a_spent_month_and_then_runs(quickly, quick,
@@ -769,12 +552,12 @@ def test_a_schedule_waits_out_a_spent_month_and_then_runs(quickly, quick,
     plan_of(reports_per_month=1)
     amy = quickly(plan="solo")
     ds = amy.dataset()
-    _schedule(amy, ds)
+    scheduled(amy, ds)
     quota.usage_store.record(amy.name, "reports")
 
     for _ in range(3):
         assert schedules.run_due() == 0
-    only = _listed(amy)[0]
+    only = listed(amy)[0]
     assert "used 1" in only["paused"] and only["next_run_at"] == 0
     assert jobs.store.list(amy.name) == []
 
@@ -782,7 +565,7 @@ def test_a_schedule_waits_out_a_spent_month_and_then_runs(quickly, quick,
     # report this afternoon.
     plan_of(reports_per_month=5)
     assert schedules.run_due() == 1
-    _finished(amy.name)
+    finished(amy.name)
 
 
 def test_the_last_report_of_the_month_goes_to_one_schedule(quickly, plan_of):
@@ -791,9 +574,9 @@ def test_the_last_report_of_the_month_goes_to_one_schedule(quickly, plan_of):
     plan_of(reports_per_month=1)
     amy = quickly(plan="solo")
     ds = amy.dataset()
-    _schedule(amy, ds), _schedule(amy, ds)
+    scheduled(amy, ds), scheduled(amy, ds)
     assert schedules.run_due() == 1
-    _finished(amy.name)
+    finished(amy.name)
     waiting = [s for s in schedules.store.list(amy.name)
                if not s.last_period]
     assert len(waiting) == 1 and "used" in waiting[0].last_status
@@ -803,7 +586,7 @@ def test_seven_in_the_morning_is_the_customers_seven(quickly):
     """Said by a browser in India the way browsers there say it."""
     amy = quickly(plan="solo")
     ds = amy.dataset()
-    r = _schedule(amy, ds, cadence="daily", hour=7, timezone="Asia/Calcutta")
+    r = scheduled(amy, ds, cadence="daily", hour=7, timezone="Asia/Calcutta")
     assert r.status_code == 200, r.text
     s = schedules.store.get(amy.name, r.json()["schedule_id"])
 
@@ -815,7 +598,7 @@ def test_seven_in_the_morning_is_the_customers_seven(quickly):
     assert schedules.next_run(s, at(2, 0)).astimezone(timezone.utc) \
         == at(1, 30) + timedelta(days=1)
 
-    assert _schedule(amy, ds, timezone="Mars/Olympus").status_code == 422
+    assert scheduled(amy, ds, timezone="Mars/Olympus").status_code == 422
 
 
 @pytest.mark.parametrize("cadence, waits_until", [
@@ -871,21 +654,21 @@ def test_a_schedule_that_could_never_work_is_refused_now(quickly, wrong):
     """And not by a report that fails to arrive every Monday."""
     amy = quickly(plan="solo")
     ds = amy.dataset()
-    assert _schedule(amy, ds, **wrong).status_code == 422
-    assert _listed(amy) == []
+    assert scheduled(amy, ds, **wrong).status_code == 422
+    assert listed(amy) == []
 
 
 def test_a_failed_run_is_tried_once_more_and_then_said(quickly, quick):
     amy = quickly(plan="solo")
-    _schedule(amy, amy.dataset())
+    scheduled(amy, amy.dataset())
     quick.fails = RuntimeError("the numbers would not add up")
 
     assert schedules.run_due() == 1
-    _finished(amy.name, 1)
-    assert "trying once more" in _listed(amy)[0]["last_status"]
+    finished(amy.name, 1)
+    assert "trying once more" in listed(amy)[0]["last_status"]
     assert schedules.run_due() == 1
-    _finished(amy.name, 2)
-    assert _listed(amy)[0]["last_status"] \
+    finished(amy.name, 2)
+    assert listed(amy)[0]["last_status"] \
         == "failed: the numbers would not add up"
     assert schedules.run_due() == 0, "it would now fail every five minutes"
     assert amy.used("reports") == 0
@@ -894,7 +677,7 @@ def test_a_failed_run_is_tried_once_more_and_then_said(quickly, quick):
 def test_a_restart_does_not_cost_a_customer_their_week(quickly, quick,
                                                        monkeypatch):
     amy = quickly(plan="solo")
-    _schedule(amy, amy.dataset())
+    scheduled(amy, amy.dataset())
     monkeypatch.setattr(jobs._pool, "submit", lambda *a: None)
     assert schedules.run_due() == 1
     quota.usage_store._held.clear()             # memory does not survive
@@ -908,7 +691,7 @@ def test_a_restart_does_not_cost_a_customer_their_week(quickly, quick,
     monkeypatch.setattr(jobs, "BOOT_ID", "the-one-after")
     assert jobs.reap_all() == 1
     assert schedules.run_due() == 0
-    assert "without finishing" in _listed(amy)[0]["last_status"]
+    assert "without finishing" in listed(amy)[0]["last_status"]
 
 
 def test_a_schedule_removed_while_it_runs_stays_removed(quickly, quick):
@@ -923,41 +706,41 @@ def test_a_schedule_removed_while_it_runs_stays_removed(quickly, quick):
         return quick(job)
     jobs.register("quick", slow)
 
-    made = _schedule(amy, ds).json()["schedule_id"]
+    made = scheduled(amy, ds).json()["schedule_id"]
     assert schedules.run_due() == 1
     assert began.wait(10)
     amy.delete("/api/schedules/" + made)
     go.set()
-    _finished(amy.name)
-    assert _listed(amy) == []
+    finished(amy.name)
+    assert listed(amy) == []
 
 
 def test_nor_does_the_email_going_out_bring_it_back(quickly, monkeypatch):
     amy = quickly(plan="solo")
-    _schedule(amy, amy.dataset(), recipients=["cfo@client.com"])
+    scheduled(amy, amy.dataset(), recipients=["cfo@client.com"])
 
     def send(s, artifact_id):
         amy.delete("/api/schedules/" + s.schedule_id)
         return "sent to cfo@client.com"
     monkeypatch.setattr(schedules, "_send_email", send)
     assert schedules.run_due() == 1
-    _finished(amy.name)
-    assert _listed(amy) == []
+    finished(amy.name)
+    assert listed(amy) == []
 
 
 def test_two_ticks_at_once_make_one_report(quickly):
     amy = quickly(plan="solo")
-    _schedule(amy, amy.dataset())
+    scheduled(amy, amy.dataset())
     stale = schedules.store.list(amy.name)[0]
     assert schedules._start(stale, None) is True
     assert schedules._start(stale, None) is False
-    _finished(amy.name)
+    finished(amy.name)
     assert len(jobs.store.list(amy.name)) == 1
 
 
 def test_one_accounts_trouble_is_not_the_next_ones(quickly, monkeypatch):
     amy, bob = quickly("amy", "solo"), quickly("bob", "solo")
-    _schedule(amy, amy.dataset()), _schedule(bob, bob.dataset())
+    scheduled(amy, amy.dataset()), scheduled(bob, bob.dataset())
     real = quota.plan_for
 
     def plan_for(owner):
@@ -966,7 +749,7 @@ def test_one_accounts_trouble_is_not_the_next_ones(quickly, monkeypatch):
         return real(owner)
     monkeypatch.setattr(quota, "plan_for", plan_for)
     assert schedules.run_due() == 1
-    _finished("bob")
+    finished("bob")
 
 
 def test_removing_a_dataset_removes_its_schedules(quickly, plan_of):
@@ -974,71 +757,21 @@ def test_removing_a_dataset_removes_its_schedules(quickly, plan_of):
     plan_of(scheduled_reports=2)
     amy = quickly(plan="solo")
     gone, kept = amy.dataset("a.csv"), amy.dataset("b.csv")
-    _schedule(amy, gone), _schedule(amy, kept)
+    scheduled(amy, gone), scheduled(amy, kept)
     r = amy.delete("/api/datasets/" + gone)
     assert r.json()["schedules_removed"] == 1
-    assert [s["dataset_id"] for s in _listed(amy)] == [kept]
+    assert [s["dataset_id"] for s in listed(amy)] == [kept]
 
 
 # ══════════════════════════════════════════════════════════
 #  Email
 # ══════════════════════════════════════════════════════════
 
-class Post:
-    """A mail server that remembers."""
-
-    def __init__(self):
-        self.sent, self.refuses, self.opened = [], {}, []
-
-    def door(self, kind):
-        post = self
-
-        class Door:
-            def __init__(self, host, port, timeout):
-                post.opened.append((kind, port))
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *a):
-                return False
-
-            def starttls(self):
-                post.opened.append("starttls")
-
-            def login(self, user, password):
-                pass
-
-            def send_message(self, msg):
-                post.sent.append(msg)
-                return post.refuses
-        return Door
-
-
-@pytest.fixture()
-def post(quickly, monkeypatch):
-    import smtplib
-    it = Post()
-    monkeypatch.setattr(smtplib, "SMTP", it.door("plain"))
-    monkeypatch.setattr(smtplib, "SMTP_SSL", it.door("encrypted"))
-    monkeypatch.setenv("SMTP_HOST", "mail.example.com")
-    monkeypatch.setenv("SMTP_USER", "reports@example.com")
-    monkeypatch.setenv("PUBLIC_BASE_URL", "https://app.example.com")
-    return it
-
-
-def _run(who):
-    before = len(jobs.store.list(who.name))
-    assert schedules.run_due() == 1
-    _finished(who.name, before + 1)
-    return _listed(who)[0]["last_status"]
-
-
 def test_a_scheduled_report_arrives_and_opens(quickly, post):
     amy = quickly(plan="solo")
-    _schedule(amy, amy.dataset(), recipients=["cfo@client.com"])
+    scheduled(amy, amy.dataset(), recipients=["cfo@client.com"])
     assert amy.get("/api/schedules").json()["cannot_email"] == ""
-    assert _run(amy) == "sent to cfo@client.com"
+    assert run_schedules(amy) == "sent to cfo@client.com"
 
     msg, = post.sent
     assert msg["From"] == "reports@example.com"
@@ -1054,36 +787,36 @@ def test_no_link_is_made_for_an_email_that_is_not_sent(quickly, post,
                                                        monkeypatch):
     monkeypatch.delenv("SMTP_HOST")
     amy = quickly(plan="solo")
-    _schedule(amy, amy.dataset(), recipients=["cfo@client.com"])
+    scheduled(amy, amy.dataset(), recipients=["cfo@client.com"])
     # Said before anybody waits for one.
     assert "no email configured" \
         in amy.get("/api/schedules").json()["cannot_email"]
-    assert "no email configured" in _run(amy)
+    assert "no email configured" in run_schedules(amy)
     assert sharing.live_count(amy.name) == 0
 
 
 def test_an_email_never_links_to_nowhere(quickly, post, monkeypatch):
     monkeypatch.delenv("PUBLIC_BASE_URL")
     amy = quickly(plan="solo")
-    _schedule(amy, amy.dataset(), recipients=["cfo@client.com"])
-    assert "address" in _run(amy)
+    scheduled(amy, amy.dataset(), recipients=["cfo@client.com"])
+    assert "address" in run_schedules(amy)
     assert post.sent == [] and sharing.live_count(amy.name) == 0
 
 
 def test_an_address_the_mail_server_refuses_is_named(quickly, post):
     post.refuses = {"old@client.com": (550, b"no such user")}
     amy = quickly(plan="solo")
-    _schedule(amy, amy.dataset(),
+    scheduled(amy, amy.dataset(),
               recipients=["cfo@client.com", "old@client.com"])
-    assert _run(amy) == ("sent to cfo@client.com; the mail server would not "
+    assert run_schedules(amy) == ("sent to cfo@client.com; the mail server would not "
                          "take old@client.com")
 
 
 def test_port_465_is_encrypted_from_the_start(quickly, post, monkeypatch):
     monkeypatch.setenv("SMTP_PORT", "465")
     amy = quickly(plan="solo")
-    _schedule(amy, amy.dataset(), recipients=["cfo@client.com"])
-    _run(amy)
+    scheduled(amy, amy.dataset(), recipients=["cfo@client.com"])
+    run_schedules(amy)
     assert post.opened == [("encrypted", 465)]
 
 
@@ -1101,7 +834,7 @@ def test_share_links_are_counted_while_they_open_something(service, plan_of,
 
     assert share(first).status_code == 200
     assert share(second).status_code == 200
-    detail = _refused(share(second), "share_links")
+    detail = refused(share(second), "share_links")
     assert "allows 2 working share links" in detail["error"]
     assert amy.get("/api/account").json()["remaining"]["share_links"] == 0
 
@@ -1120,8 +853,8 @@ def test_links_sent_by_hand_do_not_stop_a_scheduled_report(quickly, post,
     plan_of(share_links=1)
     amy = quickly(plan="solo")
     amy.post(f"/api/artifacts/{amy.report()}/share", {})
-    _schedule(amy, amy.dataset(), recipients=["cfo@client.com"])
-    assert _run(amy) == "sent to cfo@client.com"
+    scheduled(amy, amy.dataset(), recipients=["cfo@client.com"])
+    assert run_schedules(amy) == "sent to cfo@client.com"
 
 
 def test_counting_links_does_not_open_every_report_every_time(service):
@@ -1149,6 +882,6 @@ def test_a_copy_nobody_signs_up_to_has_no_limits(service, monkeypatch):
     ds = amy.dataset()
     for i in range(plans.PLANS["free"].datasets + 1):
         amy.dataset(f"{i}.csv")
-    assert _schedule(amy, ds, kind="report").status_code == 200
+    assert scheduled(amy, ds, kind="report").status_code == 200
     remaining = amy.get("/api/account").json()["remaining"]
     assert set(remaining.values()) == {None}

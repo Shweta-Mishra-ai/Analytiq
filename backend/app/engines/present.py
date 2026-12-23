@@ -193,6 +193,16 @@ def pct(val: Any, decimals: int = 1) -> str:
     return f"{x:,.{decimals}f}%"
 
 
+_CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
+
+def printable(text: Any) -> str:
+    """Without the control characters an old export leaves in a cell. A
+    page prints them as boxes, a slide as "_x000B_", and a workbook
+    refuses to be written at all."""
+    return _CONTROL.sub("", str(text))
+
+
 def truncate(text: Any, limit: int, ellipsis: str = "…") -> str:
     """Shorten to fit, on a word boundary.
 

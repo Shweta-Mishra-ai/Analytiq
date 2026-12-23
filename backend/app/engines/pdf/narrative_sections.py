@@ -14,7 +14,7 @@ from reportlab.lib.colors import white
 from reportlab.lib.enums import TA_CENTER
 from reportlab.lib.styles import ParagraphStyle
 from reportlab.platypus import (
-    Paragraph, Spacer, Table, TableStyle,
+    Spacer, Table, TableStyle,
     KeepTogether,
 )
 
@@ -26,7 +26,7 @@ from app.engines.pdf.theme import (
 from app.engines.pdf.primitives import (
     _sec, _sec_flowables, _kpi_row, _narrative_box, _gtable, _insight_card,
     _clean, _exhibit, _exhibit_source, KeepWholeIfItFits,
-    _insight_card_flowables,
+    _insight_card_flowables, Paragraph,
 )
 from app.engines.industry_benchmarks import REPLACEMENT_COST_RANGE
 from app.engines.present import (label as _PL, num as _PN,

@@ -17,10 +17,10 @@ import logging
 
 import pandas as pd
 from reportlab.lib.units import mm
-from reportlab.platypus import Paragraph, Spacer
+from reportlab.platypus import Spacer
 
 from app.engines.present import label as _PL, truncate as _fit
-from app.engines.pdf.primitives import _gtable, _sec
+from app.engines.pdf.primitives import Paragraph, _gtable, _sec
 
 logger = logging.getLogger(__name__)
 

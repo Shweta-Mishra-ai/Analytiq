@@ -83,6 +83,10 @@ def safe_for_export(df: pd.DataFrame) -> tuple[pd.DataFrame, int]:
     changed = 0
     for col in out.columns:
         series = out[col]
+        if isinstance(series.dtype, pd.CategoricalDtype):
+            # A cell cannot be changed to something that is not one of
+            # its categories, and a formula made inert is not.
+            series = series.astype(object)
         # Not `dtype != object`: this project stores text columns with
         # pandas' StringDtype, so an object-only check skipped every
         # column it was written to protect and reported zero changes on
@@ -103,6 +107,26 @@ def safe_for_export(df: pd.DataFrame) -> tuple[pd.DataFrame, int]:
         logger.info("export: neutralised %d cell(s) that a spreadsheet "
                     "would have run as a formula", changed)
     return out, changed
+
+
+def without_time_zones(df: pd.DataFrame) -> pd.DataFrame:
+    """A copy a workbook can hold.
+
+    A date in Excel has no time zone, and a frame with one in it is
+    refused altogether: every table imported from a database that keeps
+    them answered the Excel button with a server error. The clock reading
+    stays what it was where the data came from.
+    """
+    out = df.copy()
+    for col in out.columns:
+        series = out[col]
+        if isinstance(series.dtype, pd.DatetimeTZDtype):
+            out[col] = series.dt.tz_localize(None)
+        elif pd.api.types.is_object_dtype(series):
+            out[col] = series.map(
+                lambda v: str(v) if getattr(v, "tzinfo", None) is not None
+                else v)
+    return out
 
 
 def safe_columns(columns) -> list:

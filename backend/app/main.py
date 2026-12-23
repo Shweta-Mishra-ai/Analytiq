@@ -142,6 +142,11 @@ if origins:
         allow_credentials=False,
         allow_methods=["*"],
         allow_headers=["*"],
+        # What a page on another address may read off an answer. Without
+        # this a browser hides them: a report would arrive without its
+        # name, and without saying which sections could not be made.
+        expose_headers=["Content-Disposition", "X-Skipped-Sections",
+                        "X-Request-ID", "Retry-After"],
     )
 app.add_middleware(AuthMiddleware)
 

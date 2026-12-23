@@ -99,6 +99,7 @@ class GovernanceRecord:
     rows: int = 0
     columns: int = 0
     retention_days: Optional[int] = None
+    retention: str = ""               # "Until 4 May 2026"
     retention_note: str = ""
     dictionary: List[ColumnRecord] = field(default_factory=list)
     direct_identifiers: List[str] = field(default_factory=list)
@@ -275,8 +276,14 @@ def _join(cols) -> str:
 def build_governance(df: pd.DataFrame, meta=None,
                      cleaning_summary=None,
                      target: Optional[str] = None,
-                     retention_days: Optional[int] = None) -> GovernanceRecord:
-    """The whole governance record for one dataset."""
+                     retention_days: Optional[int] = None,
+                     retention: str = "",
+                     retention_note: str = "") -> GovernanceRecord:
+    """The whole governance record for one dataset.
+
+    How long the data is kept is for the caller to say: in days, and in
+    words where a number of days is not the whole of it.
+    """
     record = GovernanceRecord(rows=len(df), columns=df.shape[1])
 
     if meta is not None:
@@ -317,10 +324,11 @@ def build_governance(df: pd.DataFrame, meta=None,
 
     if retention_days:
         record.retention_days = int(retention_days)
-        record.retention_note = (
-            "This dataset and everything derived from it are deleted "
-            "automatically {} days after upload. Nothing is retained beyond "
-            "that without a new upload.".format(int(retention_days)))
+        retention = retention or "{} days".format(int(retention_days))
+        retention_note = retention_note or (
+            "This dataset is deleted automatically {} days after it was "
+            "uploaded.".format(int(retention_days)))
+    record.retention, record.retention_note = retention, retention_note
 
     record.obligations = _obligations(record)
     return record

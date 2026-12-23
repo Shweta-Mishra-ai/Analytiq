@@ -139,6 +139,7 @@ def signup(req: SignupRequest):
 def account(request: Request, owner: str = Depends(current_owner)):
     """Who this token belongs to, and what their plan allows."""
     from app.services.quota import accepts, allowance
+    from app.services.retention import days_for
 
     user = user_store.get(owner)
     quota = allowance(owner)
@@ -158,6 +159,9 @@ def account(request: Request, owner: str = Depends(current_owner)):
         "used": quota.used,
         "remaining": quota.remaining,
         "accepts": accepts(owner),
+        # How long data is kept after it arrives. 0 is until it is
+        # deleted by hand.
+        "data_days": days_for(owner),
         "metered": bool(config.is_metered),
     }
 

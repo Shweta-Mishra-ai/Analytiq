@@ -467,6 +467,39 @@ def _sender(base: str) -> str:
             or "reports@{}".format(urlsplit(base).hostname or "localhost"))
 
 
+def _signed_by(s: Schedule) -> str:
+    """Whose report it is, in their own words, or ""."""
+    from app.engines.imprint import named
+    return named(s.params, "agency_name") or named(s.params, "prepared_by")
+
+
+def _from(s: Schedule, sender: str):
+    """Who an email about this schedule's report is from.
+
+    The address is this server's, because a mail server takes nothing
+    else from it. The name beside it is the customer's: the reader is
+    their client, and has never heard of whoever runs this.
+    """
+    from email.headerregistry import Address
+    from email.utils import parseaddr
+
+    from app.services.quota import mark_for
+
+    ours, address = parseaddr(sender)
+    name = _signed_by(s)
+    if not name and not (config.is_metered and not mark_for(s.owner)):
+        # Nobody was named. Whoever runs this for themselves chose the
+        # name in SMTP_FROM; on a plan sold as carrying no name of ours,
+        # there is none.
+        name = ours
+    try:
+        return Address(display_name=name, addr_spec=address)
+    except ValueError:
+        logger.warning("SMTP_FROM is not an address this server can put a "
+                       "name to: %r", sender)
+        return sender
+
+
 def _send_email(s: Schedule, artifact_id: str) -> str:
     missing = cannot_email()
     if missing:
@@ -481,6 +514,8 @@ def _send_email(s: Schedule, artifact_id: str) -> str:
 
     # A link only when there is an email to put it in. One used to be
     # made for every scheduled report, sent or not.
+    from app.engines.imprint import named, prepared_for
+
     days = _link_days(s.cadence)
     art = artifacts.get(s.owner, artifact_id)
     token, _expires = sharing.share(
@@ -490,18 +525,24 @@ def _send_email(s: Schedule, artifact_id: str) -> str:
     base = _setting("PUBLIC_BASE_URL").rstrip("/")
     sender = _sender(base)
 
+    title = " ".join(((art.title if art else "") or "").split())
+    client, by = named(s.params, "client_name"), _signed_by(s)
     msg = EmailMessage()
     msg["Subject"] = "Your {} report: {}".format(
-        s.cadence, (art.title if art else "") or "ready to read")
-    msg["From"] = sender
+        s.cadence, title or "ready to read")
+    msg["From"] = _from(s, sender)
     msg["To"] = ", ".join(s.recipients)
     msg["Date"] = localtime()
     msg["Message-ID"] = make_msgid(domain=sender.rpartition("@")[2]
                                    .strip("> ") or None)
-    msg.set_content(
-        "Your {} report is ready.\n\n{}/api/shared/{}\n\n"
-        "The link expires in {} days. It opens the report only — it is "
-        "not a sign-in.\n".format(s.cadence, base, token, days))
+    said = ["Your {} report is ready.".format(s.cadence)]
+    if title:
+        said.append(title + ("\n" + prepared_for(client, by=by)
+                             if client or by else ""))
+    said += ["{}/api/shared/{}".format(base, token),
+             "The link expires in {} days. It opens the report only — it is "
+             "not a sign-in.".format(days)]
+    msg.set_content("\n\n".join(said + [by] * bool(by)) + "\n")
 
     try:
         host, port = _setting("SMTP_HOST"), int(_setting("SMTP_PORT", "587"))

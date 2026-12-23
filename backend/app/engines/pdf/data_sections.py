@@ -13,7 +13,7 @@ from reportlab.lib.colors import HexColor, white
 from reportlab.lib.enums import TA_CENTER
 from reportlab.lib.styles import ParagraphStyle
 from reportlab.platypus import (
-    Paragraph, Spacer, Table, TableStyle,
+    Spacer, Table, TableStyle,
     Image, KeepTogether,
 )
 
@@ -27,7 +27,7 @@ from app.engines.pdf.theme import (
     _c, FONT_BODY, FONT_BOLD,
 )
 from app.engines.pdf.primitives import (
-    _sec, _kpi_row, _narrative_box, _gtable, _clean,
+    Paragraph, _sec, _kpi_row, _narrative_box, _gtable, _clean,
     _exhibit, _exhibit_source,
 )
 from app.engines.plain_language import skew_plain
@@ -526,8 +526,8 @@ def _governance_section(story, s, T, record, CW, integrity=None):
              ("Received", record.ingested_at or "—"),
              ("Scope", "{} rows x {} columns".format(_P.count(record.rows),
                                                      record.columns))]
-    if record.retention_days:
-        facts.append(("Retention", "{} days".format(record.retention_days)))
+    if record.retention:
+        facts.append(("Retention", record.retention))
     _gtable(story, T, ["", ""],
             [[k, v] for k, v in facts], [CW * 0.25, CW * 0.75])
     story.append(Spacer(1, 3*mm))

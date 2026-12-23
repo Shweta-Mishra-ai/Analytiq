@@ -16,13 +16,14 @@ from reportlab.lib.pagesizes import A4
 from reportlab.lib.units import mm
 from reportlab.lib.colors import HexColor
 from reportlab.platypus import (
-    BaseDocTemplate, Frame, PageTemplate, Paragraph, Spacer,
+    BaseDocTemplate, Frame, PageTemplate, Spacer,
     Table, TableStyle, KeepTogether, HRFlowable,
 )
 from reportlab.lib.styles import ParagraphStyle
 from reportlab.lib.enums import TA_CENTER, TA_RIGHT
 from reportlab.pdfgen import canvas as CV
 
+from app.engines.imprint import prepared_for
 from app.engines.palette import PRINT
 from app.engines.pdf_primitives import truncate_label, is_id_col
 from app.engines.present import label as _present_label, num as _present_num
@@ -98,7 +99,11 @@ def _action_steps(action: object) -> list:
 # the better of the two, as it happens: it stripped markdown emphasis
 # the main pipeline's printed literally. That version is now the shared
 # one, and this is an alias so the call sites below read unchanged.
-from app.engines.pdf.primitives import _clean as _clean_text
+from app.engines.pdf.primitives import Paragraph, _clean as _clean_text
+from app.engines.pdf.theme import _draw_fitted, _fit_text
+
+
+REPORT_TITLE = "Data Health & Business Insights"
 
 
 def _health_canvas(c):
@@ -136,11 +141,15 @@ def _health_canvas(c):
             self.setFillColor(c.accent)
             self.rect(0, 0, 6 * mm, c.H, fill=1, stroke=0)
 
-            self.setFillColor(c.white)
-            self.setFont(c._BB, 11)
-            self.drawString(22 * mm, c.H - 28 * mm, c.agency_name.upper())
-            self.setFillColor(c.accent)
-            self.rect(22 * mm, c.H - 32 * mm, 24 * mm, 0.8 * mm, fill=1, stroke=0)
+            wide = c.W - 40 * mm
+            if c.agency_name:
+                self.setFillColor(c.white)
+                _draw_fitted(self, 22 * mm, c.H - 28 * mm,
+                             c.agency_name.upper(), wide, c._BB, 11,
+                             min_size=7)
+                self.setFillColor(c.accent)
+                self.rect(22 * mm, c.H - 32 * mm, 24 * mm, 0.8 * mm,
+                          fill=1, stroke=0)
 
             # Title
             self.setFillColor(c.white)
@@ -174,16 +183,17 @@ def _health_canvas(c):
             # Meta block
             self.setFillColor(HexColor("#9FA9B8"))
             self.setFont(c._BF, 8.5)
-            meta_y = 52 * mm
-            for label, value in (("DATASET", c.fname[:52]),
-                                 ("PREPARED", c.now),
-                                 ("PREPARED BY", c.agency_name)):
+            said = [(label, value) for label, value in (
+                ("PREPARED FOR", c.client_name), ("DATASET", c.fname),
+                ("PREPARED", c.now), ("PREPARED BY", c.agency_name)) if value]
+            meta_y = 26 * mm + 13 * mm * max(len(said) - 1, 2)
+            for label, value in said:
                 self.setFillColor(HexColor("#7A8798"))
                 self.setFont(c._BF, 6.5)
                 self.drawString(22 * mm, meta_y, label)
                 self.setFillColor(c.white)
-                self.setFont(c._BB, 9)
-                self.drawString(22 * mm, meta_y - 5 * mm, value)
+                _draw_fitted(self, 22 * mm, meta_y - 5 * mm, value, wide,
+                             c._BB, 9, min_size=6.5)
                 meta_y -= 13 * mm
 
             self.setFillColor(HexColor("#5C6979"))
@@ -191,6 +201,8 @@ def _health_canvas(c):
             self.drawString(22 * mm, 14 * mm,
                             "CONFIDENTIAL  ·  Findings derive solely from the supplied dataset "
                             "and the period it covers")
+            if c.mark:
+                self.drawString(22 * mm, 9 * mm, c.mark)
 
         def _draw_hf(self, tot):
             # The cover carries no running header/footer or page number.
@@ -204,12 +216,14 @@ def _health_canvas(c):
             self.rect(0, c.H - 21*mm, c.W, 1*mm, fill=1, stroke=0)
             self.setFillColor(c.accent)
             self.rect(0, c.H - 20*mm, 3*mm, 20*mm, fill=1, stroke=0)
+            wide = c.W - 70*mm
             self.setFillColor(c.white)
-            self.setFont(c._BB, 9.5)
-            self.drawString(8*mm, c.H - 11*mm, f"{c.agency_name}  ·  Data Health & Business Insights")
-            self.setFont(c._BF, 7.5)
+            _draw_fitted(self, 8*mm, c.H - 11*mm, "  ·  ".join(
+                part for part in (_fit_text(c.agency_name, 48), REPORT_TITLE)
+                if part), wide, c._BB, 9.5, min_size=7)
             self.setFillColor(HexColor(PRINT["accent_soft"]))
-            self.drawString(8*mm, c.H - 17.5*mm, c.fname[:60])
+            _draw_fitted(self, 8*mm, c.H - 17.5*mm, c.fname, wide,
+                         c._BF, 7.5, min_size=6)
             self.setFillColor(c.white)
             self.drawRightString(c.W - 8*mm, c.H - 11*mm, c.now)
             self.setFont(c._BF, 7)
@@ -221,7 +235,10 @@ def _health_canvas(c):
             self.rect(0, 11*mm, c.W, 0.8*mm, fill=1, stroke=0)
             self.setFillColor(c.white)
             self.setFont(c._BF, 6.5)
-            self.drawString(8*mm, 4*mm, f"{c.agency_name}  ·  Confidential  ·  Prepared for the named recipient")
+            self.drawString(8*mm, 4*mm, "  ·  ".join(part for part in (
+                _fit_text(c.agency_name, 60), "Confidential") if part))
+            if c.mark:
+                self.drawRightString(c.W - 20*mm, 4*mm, c.mark)
             # Page circle
             self.setFillColor(c.accent)
             self.circle(c.W - 13*mm, 5.5*mm, 4.5*mm, fill=1, stroke=0)
@@ -233,12 +250,13 @@ def _health_canvas(c):
 
 def build_health_pdf(df: pd.DataFrame, niche: str, health: dict,
                      insights: list, fname: str,
-                     agency_name: str = "Analytiq",
+                     agency_name: str = "",
                      executive_summary: str = "",
                      key_findings: Optional[List[str]] = None,
                      risks: Optional[List[str]] = None,
                      opportunities: Optional[List[str]] = None,
-                     actions: Optional[List[str]] = None) -> bytes:
+                     actions: Optional[List[str]] = None,
+                     mark: str = "", client_name: str = "") -> bytes:
     """Client-facing data health + business insights PDF report.
 
     The narrative arguments are optional and default to empty, so existing
@@ -249,7 +267,8 @@ def build_health_pdf(df: pd.DataFrame, niche: str, health: dict,
     insight cards alone drop (several domain analyses emit findings and
     risks but no card).
     """
-    agency_name = (agency_name or "Analytiq")[:40]
+    agency_name = " ".join(str(agency_name or "").split())
+    client_name = " ".join(str(client_name or "").split())
     key_findings  = list(key_findings or [])
     risks         = list(risks or [])
     opportunities = list(opportunities or [])
@@ -342,7 +361,8 @@ def build_health_pdf(df: pd.DataFrame, niche: str, health: dict,
     _ctx = SimpleNamespace(
         W=W, H=H, _BB=_BB, _BF=_BF, accent=accent, dark=dark, white=white,
         score_color=score_color, agency_name=agency_name, fname=fname,
-        health=health, niche=niche, now=now,
+        health=health, niche=niche, now=now, mark=mark,
+        client_name=client_name,
     )
     _Canvas = _health_canvas(_ctx)
 
@@ -350,6 +370,8 @@ def build_health_pdf(df: pd.DataFrame, niche: str, health: dict,
         buf, pagesize=A4,
         leftMargin=18*mm, rightMargin=18*mm,
         topMargin=26*mm, bottomMargin=17*mm,
+        title="{} — {}".format(REPORT_TITLE, fname), author=agency_name,
+        creator="", producer="",
     )
     frame = Frame(18*mm, 17*mm, CW, H - 43*mm, id="main")
     doc.addPageTemplates([PageTemplate(id="main", frames=[frame],
@@ -445,7 +467,7 @@ def build_health_pdf(df: pd.DataFrame, niche: str, health: dict,
     # ══════════════════════════════════════════════════════
     story.append(Spacer(1, 6*mm))
     story.append(_section("Data Health Overview"))
-    story.append(Paragraph(fname[:70], ST["sm"]))
+    story.append(Paragraph(_clean_text(fname), ST["sm"]))
     story.append(HRFlowable(width="100%", thickness=2.5, color=accent, spaceAfter=6))
     story.append(Paragraph(
         "Generated: {}  ·  {:,} rows  ·  {} columns  ·  Domain: <b>{}</b>".format(
@@ -622,7 +644,7 @@ def build_health_pdf(df: pd.DataFrame, niche: str, health: dict,
         title_p  = Paragraph("<b>{}. {}</b>".format(i, ins["title"]),
             ParagraphStyle("itl", fontName=_BB, fontSize=10.5,
                            textColor=dark, spaceAfter=3, leading=14))
-        body_p   = Paragraph(ins["body"].replace("**","").replace("*",""),
+        body_p   = Paragraph(_clean_text(ins["body"].replace("*", "")),
             ParagraphStyle("ib", fontName=_BF, fontSize=9.5,
                            textColor=dark, leading=14.5, spaceAfter=4,
                            alignment=TA_JUSTIFY))
@@ -1066,12 +1088,13 @@ def build_health_pdf(df: pd.DataFrame, niche: str, health: dict,
     story.append(Spacer(1, 8*mm))
     story.append(HRFlowable(width="100%", thickness=1, color=gray, spaceAfter=4))
     story.append(Paragraph(
-        "<b>BASIS OF PREPARATION</b>  —  Prepared by {} on {}. Source: {}. "
+        "<b>BASIS OF PREPARATION</b>  —  {}. Source: {}. "
         "All figures derive solely from the supplied dataset and describe the "
         "period it covers. Statistical association is reported where present; "
         "it does not establish causation. Recommendations assume the data is "
         "complete and accurate as supplied.".format(
-            agency_name, now, fname[:40]),
+            _clean_text(prepared_for(client_name, now, agency_name)),
+            _clean_text(fname)),
         ST["sm"]))
 
     doc.build(story, canvasmaker=_Canvas)

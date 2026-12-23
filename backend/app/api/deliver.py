@@ -17,13 +17,13 @@ from __future__ import annotations
 import logging
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response
 from pydantic import BaseModel
 
 from app.services.artifacts import store as artifacts
 from app.services.auth import current_owner
 from app.services.dataset_store import store as datasets
-from app.services import load_control
+from app.services import filenames, load_control
 from app.services.load_control import limited
 
 logger = logging.getLogger(__name__)
@@ -54,17 +54,15 @@ def create_job(req: JobRequest, owner: str = Depends(current_owner)):
     the socket for the three seconds a report takes — is what caps
     throughput and what a schedule cannot use at all.
     """
-    from app.services import report_jobs   # registers the handlers
-    from app.services.jobs import submit
+    from app.services import report_jobs    # noqa: F401  names the kinds
+    from app.services.jobs import settings, submit
 
     if datasets.get_meta(owner, req.dataset_id) is None:
         raise HTTPException(404, "Dataset not found")
 
-    # An underscore marks what the server itself says about a run, such as
-    # the schedule it is for, whose recipients it then emails.
-    params = {k: v for k, v in req.params.items() if not k.startswith("_")}
     try:
-        job = submit(owner, req.kind, req.dataset_id, params)
+        job = submit(owner, req.kind, req.dataset_id,
+                     settings(req.kind, req.params))
     except ValueError as e:
         raise HTTPException(422, str(e)) from None
     return _job_json(job)
@@ -225,19 +223,9 @@ def open_shared(token: str):
 
 # ── shaping ──────────────────────────────────────────────
 
-def _stream(art, data: bytes) -> StreamingResponse:
-    import io
-    return StreamingResponse(
-        io.BytesIO(data), media_type=art.media_type,
-        headers={"Content-Disposition":
-                 'attachment; filename="{}"'.format(_ascii(art.filename))})
-
-
-def _ascii(name: str) -> str:
-    """A filename safe for a header — no quotes, no newlines."""
-    cleaned = "".join(c for c in str(name)
-                      if c.isalnum() or c in "-_. ")
-    return cleaned.strip() or "report"
+def _stream(art, data: bytes) -> Response:
+    return Response(data, media_type=art.media_type, headers={
+        "Content-Disposition": filenames.disposition(art.filename)})
 
 
 def _job_json(job) -> dict:
@@ -255,6 +243,10 @@ def _artifact_json(art) -> dict:
             "format": art.fmt, "filename": art.filename, "title": art.title,
             "size_bytes": art.size_bytes, "created_at": art.created_at,
             "expires_at": art.expires_at, "dataset_id": art.dataset_id,
+            # What it was made from, by name: it outlives the dataset.
+            "dataset": art.meta.get("dataset", ""),
+            "client": art.meta.get("client", ""),
+            "skipped": art.meta.get("skipped", []),
             "shared": bool(art.meta.get("shares")),
             "share_views": art.meta.get("share_views", 0),
             # Withdrawn means nobody can open it any more. A report that
@@ -289,6 +281,10 @@ def list_schedules(owner: str = Depends(current_owner)):
             "kind": s.kind, "cadence": s.cadence, "hour": s.hour,
             "timezone": s.timezone,
             "recipients": s.recipients, "enabled": s.enabled,
+            # What the reports will say on them.
+            "title": s.params.get("title", ""),
+            "client": s.params.get("client_name", ""),
+            "agency_name": s.params.get("agency_name", ""),
             "last_run_at": s.last_run_at, "last_status": s.last_status,
             "last_artifact_id": s.last_artifact_id,
             # Why it is not running, if the plan has no room for it. It
@@ -305,13 +301,16 @@ def list_schedules(owner: str = Depends(current_owner)):
 
 @router.post("/schedules")
 def create_schedule(req: ScheduleRequest, owner: str = Depends(current_owner)):
+    from app.services import report_jobs    # noqa: F401  names the kinds
+    from app.services.jobs import settings
     from app.services.schedules import create
 
     if datasets.get_meta(owner, req.dataset_id) is None:
         raise HTTPException(404, "Dataset not found")
     try:
         s = create(owner, req.dataset_id, req.kind, req.cadence, req.hour,
-                   req.recipients, req.params, req.timezone)
+                   req.recipients, settings(req.kind, req.params),
+                   req.timezone)
     except ValueError as e:
         raise HTTPException(422, str(e)) from None
     return {"schedule_id": s.schedule_id, "cadence": s.cadence}

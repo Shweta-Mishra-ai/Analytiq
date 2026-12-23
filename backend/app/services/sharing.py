@@ -250,9 +250,17 @@ def is_revoked(token: str) -> bool:
 
 def record_share(owner: str, artifact_id: str, expires_at: float,
                  note: str = "") -> None:
-    """Note on the artifact that a link exists, and when it dies."""
+    """Note on the artifact that a link exists, and when it dies.
+
+    The report is kept for at least as long. A link could be given for
+    ninety days and a report was swept after thirty, so whoever had the
+    link was told the report had expired two months before the date they
+    were given with it.
+    """
     with _editing(owner, artifact_id) as art:
         if art is not None:
+            if art.expires_at:
+                art.expires_at = max(art.expires_at, float(expires_at))
             art.meta.setdefault("shares", []).append(
                 {"created_at": time.time(), "expires_at": expires_at,
                  "note": note[:120]})

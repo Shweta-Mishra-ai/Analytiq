@@ -6,17 +6,17 @@ Every knowledge base is scoped to the authenticated client (`owner`).
 from __future__ import annotations
 import logging
 
-import io
 import time
 
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
+from app.api.reports import Name
 from app.config import config
-from app.rag import service
+from app.rag import document, service
 from app.rag.vector_store import rag_store
-from app.services import quota
+from app.services import filenames, quota, retention
 from app.services.auth import current_owner
 from app.services.serialize import to_jsonable
 from app.services.upload_limits import receive
@@ -45,6 +45,11 @@ class ReportPdfRequest(ReportRequest):
     # afresh: a different text from the one just approved, and a second
     # report off the month's allowance.
     markdown: str = Field("", max_length=200_000)
+    # Whose report it is and who for, as on the other reports.
+    agency_name: Name = ""
+    client_name: Name = ""
+    prepared_by: Name = ""
+    confidential: bool = False
 
 
 def _kb_or_404(owner: str, kb_id: str):
@@ -68,14 +73,17 @@ def create_kb(body: KbCreate, owner: str = Depends(current_owner)):
 
 @router.get("/kb")
 def list_kbs(owner: str = Depends(current_owner)):
-    return {"knowledge_bases": to_jsonable(rag_store.list(owner))}
+    return {"knowledge_bases": to_jsonable([
+        {**kb, "removed_at": retention.removed_at(owner, kb["used_at"])}
+        for kb in rag_store.list(owner)])}
 
 
 @router.get("/kb/{kb_id}")
 def get_kb(kb_id: str, owner: str = Depends(current_owner)):
     kb = _kb_or_404(owner, kb_id)
     return {"kb_id": kb.kb_id, "name": kb.name, "embedder": kb.embedder,
-            "chunks": len(kb.chunks), "files": to_jsonable(kb.files)}
+            "chunks": len(kb.chunks), "files": to_jsonable(kb.files),
+            "report": to_jsonable(kb.report)}
 
 
 @router.delete("/kb/{kb_id}")
@@ -124,11 +132,17 @@ def _write_report(owner: str, kb_id: str, req: ReportRequest) -> dict:
     kb = _kb_or_404(owner, kb_id)
     with quota.tab(owner, "reports", 1):
         try:
-            return service.generate_report(kb, req.title, req.focus)
+            written = service.generate_report(kb, req.title, req.focus)
         except ValueError as e:
             raise HTTPException(422, str(e))
         except RuntimeError as e:
             raise HTTPException(503, str(e))
+    try:
+        return kb.keep_report(req.title, req.focus, written)
+    except OSError:
+        logger.error("a report was written but could not be kept",
+                     exc_info=True)
+        return written
 
 
 @router.post("/kb/{kb_id}/report")
@@ -139,10 +153,19 @@ def report(kb_id: str, req: ReportRequest, owner: str = Depends(current_owner)):
 @router.post("/kb/{kb_id}/report/pdf")
 def report_as_pdf(kb_id: str, req: ReportPdfRequest,
                   owner: str = Depends(current_owner)):
-    _kb_or_404(owner, kb_id)
-    text = (req.markdown.strip()
-            or _write_report(owner, kb_id, req)["markdown"])
-    pdf = service.report_pdf(text, req.title)
-    return StreamingResponse(
-        io.BytesIO(pdf), media_type="application/pdf",
-        headers={"Content-Disposition": "attachment; filename=rag_report.pdf"})
+    kb = _kb_or_404(owner, kb_id)
+    text = req.markdown.strip()
+    if not text:
+        text = _write_report(owner, kb_id, req)["markdown"].strip()
+    # The list its [1], [2]… refer to, which only the text that was
+    # written with it can have.
+    kept = kb.report or {}
+    sources = (kept.get("sources", [])
+               if kept.get("markdown", "").strip() == text else [])
+    pdf = document.report_pdf(
+        text, req.title, sources=sources, agency_name=req.agency_name,
+        client_name=req.client_name, prepared_by=req.prepared_by,
+        confidential=req.confidential, mark=quota.mark_for(owner))
+    return Response(pdf, media_type="application/pdf", headers={
+        "Content-Disposition": filenames.disposition(
+            filenames.named(req.client_name, req.title, ext="pdf"))})

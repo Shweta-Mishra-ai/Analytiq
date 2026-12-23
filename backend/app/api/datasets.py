@@ -13,7 +13,6 @@ from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
 from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
 
-from app.config import config
 from app.engines.data_cleaner import (DIALECTS, CleaningPolicy,
                                      auto_clean, get_cleaning_summary,
                                       table_name_from_filename)
@@ -21,7 +20,7 @@ from app.engines.data_loader import load_file
 from app.engines.data_profiler import profile_dataset
 from app.engines.readiness import assess_readiness, readiness_payload
 from app.engines.data_validator import validate_dataframe, validate_file_size
-from app.services import quota
+from app.services import quota, retention
 from app.services.auth import current_owner
 from app.services.dataset_store import store
 from app.services.integrity import bytes_digest
@@ -171,7 +170,12 @@ async def extract_from_video(file: UploadFile = File(...),
 
 @router.get("")
 def list_datasets(owner: str = Depends(current_owner)):
-    return {"datasets": to_jsonable(store.list_meta(owner))}
+    metas = store.list_meta(owner)
+    due = retention.datasets_due(owner, metas)
+    # When each one is deleted, 0 for one that is kept. Nothing said so,
+    # and the first a customer knew of it was that their data had gone.
+    return {"datasets": [{**to_jsonable(m), "removed_at": due[m.dataset_id]}
+                         for m in metas]}
 
 
 @router.get("/{ds_id}")
@@ -228,10 +232,11 @@ def governance(ds_id: str, owner: str = Depends(current_owner)):
     if df is None:
         raise HTTPException(404, "Dataset not found")
     from app.engines.governance import build_governance
+    meta = store.get_meta(owner, ds_id)
     record = build_governance(
-        df, meta=store.get_meta(owner, ds_id),
+        df, meta=meta,
         cleaning_summary=store.cache_get(owner, ds_id, "clean_report"),
-        retention_days=config.data_ttl_days)
+        **retention.described(owner, meta))
     return to_jsonable(record)
 
 

@@ -78,6 +78,13 @@ class Allowance:
     remaining: dict
 
 
+def mark_for(owner: str) -> str:
+    """The line a report made on this account's plan carries at its foot,
+    or "": the thing a paid plan removes."""
+    from app.engines.imprint import MARK
+    return MARK if plan_for(owner).branding else ""
+
+
 def plan_for(owner: str) -> plans.Plan:
     """The plan in force for this account."""
     from app.services.user_store import user_store

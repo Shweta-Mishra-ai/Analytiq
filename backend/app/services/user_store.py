@@ -202,6 +202,23 @@ def entitlement(user: "User", now: Optional[float] = None) -> Tuple[str, str]:
     return plan, source
 
 
+def _plan_since(user: "User", now: float) -> float:
+    """When the account came onto the plan it has at `now`.
+
+    `plan_since` on the record is when somebody last changed it. A grant
+    that runs out, and a failing card whose grace is up, change the plan
+    with nobody there to write it down.
+    """
+    ends = [user.granted_until] + [
+        float(sub["failing_since"]) + GRACE_DAYS * 86400
+        for sub in user.subscriptions.values() if sub.get("failing_since")]
+    since = user.plan_since
+    for end in sorted(end for end in ends if since < end <= now):
+        if entitlement(user, end)[0] != entitlement(user, end - 1)[0]:
+            since = end
+    return since
+
+
 def _customer(user: "User") -> str:
     """The Stripe customer whose billing portal this account needs."""
     for subscription_id in _open(user):
@@ -338,8 +355,13 @@ class UserStore:
             try:
                 yield user
                 if user != before:
-                    if entitlement(user)[0] != entitlement(before)[0]:
-                        user.plan_since = time.time()
+                    now = time.time()
+                    # The change may take away what says when an earlier
+                    # one happened, so that is written down with it.
+                    user.plan_since = (
+                        now if entitlement(user, now)[0]
+                        != entitlement(before, now)[0]
+                        else _plan_since(before, now))
                     self._save()
             except BaseException:
                 self._users[name] = before
@@ -402,7 +424,7 @@ class UserStore:
             plan=plan, plan_source=source,
             plan_until=user.granted_until if granted else 0.0,
             plan_note=user.granted_note if granted else "",
-            plan_since=user.plan_since,
+            plan_since=_plan_since(user, now),
             billing_customer_id=_customer(user),
             billing_checkout_id=user.billing_checkout_id,
             billing_subscription_id=open_ids[0] if open_ids else "",

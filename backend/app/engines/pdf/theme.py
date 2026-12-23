@@ -18,6 +18,8 @@ from reportlab.lib.enums import TA_CENTER, TA_JUSTIFY
 from reportlab.lib.styles import ParagraphStyle
 from reportlab.pdfgen import canvas as CV
 
+from app.engines.imprint import named
+
 logger = logging.getLogger(__name__)
 
 W, H = A4
@@ -61,6 +63,7 @@ def register_premium_fonts() -> bool:
         ("AQ-Sans", "Carlito-Regular.ttf"),
         ("AQ-Sans-Bold", "Carlito-Bold.ttf"),
         ("AQ-Sans-Italic", "Carlito-Italic.ttf"),
+        ("AQ-Sans-BoldItalic", "Carlito-BoldItalic.ttf"),
         ("AQ-Serif", "Caladea-Regular.ttf"),
         ("AQ-Serif-Bold", "Caladea-Bold.ttf"),
     ]
@@ -89,10 +92,36 @@ def register_premium_fonts() -> bool:
         FONT_SERIF = "AQ-Serif"
     if "AQ-Serif-Bold" in done:
         FONT_SERIF_BOLD = "AQ-Serif-Bold"
+
+    # Which face <b> and <i> mean. Without this both are ignored: every
+    # "<b>Verdict:</b>" and every bold column name in a list printed in
+    # the same weight as the sentence around it.
+    faces = ("AQ-Sans", "AQ-Sans-Bold", "AQ-Sans-Italic",
+             "AQ-Sans-BoldItalic")
+    if done.issuperset(faces):
+        _pm.registerFontFamily("AQ-Sans", *faces)
     return FONT_BODY != "Helvetica"
 
 
 register_premium_fonts()
+
+
+def _has(font: str, ch: str) -> bool:
+    from reportlab.pdfbase import pdfmetrics
+    glyphs = getattr(pdfmetrics.getFont(font).face, "charToGlyph", None)
+    return True if glyphs is None else ord(ch) in glyphs
+
+
+def in_serif(markup: str) -> str:
+    """A heading, with any character the serif lacks set in the sans.
+
+    It has no rupee sign, so "Revenue (₹) by Region" was a heading with a
+    box in it.
+    """
+    return "".join(
+        ch if ch.isascii() or _has(FONT_SERIF_BOLD, ch)
+        else '<font name="{}">{}</font>'.format(FONT_BOLD, ch)
+        for ch in str(markup or ""))
 
 
 # ══════════════════════════════════════════════════════════
@@ -204,10 +233,13 @@ def _styles(T: dict) -> dict:
         # on the style dict because that is already threaded through every
         # section function; one counter per build_pdf call.
         "_exhibit": {"n": 0},
+        # Without a leading of their own these had ReportLab's 12 points:
+        # a heading that ran to a second line was printed over itself.
         "h1":    ps("h1",   fontName=FONT_SERIF_BOLD, fontSize=17,
-                    textColor=_c(T["accent"]),     spaceAfter=4),
+                    textColor=_c(T["accent"]),     leading=21, spaceAfter=4),
         "h2":    ps("h2",   fontName=FONT_SERIF_BOLD, fontSize=13,
-                    textColor=_c(T["text"]),       spaceBefore=8, spaceAfter=3),
+                    textColor=_c(T["text"]),       leading=16,
+                    spaceBefore=6, spaceAfter=2),
         "h3":    ps("h3",   fontName=FONT_BOLD, fontSize=10,
                     textColor=_c(T["accent"]),     spaceBefore=6, spaceAfter=3),
         "body":  ps("body", fontName=FONT_BODY,      fontSize=9,
@@ -287,8 +319,8 @@ class _ReportCanvas(CV.Canvas):
     """Draws premium header + footer on every content page."""
 
     def __init__(self, fn, T, report_title="", client_name="",
-                 report_date="", confidential=False, agency_name="Analytiq",
-                 **kw):
+                 report_date="", confidential=False, agency_name="",
+                 subtitle="", mark="", **kw):
         super().__init__(fn, **kw)
         self._sp          = []
         self.T            = T
@@ -300,7 +332,9 @@ class _ReportCanvas(CV.Canvas):
         # Stamping CONFIDENTIAL on a report nobody marked confidential
         # devalues the marking on the ones that are.
         self.confidential = bool(confidential)
-        self.agency_name  = agency_name or "Analytiq"
+        self.agency_name  = agency_name
+        self.subtitle     = subtitle
+        self.mark         = mark
 
     def showPage(self):
         self._sp.append(dict(self.__dict__))
@@ -321,17 +355,23 @@ class _ReportCanvas(CV.Canvas):
         self.rect(0, H - 24*mm, W, 24*mm, fill=1, stroke=0)
         self.setFillColor(_c(T["accent"]))
         self.rect(0, H - 25.5*mm, W, 1.5*mm, fill=1, stroke=0)
+        # Whose report it is, over which report it is. With no name to
+        # put there the title moves up into its place.
+        top, below = ((self.agency_name, self.report_title)
+                      if self.agency_name
+                      else (self.report_title, self.subtitle))
         self.setFillColor(HexColor("#FFFFFF"))
-        self.setFont(FONT_BOLD, 10)
-        self.drawString(18*mm, H - 14*mm, "Analytiq")
-        self.setFont(FONT_BODY, 7.5)
+        _draw_fitted(self, 18*mm, H - 14*mm, top, 108*mm, FONT_BOLD, 10,
+                     min_size=8)
         self.setFillColor(HexColor(T["accent2"]))
-        self.drawString(18*mm, H - 20*mm, self.report_title)
+        _draw_fitted(self, 18*mm, H - 20*mm, below, 108*mm, FONT_BODY, 7.5,
+                     min_size=6.5)
         self.setFillColor(HexColor("#FFFFFF"))
         self.setFont(FONT_BODY, 7)
         self.drawRightString(W - 18*mm, H - 14*mm, self.report_date)
-        right = ("CONFIDENTIAL — " + self.client_name
-                 if self.confidential else self.client_name)
+        right = " — ".join(part for part in (
+            "CONFIDENTIAL" if self.confidential else "", self.client_name)
+            if part)
         self.drawRightString(W - 18*mm, H - 20*mm, _fit_text(right, 48))
         # ── Footer ────────────────────────────────────────
         self.setFillColor(_c(T["header_bg"]))
@@ -346,13 +386,17 @@ class _ReportCanvas(CV.Canvas):
         # 15 times over. Sources belong in the appendix, keyed to the
         # detected domain; the footer carries the client and confidentiality
         # marking, which is what a footer is for.
-        parts = [self.agency_name]
-        if self.confidential:
-            parts.append("Confidential")
-        parts.append("Prepared for {}".format(self.client_name))
-        self.drawString(18*mm, 4.5*mm, _fit_text(" · ".join(parts), 90))
-        self.drawRightString(W - 18*mm, 4.5*mm,
-            "Page {} of {}".format(self._pageNumber, tot))
+        parts = [self.agency_name,
+                 "Confidential" if self.confidential else "",
+                 "Prepared for {}".format(self.client_name)
+                 if self.client_name else ""]
+        self.drawString(18*mm, 4.5*mm, _fit_text(
+            " · ".join(p for p in parts if p), 90))
+        # Beside the page number, not after the names: long ones are cut
+        # to fit, and the mark would be the first thing to go.
+        page = "Page {} of {}".format(self._pageNumber, tot)
+        self.drawRightString(W - 18*mm, 4.5*mm, " · ".join(
+            p for p in (self.mark, page) if p))
 
 
 # ══════════════════════════════════════════════════════════
@@ -392,8 +436,11 @@ def _build_cover(T: dict, config: dict, kpis_preview: list,
                  cover_art: dict = None) -> bytes:
     buf = io.BytesIO()
     cv  = CV.Canvas(buf, pagesize=A4)
-    title       = config.get("title", "Data Analysis Report")
-    client_name = config.get("client_name", "Client")
+    title       = named(config, "title") or "Data Analysis Report"
+    client_name = named(config, "client_name")
+    agency_name = named(config, "agency_name")
+    subtitle    = named(config, "subtitle")
+    mark        = named(config, "mark")
     report_date = datetime.now().strftime("%B %d, %Y")
     # The domain's own band wins over the theme's. Themes are shared, so
     # taking it from the theme headed an education report WORKFORCE
@@ -426,15 +473,16 @@ def _build_cover(T: dict, config: dict, kpis_preview: list,
     cv.setFillColor(HexColor("#0D1A35"))
     cv.circle(W * 0.73, H * 0.53, 135, fill=1, stroke=0)
 
-    # Brand
-    cv.setFillColor(HexColor("#FFFFFF"))
-    cv.setFont(FONT_BOLD, 15)
-    cv.drawString(20*mm, H - 32*mm, "Analytiq")
-    cv.setFillColor(HexColor(T["accent2"]))
-    cv.setFont(FONT_BODY, 9.5)
-    cv.drawString(20*mm, H - 40*mm, "Advanced Analytics Platform")
-    cv.setFillColor(_c(T["cover_accent"]))
-    cv.rect(20*mm, H - 44*mm, 55*mm, 1.2*mm, fill=1, stroke=0)
+    # Whose report it is. Nothing else goes here: this is the first line
+    # a client reads, and it used to be the name of the software.
+    badge_y = H - 40*mm
+    if agency_name:
+        badge_y = H - 60*mm
+        cv.setFillColor(HexColor("#FFFFFF"))
+        _draw_fitted(cv, 20*mm, H - 34*mm, agency_name, W - 48*mm,
+                     FONT_BOLD, 16, min_size=9)
+        cv.setFillColor(_c(T["cover_accent"]))
+        cv.rect(20*mm, H - 42*mm, 55*mm, 1.2*mm, fill=1, stroke=0)
 
     # ── Client / Company Logo (top-right of cover) ────────
     logo_path = config.get("logo_path", "")
@@ -452,12 +500,12 @@ def _build_cover(T: dict, config: dict, kpis_preview: list,
 
     # Domain badge
     cv.setFillColor(_c(T["domain_badge"]))
-    cv.roundRect(20*mm, H - 60*mm, 85*mm, 11*mm, 3, fill=1, stroke=0)
+    cv.roundRect(20*mm, badge_y, 85*mm, 11*mm, 3, fill=1, stroke=0)
     cv.setFillColor(HexColor("#FFFFFF"))
     cv.setFont(FONT_BOLD, 8)
     # Carlito has no U+25C6 diamond; U+25CF is present and reads
     # the same at badge size. A missing glyph renders as a box.
-    cv.drawString(25*mm, H - 56*mm, "\u25CF  " + domain_lbl)
+    cv.drawString(25*mm, badge_y + 4*mm, "\u25CF  " + domain_lbl)
 
     # Title (word wrap at ~28 chars)
     words, lines, line = title.split(), [], ""
@@ -471,16 +519,22 @@ def _build_cover(T: dict, config: dict, kpis_preview: list,
     if line: lines.append(line)
 
     cv.setFillColor(HexColor("#FFFFFF"))
-    y_title = H / 2 + 20*mm
+    # One size for the whole title, and one face: a line at a time, a
+    # title came out in two sizes. A long one grows upwards, because what
+    # is under it stays where it is.
+    size = 30 if max(map(len, lines), default=0) <= 20 else 24
+    face = (FONT_SERIF_BOLD if all(_has(FONT_SERIF_BOLD, ch) for ch in title)
+            else FONT_BOLD)
+    y_title = H / 2 + 20*mm + max(0, len(lines) - 2) * 11*mm
     for ln in lines:
-        cv.setFont(FONT_SERIF_BOLD, 30 if len(ln) <= 20 else 24)
-        cv.drawString(20*mm, y_title, ln)
+        _draw_fitted(cv, 20*mm, y_title, ln, W - 44*mm, face, size,
+                     min_size=12)
         y_title -= 11*mm
 
-    cv.setFillColor(HexColor(T["accent2"]))
-    cv.setFont(FONT_BODY, 10)
-    cv.drawString(20*mm, H / 2 - 8*mm,
-                  config.get("subtitle", "Powered by Analytiq"))
+    if subtitle:
+        cv.setFillColor(HexColor(T["accent2"]))
+        _draw_fitted(cv, 20*mm, H / 2 - 8*mm, subtitle, W - 48*mm,
+                     FONT_BODY, 10, min_size=7)
     cv.setFillColor(_c(T["cover_accent"]))
     cv.rect(20*mm, H / 2 - 14*mm, W - 37*mm, 1.5*mm, fill=1, stroke=0)
 
@@ -517,8 +571,9 @@ def _build_cover(T: dict, config: dict, kpis_preview: list,
     cv.rect(0, 0, W - 17*mm, 30*mm, fill=1, stroke=0)
     cv.setFillColor(_c(T["cover_accent"]))
     cv.rect(0, 30*mm, W - 17*mm, 1.2*mm, fill=1, stroke=0)
-    meta = [("PREPARED FOR", client_name), ("DATE", report_date)]
-    prepared_by = str(config.get("prepared_by", "")).strip()
+    meta = [("PREPARED FOR", client_name)] if client_name else []
+    meta.append(("DATE", report_date))
+    prepared_by = named(config, "prepared_by")
     if config.get("confidential"):
         meta.append(("CLASSIFICATION", "CONFIDENTIAL"))
     elif prepared_by:
@@ -547,6 +602,10 @@ def _build_cover(T: dict, config: dict, kpis_preview: list,
         cv.setFillColor(HexColor(T["accent2"]))
         cv.setFont(FONT_BODY, 6.5)
         cv.drawRightString(W - 21*mm, 5*mm, "Confidential")
+    if mark:
+        cv.setFillColor(HexColor(T["accent2"]))
+        cv.setFont(FONT_BODY, 6.5)
+        cv.drawString(20*mm, 5*mm, mark)
     cv.save()
     buf.seek(0)
     return buf.read()

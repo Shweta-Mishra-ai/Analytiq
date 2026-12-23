@@ -179,11 +179,16 @@ store = JobStore()
 # here so this module does not depend on the report builders — they
 # depend on it, which is the direction that keeps the seam clean.
 _HANDLERS: Dict[str, Callable] = {}
+_TAKES: Dict[str, Callable] = {}
 
 
-def register(kind: str, handler: Callable) -> None:
-    """handler(job) -> (bytes, filename, fmt, title)."""
+def register(kind: str, handler: Callable,
+             takes: Callable[[Dict], Dict] = dict) -> None:
+    """handler(job) -> an artifacts.Built, or any (bytes, filename, fmt,
+    title). takes(params) -> those a job of this kind can be asked for,
+    or ValueError saying what is wrong with them."""
     _HANDLERS[kind] = handler
+    _TAKES[kind] = takes
 
 
 _pool = ThreadPoolExecutor(max_workers=WORKERS,
@@ -193,6 +198,19 @@ _pool = ThreadPoolExecutor(max_workers=WORKERS,
 def check_kind(kind: str) -> None:
     if kind not in _HANDLERS:
         raise ValueError("There is no job of kind {!r}.".format(kind))
+
+
+def settings(kind: str, params: Optional[Dict]) -> Dict:
+    """What a request asks of a job of this kind, or ValueError.
+
+    Checked when it is asked for: a schedule with something wrong in it
+    used to be saved, and to fail at seven on Monday morning. A name with
+    an underscore is left out. That is what the server itself says about a
+    run, such as the schedule it is for, whose recipients it then emails.
+    """
+    check_kind(kind)
+    return _TAKES.get(kind, dict)({k: v for k, v in (params or {}).items()
+                                   if not k.startswith("_")})
 
 
 def submit(owner: str, kind: str, dataset_id: str,
@@ -236,7 +254,7 @@ def _run(job: Job) -> None:
         job.started_at = time.time()
         try:
             store.save(job)
-            data, filename, fmt, title = _HANDLERS[job.kind](job)
+            data, filename, fmt, title, *more = _HANDLERS[job.kind](job)
             if not _still_a_customer(job.owner):
                 # The account was closed while this was being built. Its
                 # data has been removed; storing the report now would
@@ -246,7 +264,7 @@ def _run(job: Job) -> None:
             art = artifacts.put(
                 owner=job.owner, dataset_id=job.dataset_id, kind=job.kind,
                 fmt=fmt, data=data, filename=filename, title=title,
-                job_id=job.job_id)
+                job_id=job.job_id, meta=more[0] if more else None)
             job.artifact_id = art.artifact_id
             job.status = DONE
 
@@ -271,16 +289,25 @@ def _run(job: Job) -> None:
             job.status = FAILED
             # The message a client sees, not a traceback: the traceback
             # goes to the log, where the request id ties it to this run.
-            job.error = "{}: {}".format(type(exc).__name__, exc)[:400]
+            job.error = _why(exc)[:400]
             logger.error("job %s failed after %.1fs: %s\n%s",
                          job.job_id, job.duration_s, job.error,
                          traceback.format_exc())
-            _tell_its_schedule(job, str(getattr(exc, "detail", "") or exc)
-                               or type(exc).__name__)
+            _tell_its_schedule(job, job.error)
         finally:
             quota.settle(job.owner, "reports", done=job.status == DONE)
             job.finished_at = time.time()
             store.save(job)
+
+
+def _why(exc: Exception) -> str:
+    """What went wrong, for whoever asked for the report. Something that
+    was written to be read is said as it is; anything else names itself,
+    because "'region'" is the whole of what a KeyError has to say."""
+    said = str(getattr(exc, "detail", "") or exc)
+    if isinstance(exc, KeyError) or " " not in said:
+        return "{}: {}".format(type(exc).__name__, said)
+    return said
 
 
 def _tell_its_schedule(job: Job, why: str, again: bool = True) -> None:

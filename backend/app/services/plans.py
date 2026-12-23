@@ -74,6 +74,10 @@ class Plan:
     # a freelancer actually pays to remove.
     branding: bool = True
 
+    # Whether data stays for as long as the plan is in force. Without, it
+    # is deleted DATA_TTL_DAYS after it arrived.
+    keeps_data: bool = True
+
     notes: str = ""
 
     def limit(self, name: str) -> Optional[int]:
@@ -90,7 +94,7 @@ PLANS: Dict[str, Plan] = {
         datasets=3, rows_per_dataset=25_000, max_upload_mb=10,
         reports_per_month=5, models_per_month=10, ai_requests_per_month=50,
         scheduled_reports=0, share_links=2,
-        branding=True,
+        branding=True, keeps_data=False,
         notes="Enough to judge the product on real work. Reports carry "
               "the Analytiq mark.",
     ),
@@ -168,6 +172,12 @@ def as_served(plan: Plan) -> Plan:
         max_upload_mb=_smaller(plan.max_upload_mb, config.max_file_mb))
 
 
+def days_kept(plan: Plan) -> int:
+    """How long data is kept on this plan, in days. 0 is until somebody
+    deletes it."""
+    return 0 if plan.keeps_data else max(int(config.data_ttl_days), 0)
+
+
 def get(key: str) -> Plan:
     """The named plan, falling back rather than raising.
 
@@ -214,5 +224,6 @@ def public_catalogue() -> list:
              "price_inr_month": plan.price_inr_month,
              **{name: plan.limit(name) for name in CEILINGS},
              "branding": plan.branding,
+             "data_days": days_kept(plan),
              "notes": plan.notes}
             for plan in map(get, PUBLIC_PLANS)]

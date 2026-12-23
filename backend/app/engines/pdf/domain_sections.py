@@ -11,12 +11,11 @@ import numpy as np
 import pandas as pd
 
 from reportlab.lib.units import mm
-from reportlab.platypus import (
-    Paragraph, Spacer, Table, TableStyle,
-)
+from reportlab.platypus import Spacer, Table, TableStyle
 
 logger = logging.getLogger(__name__)
 
+from app.engines.imprint import named, prepared_for
 from app.engines.present import label as _PL, truncate as _fit
 
 # Shared with the contents, which locates a section by matching
@@ -28,7 +27,7 @@ from app.engines.pdf.theme import (
     _c, FONT_BOLD,
 )
 from app.engines.pdf.primitives import (
-    _sec, _gtable, _clean, truncate_label,
+    Paragraph, _sec, _gtable, _clean, truncate_label,
 )
 from app.engines.report_blueprints import blueprint_for
 
@@ -45,7 +44,7 @@ def _prepared_by_line(config: dict) -> str:
     named nowhere — the analyst's or consultancy's name is what belongs
     here, and it is the client's or freelancer's to set.
     """
-    who = str(config.get("prepared_by") or "").strip()
+    who = named(config, "prepared_by")
     if not who:
         return ""
     return " Prepared by {}, who is responsible for the analysis and the " \
@@ -159,7 +158,7 @@ def _appendix(story, s, T, config, CW, domain: str = "general",
     story.append(Spacer(1, 4*mm))
     disc = Table([[Paragraph(
         "<b>BASIS OF PREPARATION</b><br/>"
-        "Prepared for {} on {}. All figures derive solely from the dataset "
+        "{}. All figures derive solely from the dataset "
         "supplied for this engagement and describe the period it covers. "
         "Statistical association is reported where present; it does not "
         "establish causation. Any external reference range cited is "
@@ -167,8 +166,8 @@ def _appendix(story, s, T, config, CW, domain: str = "general",
         "sector and prior periods before it informs a decision. "
         "Recommendations assume the data is complete and accurate as "
         "supplied.{}".format(
-            config.get("client_name", "Client"),
-            datetime.now().strftime("%B %d, %Y"),
+            _clean(prepared_for(named(config, "client_name"),
+                                datetime.now().strftime("%B %d, %Y"))),
             _prepared_by_line(config)),
         s["wh"])]],
         colWidths=["100%"])

@@ -19,7 +19,7 @@ import logging
 from reportlab.lib.units import mm
 from reportlab.lib.colors import white
 from reportlab.platypus import (
-    Paragraph, Spacer, Table, TableStyle, Image, KeepTogether,
+    Spacer, Table, TableStyle, Image, KeepTogether,
 )
 
 from app.engines.outcome_direction import direction_for
@@ -27,7 +27,8 @@ from app.engines.pdf.theme import (
     _c,
 )
 from app.engines.pdf.primitives import (
-    _sec, _kpi_row, _narrative_box, _gtable, _exhibit, _exhibit_source,
+    Paragraph, _sec, _kpi_row, _narrative_box, _gtable, _exhibit,
+    _exhibit_source,
 )
 
 logger = logging.getLogger(__name__)

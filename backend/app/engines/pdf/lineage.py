@@ -13,12 +13,12 @@ import logging
 
 from reportlab.lib.units import mm
 from reportlab.lib.styles import ParagraphStyle
-from reportlab.platypus import Paragraph, Spacer, Table, TableStyle
+from reportlab.platypus import Spacer, Table, TableStyle
 
 logger = logging.getLogger(__name__)
 
 from app.engines.pdf.theme import _c
-from app.engines.pdf.primitives import _sec, _gtable
+from app.engines.pdf.primitives import Paragraph, _sec, _gtable
 
 
 # ══════════════════════════════════════════════════════════
