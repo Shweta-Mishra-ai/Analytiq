@@ -56,12 +56,8 @@ def format_p(p: Optional[float]) -> str:
     if p is None or (isinstance(p, float) and not math.isfinite(p)):
         return "—"
     p = float(p)
-    if p < P_FLOOR:
-        return "p < 0.0001"
     if p < 0.001:
         return "p < 0.001"
-    if p < 0.01:
-        return "p = {:.3f}".format(p)
     return "p = {:.3f}".format(p)
 
 
@@ -200,6 +196,71 @@ def correlation_with_ci(x, y, method: str = "pearson",
     except Exception:
         logger.debug("correlation estimate failed", exc_info=True)
         return None
+
+
+# A column with no more values than this holds a choice from a list: a
+# price, a plan, a rating.
+_CHOICES = 12
+
+
+def far_out(series, reach: float = 1.5) -> pd.Series:
+    """Which values lie far from the rest: more than `reach` times the
+    width of the middle half beyond it. Missing ones do not.
+
+    One rule for every page that counts them; there were eight copies of
+    it. What they all got wrong is a choice from a short list. A shop sold
+    at four prices, one of them in a quarter of its orders, and the report
+    said that a quarter of the prices were outliers and to find out which
+    were mistakes. A value that many records share is not one, unless it
+    stands so far off that it looks like a code: 999 for "not known".
+    """
+    values = pd.to_numeric(pd.Series(series), errors="coerce").astype(float)
+    none = pd.Series(False, index=values.index)
+    known = values[np.isfinite(values)]
+    if len(known) < 4:
+        return none
+    q1, q3 = float(known.quantile(0.25)), float(known.quantile(0.75))
+    width = q3 - q1
+    if not width > 0:
+        return none
+    out = (values < q1 - reach * width) | (values > q3 + reach * width)
+    if not out.any():
+        return none
+    records = known.value_counts()
+    if len(records) <= _CHOICES:
+        rest = known[~out.reindex(known.index)]
+        near = 5 * (rest.max() - rest.min())
+        usual = [v for v, n in records.items()
+                 if n >= max(3, 0.01 * len(known))
+                 and rest.min() - near <= v <= rest.max() + near]
+        out &= ~values.isin(usual)
+    return out
+
+
+def near_normal(series) -> bool:
+    """Whether a column's shape allows a Pearson correlation."""
+    verdict = assess_normality(series)
+    return bool(verdict and verdict.normal_enough)
+
+
+def correlation_table(df: pd.DataFrame, columns) -> pd.DataFrame:
+    """Every pair's correlation, as the one figure the reports print.
+
+    Pearson's where both columns are near enough to normal, the rank
+    correlation otherwise. The summary used one, the table the other and
+    the chart a third choice: the same two columns were +0.51, "moderate",
+    on one page and +0.47, "strong", on another.
+    """
+    columns = list(columns)
+    ranked = df[columns].corr(method="spearman")
+    plain = {c: near_normal(df[c]) for c in columns}
+    if sum(plain.values()) >= 2:
+        straight = df[columns].corr()
+        for a in columns:
+            for b in columns:
+                if plain[a] and plain[b]:
+                    ranked.loc[a, b] = straight.loc[a, b]
+    return ranked
 
 
 def correlation_strength(r: float) -> str:

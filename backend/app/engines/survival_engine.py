@@ -28,6 +28,8 @@ import numpy as np
 import pandas as pd
 from scipy import stats as scipy_stats
 
+from app.engines.statistics import format_p
+
 logger = logging.getLogger(__name__)
 
 
@@ -345,9 +347,9 @@ def run_survival_analysis(
                     curve_b = next(c for c in group_curves if c.label == str(label))
                     verdict = (
                         f"'{label}' vs '{baseline_label}': survival curves differ "
-                        f"significantly (p={p:.4f})." if is_sig else
+                        f"significantly ({format_p(p)})." if is_sig else
                         f"'{label}' vs '{baseline_label}': no significant "
-                        f"difference in survival (p={p:.4f})."
+                        f"difference in survival ({format_p(p)})."
                     )
                     pairwise.append(GroupComparisonResult(
                         group_a=str(baseline_label), group_b=str(label),

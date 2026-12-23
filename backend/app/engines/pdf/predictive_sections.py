@@ -12,24 +12,14 @@ the data is either present or it is not.
   _leakage_note      fields excluded for knowing the answer in advance
   _predictive_section the section itself, including the no-signal case
 """
-import io
 import logging
 
-
-from reportlab.lib.units import mm
-from reportlab.lib.colors import white
-from reportlab.platypus import (
-    Spacer, Table, TableStyle, Image, KeepTogether,
-)
-
 from app.engines.outcome_direction import direction_for
-from app.engines.pdf.theme import (
-    _c,
-)
 from app.engines.pdf.primitives import (
     Paragraph, _sec, _kpi_row, _narrative_box, _gtable, _exhibit,
-    _exhibit_source,
+    _exhibit_source, _figure, _note,
 )
+from app.engines.present import label as _PL
 
 logger = logging.getLogger(__name__)
 
@@ -58,7 +48,6 @@ def _model_note(story, s, T, dr, CW):
         _exhibit_source(story, s, T,
                         "Five-fold cross-validation on the submitted "
                         "dataset.")
-        story.append(Spacer(1, 2 * mm))
 
     parts = [
         "<b>{}</b> was selected on cross-validated ranking quality, not by "
@@ -77,17 +66,16 @@ def _model_note(story, s, T, dr, CW):
         "cut discards recall the model has already earned.".format(
             choice.threshold, choice.threshold_basis))
     _narrative_box(story, s, T, " ".join(parts))
-    story.append(Spacer(1, 2 * mm))
 
     excluded = list(getattr(choice, "excluded_high_cardinality", None) or [])
     if excluded:
-        story.append(Paragraph(
+        _note(
+            story, s,
             "Excluded from the model for having too many distinct values to "
             "learn from: {}. These may still matter; they need grouping into "
             "fewer categories before a model can use them.".format(
-                ", ".join("{} ({:,} values)".format(c, n)
-                          for c, n in excluded[:4])), s["note"]))
-        story.append(Spacer(1, 2 * mm))
+                ", ".join("{} ({:,} values)".format(_PL(c), n)
+                          for c, n in excluded[:4])))
 
 
 def _decision_table(story, s, T, dr, CW, D=None):
@@ -105,12 +93,10 @@ def _decision_table(story, s, T, dr, CW, D=None):
     if D is None:
         D = direction_for(getattr(dr, "target", ""))
 
-    story.append(Spacer(1, 3 * mm))
     story.append(Paragraph("Where to Act", s["h3"]))
+    story.append(Paragraph(D.bands_intro, s["intro"]))
     _exhibit(story, s, T, "Expected yield at each size of {}".format(
         "shortlist" if D.desirable else "intervention"))
-    story.append(Paragraph(D.bands_intro, s["body"]))
-    story.append(Spacer(1, 2 * mm))
 
     reached = "{} reached".format(D.event_noun_plural.title())
     rows = [["If you act on", "Records", reached,
@@ -141,7 +127,6 @@ def _decision_table(story, s, T, dr, CW, D=None):
             best.budget_pct, best.n_targeted, best.n_events_caught,
             best.total_events, best.precision,
             best.precision / best.lift if best.lift else 0, best.lift))
-    story.append(Spacer(1, 2 * mm))
 
     choice = getattr(dr, "model_choice", None)
     gap = ((choice.calibration_after if choice is not None
@@ -151,14 +136,13 @@ def _decision_table(story, s, T, dr, CW, D=None):
         # The rates above come from observed outcomes, so they stand. The
         # model's own probability scores do not, and someone will
         # eventually read one as "this record has a 70% chance".
-        story.append(Paragraph(
+        _note(
+            story, s,
             "The rates above are what actually happened in each band, so "
             "they can be relied on. The model's individual risk scores are "
             "not calibrated to probabilities ({:.0f} percentage points out "
             "in the top band), so use the ranking to prioritise and not the "
-            "score as a likelihood for any one record.".format(gap),
-            s["note"]))
-        story.append(Spacer(1, 2 * mm))
+            "score as a likelihood for any one record.".format(gap))
 
 
 def _leakage_note(story, s, T, dr):
@@ -171,12 +155,10 @@ def _leakage_note(story, s, T, dr):
     findings = list(getattr(dr, "leakage", None) or [])
     if not findings:
         return
-    story.append(Spacer(1, 3 * mm))
     story.append(Paragraph("Fields Excluded as Outcome Leakage", s["h3"]))
     for f in findings[:4]:
         _narrative_box(story, s, T, "<b>{}</b> — {}".format(
-            getattr(f, "column", "?"), getattr(f, "reason", "")))
-        story.append(Spacer(1, 2 * mm))
+            _PL(getattr(f, "column", "?")), getattr(f, "reason", "")))
 
 
 def _predictive_section(story, s, T, dr, CW, avg_salary_k: float = 0.0,
@@ -191,7 +173,7 @@ def _predictive_section(story, s, T, dr, CW, avg_salary_k: float = 0.0,
     if dr is None:
         return
 
-    tgt = str(dr.target).replace("_", " ").title()
+    tgt = _PL(dr.target)
 
     # Which way this outcome points. Everything below is written from
     # it: a model predicting `won` must not call the two best reps in
@@ -209,23 +191,20 @@ def _predictive_section(story, s, T, dr, CW, avg_salary_k: float = 0.0,
         _sec(story, s, T, D.section_title,
              "Whether {} can be predicted from the rest of the "
              "dataset".format(tgt))
-        story.append(Spacer(1, 3 * mm))
         _narrative_box(story, s, T,
                        "<b>No predictive signal found.</b> " + verdict.verdict)
-        story.append(Spacer(1, 3 * mm))
         story.append(Paragraph(
             "This is a finding, not a gap in the analysis: on this data, "
             "{} cannot be anticipated from the fields available. Collecting "
             "the factors thought to drive it — or recording them earlier in "
             "the process — is the prerequisite for a usable model."
-            .format(tgt.lower()), s["body"]))
+            .format(tgt), s["body"]))
         _leakage_note(story, s, T, dr)
         return
 
     if not dr.top_drivers:
         return
     _sec(story, s, T, D.section_title, D.section_sub.format(tgt))
-    story.append(Spacer(1, 3 * mm))
 
     # NaN-safe: an undertrained model returns NaN rather than a number, and
     # "nan" must never reach the page.
@@ -243,9 +222,8 @@ def _predictive_section(story, s, T, dr, CW, avg_salary_k: float = 0.0,
         {"label": "RECORDS USED", "value": "{:,}".format(dr.n_rows),
          "sub": "{} features".format(dr.n_features), "color": T["accent"]},
         {"label": "BASE RATE", "value": "{:.0f}%".format(dr.base_rate),
-         "sub": D.base_sub, "color": T["text_muted"]},
+         "sub": D.base_sub, "color": T["text"]},
     ], CW)
-    story.append(Spacer(1, 3 * mm))
 
     _narrative_box(
         story, s, T,
@@ -254,50 +232,22 @@ def _predictive_section(story, s, T, dr, CW, avg_salary_k: float = 0.0,
         "memorisation — 0.5 is a coin flip, 1.0 is perfect. The importances "
         "below show what the model relies on most. They are predictive, not "
         "proven causes.".format(auc_txt))
-    story.append(Spacer(1, 2 * mm))
 
     _model_note(story, s, T, dr, CW)
 
     story.append(Paragraph("Top Predictive Drivers", s["h3"]))
-    embedded = False
     if driver_chart:
-        try:
-            story.append(Image(io.BytesIO(driver_chart),
-                               width=CW, height=CW * 0.42))
-            story.append(Spacer(1, 3 * mm))
-            embedded = True
-        except Exception:
-            logger.warning("driver chart embed failed", exc_info=True)
-    if not embedded:
-        top_imp = dr.top_drivers[0][1] or 1.0
-        rows = [[Paragraph("<b>#</b>", s["sm"]),
-                 Paragraph("<b>Driver</b>", s["sm"]),
-                 Paragraph("<b>Predictive weight</b>", s["sm"]),
-                 Paragraph("<b>Relative importance</b>", s["sm"])]]
-        for i, (col, imp) in enumerate(dr.top_drivers, 1):
-            bar_w = max(1, int(round(imp / top_imp * 28)))
-            rows.append([
-                Paragraph(str(i), s["sm"]),
-                Paragraph(str(col).replace("_", " "), s["sm"]),
-                Paragraph("{:.1f}%".format(imp), s["sm"]),
-                Paragraph('<font color="{}">{}</font>'.format(
-                    # U+2588 full block is absent from Carlito; U+25AA
-                    # is present and reads as a bar at this size.
-                    T["accent"], "\u25AA" * bar_w), s["sm"]),
-            ])
-        tbl = Table(rows, colWidths=[CW * 0.06, CW * 0.40, CW * 0.18, CW * 0.36])
-        tbl.setStyle(TableStyle([
-            ("BACKGROUND",     (0, 0), (-1, 0),  _c(T["header_bg"])),
-            ("TEXTCOLOR",      (0, 0), (-1, 0),  white),
-            ("ROWBACKGROUNDS", (0, 1), (-1, -1), [white, _c(T["bg_light"])]),
-            ("VALIGN",         (0, 0), (-1, -1), "MIDDLE"),
-            ("TOPPADDING",     (0, 0), (-1, -1), 5),
-            ("BOTTOMPADDING",  (0, 0), (-1, -1), 5),
-            ("LEFTPADDING",    (0, 0), (-1, -1), 7),
-            ("GRID",           (0, 0), (-1, -1), 0.3, _c(T["border"])),
-        ]))
-        story.append(tbl)
-        story.append(Spacer(1, 3 * mm))
+        choice = getattr(dr, "model_choice", None)
+        _figure(story, s, T, driver_chart,
+                "What the model relies on most to anticipate {}".format(tgt),
+                CW, source="Feature importance from the {} on the submitted "
+                           "dataset. Predictive weight, not cause.".format(
+                               getattr(choice, "name", "") or "model"))
+    else:
+        _gtable(story, T, ["#", "Driver", "Predictive weight"],
+                [[i, _PL(col), "{:.1f}%".format(imp)]
+                 for i, (col, imp) in enumerate(dr.top_drivers, 1)],
+                [CW * 0.08, CW * 0.64, CW * 0.28])
 
     if top_cluster is not None and getattr(top_cluster, "n_events", 0) >= 10:
         tc = top_cluster
@@ -310,19 +260,11 @@ def _predictive_section(story, s, T, dr, CW, avg_salary_k: float = 0.0,
                 D.cluster_label, tc.description, tc.n, tc.rate, lift,
                 tc.base_rate, tc.share_of_events, D.event_noun_plural,
                 D.cluster_tail))
-        story.append(Spacer(1, 3 * mm))
 
     if risk_heatmap:
-        try:
-            story.append(KeepTogether([
-                Paragraph(D.heatmap_title, s["h3"]),
-                Image(io.BytesIO(risk_heatmap), width=CW * 0.90,
-                      height=CW * 0.60),
-                Paragraph(D.heatmap_caption, s["sm"]),
-            ]))
-            story.append(Spacer(1, 3 * mm))
-        except Exception:
-            logger.warning("risk heatmap embed failed", exc_info=True)
+        _figure(story, s, T, risk_heatmap, D.heatmap_title, CW,
+                source="Computed from the submitted dataset.",
+                after=[Paragraph(D.heatmap_caption, s["note"])])
 
     if dr.high_risk_n >= 10 and dr.high_risk_rate > 0:
         lift = dr.high_risk_rate / dr.base_rate if dr.base_rate else 0
@@ -334,7 +276,6 @@ def _predictive_section(story, s, T, dr, CW, avg_salary_k: float = 0.0,
             "base rate. Shared profile: {}. {}".format(
                 D.segment_label, dr.high_risk_n, dr.high_risk_rate, lift,
                 dr.base_rate, prof, D.segment_tail))
-        story.append(Spacer(1, 3 * mm))
 
         expected_events = int(round(dr.high_risk_n * dr.high_risk_rate / 100.0))
         gap_pts = max(dr.high_risk_rate - dr.base_rate, 0)
@@ -413,7 +354,7 @@ def _predictive_section(story, s, T, dr, CW, avg_salary_k: float = 0.0,
                 "closing or worth protecting depends on what <b>{}</b> "
                 "means in your business; the column name does not say, so "
                 "this report does not assume.".format(
-                    expected_events, dr.high_risk_n, tgt.lower(), gap_pts,
+                    expected_events, dr.high_risk_n, tgt, gap_pts,
                     dr.base_rate, in_segment, tgt))
 
     _decision_table(story, s, T, dr, CW, D)

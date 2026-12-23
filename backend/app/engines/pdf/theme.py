@@ -3,13 +3,10 @@ engines/pdf/theme.py — palette, paragraph styles, page furniture, cover.
 
 Everything that decides how the report *looks*: the theme table, the
 derived ParagraphStyles, the canvas that draws the running header and
-footer, and the cover page.
+footer. The cover has a module of its own.
 """
 import logging
-import io
 import os
-from datetime import datetime
-
 
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.units import mm
@@ -17,8 +14,6 @@ from reportlab.lib.colors import HexColor
 from reportlab.lib.enums import TA_CENTER, TA_JUSTIFY
 from reportlab.lib.styles import ParagraphStyle
 from reportlab.pdfgen import canvas as CV
-
-from app.engines.imprint import named
 
 logger = logging.getLogger(__name__)
 
@@ -160,6 +155,11 @@ def _light_theme(domain_label: str) -> dict:
         # towards white so a card never fights the text on it.
         "critical_bg": "#FBF0EF", "warning_bg":  "#FBF5E8",
         "positive_bg": "#ECF6F2", "info_bg":     PRINT["surface_tint"],
+        # What a page is printed on, a finding that is only information,
+        # and the words on a block of status colour.
+        "paper":       PRINT["surface"],
+        "neutral":     STATUS_LIGHT["neutral"],
+        "on_status":   PRINT["surface"],
         "domain_label": domain_label,
         "domain_badge": PRINT["accent"],
     }
@@ -184,6 +184,9 @@ THEMES = {
         "warning":     STATUS_DARK["warning"], "info":     CATEGORICAL_DARK[0],
         "critical_bg": "#1E1312", "warning_bg":   "#1D1808",
         "positive_bg": "#0E1A16", "info_bg":      "#101922",
+        "paper":       SCREEN["surface"],
+        "neutral":     STATUS_DARK["neutral"],
+        "on_status":   SCREEN["surface"],
         "domain_label":"TECHNICAL ANALYTICS",
         "domain_badge": CATEGORICAL_DARK[0],
     },
@@ -224,6 +227,9 @@ def _styles(T: dict) -> dict:
         # one cannot silently reintroduce Helvetica into an otherwise
         # consistently-set document.
         kw.setdefault("fontName", FONT_BODY)
+        # No line of a paragraph alone at the foot or the head of a page.
+        kw.setdefault("allowWidows", 0)
+        kw.setdefault("allowOrphans", 0)
         return ParagraphStyle(name, **kw)
 
     return {
@@ -235,29 +241,40 @@ def _styles(T: dict) -> dict:
         "_exhibit": {"n": 0},
         # Without a leading of their own these had ReportLab's 12 points:
         # a heading that ran to a second line was printed over itself.
+        # Every heading stays with what it introduces: see layout.Lead.
         "h1":    ps("h1",   fontName=FONT_SERIF_BOLD, fontSize=17,
-                    textColor=_c(T["accent"]),     leading=21, spaceAfter=4),
-        "h2":    ps("h2",   fontName=FONT_SERIF_BOLD, fontSize=13,
-                    textColor=_c(T["text"]),       leading=16,
-                    spaceBefore=6, spaceAfter=2),
-        "h3":    ps("h3",   fontName=FONT_BOLD, fontSize=10,
-                    textColor=_c(T["accent"]),     spaceBefore=6, spaceAfter=3),
-        "body":  ps("body", fontName=FONT_BODY,      fontSize=9,
-                    textColor=_c(T["text"]),       leading=14,  spaceAfter=3,
+                    textColor=_c(T["accent"]),     leading=21, spaceAfter=4,
+                    keepWithNext=1),
+        "h2":    ps("h2",   fontName=FONT_SERIF_BOLD, fontSize=15,
+                    textColor=_c(T["text"]),       leading=19,
+                    spaceAfter=2,  keepWithNext=1),
+        "h3":    ps("h3",   fontName=FONT_BOLD, fontSize=10.5,
+                    textColor=_c(T["accent"]),     leading=13.5,
+                    spaceBefore=9, spaceAfter=4,   keepWithNext=1),
+        "body":  ps("body", fontName=FONT_BODY,      fontSize=9.5,
+                    textColor=_c(T["text"]),       leading=14,  spaceAfter=4,
                     alignment=TA_JUSTIFY),
-        "sm":    ps("sm",   fontName=FONT_BODY,      fontSize=7.5,
+        "sm":    ps("sm",   fontName=FONT_BODY,      fontSize=8,
                     textColor=_c(T["text_muted"]), leading=11,  spaceAfter=2),
-        "bl":    ps("bl",   fontName=FONT_BODY,      fontSize=9,
-                    textColor=_c(T["text"]),       leading=13,  spaceAfter=3,
-                    leftIndent=10, firstLineIndent=-10),
+        # What stands between a heading and the table it is about.
+        "intro": ps("intro", fontName=FONT_BODY,     fontSize=8.5,
+                    textColor=_c(T["text_muted"]), leading=12,  spaceAfter=6,
+                    keepWithNext=1),
+        # What a chart says, above the chart.
+        "said":  ps("said", fontName=FONT_BODY,      fontSize=9,
+                    textColor=_c(T["text"]),       leading=12.5, spaceAfter=3,
+                    keepWithNext=1),
+        "bl":    ps("bl",   fontName=FONT_BODY,      fontSize=9.5,
+                    textColor=_c(T["text"]),       leading=14,  spaceAfter=3,
+                    leftIndent=11, firstLineIndent=-11),
         "toc":   ps("toc",  fontName=FONT_BODY,      fontSize=10,
                     textColor=_c(T["text"]),       leading=16,  spaceAfter=3),
         "wh":    ps("wh",   fontName=FONT_BODY,      fontSize=9,
                     textColor=HexColor("#FFFFFF"),  leading=13),
         "wbh":   ps("wbh",  fontName=FONT_BOLD, fontSize=10,
                     textColor=HexColor("#FFFFFF")),
-        "note":  ps("note", fontName=FONT_ITALIC, fontSize=7.5,
-                    textColor=_c(T["text_muted"]), spaceAfter=3),
+        "note":  ps("note", fontName=FONT_ITALIC, fontSize=8,
+                    textColor=_c(T["text_muted"]), leading=11, spaceAfter=4),
         "warn":  ps("warn", fontName=FONT_BODY,      fontSize=8.5,
                     textColor=_c(T["text"]),       leading=13,
                     backColor=_c(T["warning_bg"])),
@@ -267,6 +284,33 @@ def _styles(T: dict) -> dict:
         "rv":    ps("rv",   fontName=FONT_BODY,      fontSize=8.5,
                     textColor=_c(T["text"]),       leading=12.5),
     }
+
+
+# ══════════════════════════════════════════════════════════
+#  THE PAGE
+# ══════════════════════════════════════════════════════════
+
+# Where the running header and footer end and a report's own words begin.
+# They used to be two solid bands of navy that took 39 of a page's 297
+# millimetres, on every page.
+TOP, BOTTOM, SIDE = 23 * mm, 19 * mm, 18 * mm
+
+
+def page_template(T: dict):
+    """The one page every report is set on, painted first where the paper
+    is not white: the dark theme printed near-white text on it."""
+    from reportlab.platypus import Frame, PageTemplate
+
+    def paper(cv, doc):
+        if T["paper"].upper() != "#FFFFFF":
+            cv.saveState()
+            cv.setFillColor(_c(T["paper"]))
+            cv.rect(0, 0, W, H, fill=1, stroke=0)
+            cv.restoreState()
+
+    return PageTemplate(id="main", onPage=paper, frames=[Frame(
+        SIDE, BOTTOM, W - 2 * SIDE, H - TOP - BOTTOM,
+        leftPadding=0, rightPadding=0, topPadding=0, bottomPadding=0)])
 
 
 # ══════════════════════════════════════════════════════════
@@ -304,19 +348,21 @@ def _draw_fitted(cv, x: float, y: float, text: str, max_width: float,
     cv.drawString(x, y, s)
 
 
-def _draw_fitted_centred(cv, cx: float, y: float, text: str,
-                         max_width: float, font: str, size: float,
-                         min_size: float = 6.0) -> None:
-    """Centred equivalent of _draw_fitted."""
+def _draw_fitted_right(cv, right: float, y: float, text: str,
+                       max_width: float, font: str, size: float,
+                       min_size: float = 6.0) -> None:
+    """_draw_fitted against a right edge."""
     s = str(text or "")
     while size > min_size and cv.stringWidth(s, font, size) > max_width:
         size -= 0.25
+    while len(s) > 4 and cv.stringWidth(s, font, size) > max_width:
+        s = _fit_text(s, len(s) - 1)
     cv.setFont(font, size)
-    cv.drawCentredString(cx, y, s)
+    cv.drawRightString(right, y, s)
 
 
 class _ReportCanvas(CV.Canvas):
-    """Draws premium header + footer on every content page."""
+    """Draws the running header and footer on every content page."""
 
     def __init__(self, fn, T, report_title="", client_name="",
                  report_date="", confidential=False, agency_name="",
@@ -350,262 +396,47 @@ class _ReportCanvas(CV.Canvas):
 
     def _draw(self, tot):
         T = self.T
+        left, right, half = SIDE, W - SIDE, (W - 2 * SIDE) / 2 - 4*mm
+
+        def rule(y):
+            self.setStrokeColor(_c(T["border"]))
+            self.setLineWidth(0.6)
+            self.line(left, y, right, y)
+
         # ── Header ────────────────────────────────────────
-        self.setFillColor(_c(T["header_bg"]))
-        self.rect(0, H - 24*mm, W, 24*mm, fill=1, stroke=0)
-        self.setFillColor(_c(T["accent"]))
-        self.rect(0, H - 25.5*mm, W, 1.5*mm, fill=1, stroke=0)
-        # Whose report it is, over which report it is. With no name to
-        # put there the title moves up into its place.
-        top, below = ((self.agency_name, self.report_title)
-                      if self.agency_name
-                      else (self.report_title, self.subtitle))
-        self.setFillColor(HexColor("#FFFFFF"))
-        _draw_fitted(self, 18*mm, H - 14*mm, top, 108*mm, FONT_BOLD, 10,
-                     min_size=8)
-        self.setFillColor(HexColor(T["accent2"]))
-        _draw_fitted(self, 18*mm, H - 20*mm, below, 108*mm, FONT_BODY, 7.5,
+        # Whose report it is, and which report it is. With no name to put
+        # there the title moves up into its place.
+        first, second = ((self.agency_name, self.report_title)
+                         if self.agency_name
+                         else (self.report_title, self.subtitle))
+        self.setFillColor(_c(T["text"]))
+        _draw_fitted(self, left, H - 13*mm, first, half, FONT_BOLD, 8.5,
                      min_size=6.5)
-        self.setFillColor(HexColor("#FFFFFF"))
-        self.setFont(FONT_BODY, 7)
-        self.drawRightString(W - 18*mm, H - 14*mm, self.report_date)
-        right = " — ".join(part for part in (
-            "CONFIDENTIAL" if self.confidential else "", self.client_name)
-            if part)
-        self.drawRightString(W - 18*mm, H - 20*mm, _fit_text(right, 48))
+        self.setFillColor(_c(T["text_muted"]))
+        _draw_fitted_right(self, right, H - 13*mm, second, half,
+                           FONT_BODY, 8.5, min_size=6.5)
+        rule(H - 15.5*mm)
+        self.setStrokeColor(_c(T["accent"]))
+        self.setLineWidth(1.6)
+        self.line(left, H - 15.5*mm, left + 12*mm, H - 15.5*mm)
         # ── Footer ────────────────────────────────────────
-        self.setFillColor(_c(T["header_bg"]))
-        self.rect(0, 0, W, 12*mm, fill=1, stroke=0)
-        self.setFillColor(_c(T["accent"]))
-        self.rect(0, 12*mm, W, 1.2*mm, fill=1, stroke=0)
-        self.setFillColor(HexColor("#FFFFFF"))
-        self.setFont(FONT_BODY, 6.5)
         # The footer previously named a fixed set of HR benchmark bodies
         # (SHRM · Gallup · Mercer · Deloitte) on EVERY page of EVERY report,
         # so a finance or e-commerce deliverable cited HR attrition sources
         # 15 times over. Sources belong in the appendix, keyed to the
         # detected domain; the footer carries the client and confidentiality
         # marking, which is what a footer is for.
-        parts = [self.agency_name,
-                 "Confidential" if self.confidential else "",
+        rule(13*mm)
+        parts = ["CONFIDENTIAL" if self.confidential else "",
                  "Prepared for {}".format(self.client_name)
-                 if self.client_name else ""]
-        self.drawString(18*mm, 4.5*mm, _fit_text(
-            " · ".join(p for p in parts if p), 90))
+                 if self.client_name else "",
+                 self.report_date]
+        self.setFillColor(_c(T["text_muted"]))
+        _draw_fitted(self, left, 9*mm, " · ".join(p for p in parts if p),
+                     half + 14*mm, FONT_BODY, 7.5, min_size=6)
         # Beside the page number, not after the names: long ones are cut
         # to fit, and the mark would be the first thing to go.
         page = "Page {} of {}".format(self._pageNumber, tot)
-        self.drawRightString(W - 18*mm, 4.5*mm, " · ".join(
+        self.setFont(FONT_BODY, 7.5)
+        self.drawRightString(right, 9*mm, " · ".join(
             p for p in (self.mark, page) if p))
-
-
-# ══════════════════════════════════════════════════════════
-#  COVER PAGE  (drawn on separate canvas, merged via pypdf)
-# ══════════════════════════════════════════════════════════
-
-def _draw_cover_art(cv, T: dict, art: dict) -> None:
-    """Paint the artwork, then the caption that says what it is.
-
-    Both, always, in one function: the caption is the whole defence of
-    this feature, so it is not possible to draw the image without it.
-    Failure is swallowed to the flat colour — a decorative background is
-    never worth losing a report over.
-    """
-    try:
-        from reportlab.lib.utils import ImageReader
-        reader = ImageReader(io.BytesIO(art["image"]))
-        cv.saveState()
-        # Dimmed hard: this sits behind the title block, and cover text
-        # staying readable matters more than the picture does.
-        cv.setFillAlpha(0.30)
-        cv.drawImage(reader, 0, 0, width=W, height=H,
-                     preserveAspectRatio=True, anchor="c", mask="auto")
-        cv.restoreState()
-
-        caption = art.get("caption") or ""
-        if caption:
-            cv.setFillColor(HexColor("#8AA0BF"))
-            cv.setFont(FONT_BODY, 6)
-            cv.drawString(14*mm, 8*mm, caption)
-    except Exception:
-        logger.warning("cover artwork could not be drawn — using the flat "
-                       "cover colour", exc_info=True)
-
-
-def _build_cover(T: dict, config: dict, kpis_preview: list,
-                 cover_art: dict = None) -> bytes:
-    buf = io.BytesIO()
-    cv  = CV.Canvas(buf, pagesize=A4)
-    title       = named(config, "title") or "Data Analysis Report"
-    client_name = named(config, "client_name")
-    agency_name = named(config, "agency_name")
-    subtitle    = named(config, "subtitle")
-    mark        = named(config, "mark")
-    report_date = datetime.now().strftime("%B %d, %Y")
-    # The domain's own band wins over the theme's. Themes are shared, so
-    # taking it from the theme headed an education report WORKFORCE
-    # ANALYTICS and a logistics one REVENUE ANALYTICS.
-    domain_lbl  = (config.get("cover_label")
-                   or T.get("domain_label", "BUSINESS ANALYTICS"))
-
-    # BG
-    cv.setFillColor(_c(T["cover_bg"]))
-    cv.rect(0, 0, W, H, fill=1, stroke=0)
-
-    # Optional generated artwork, behind everything and heavily dimmed.
-    # This is the only surface in the entire deliverable where a
-    # generated image may appear — see ai/imagery.py for the argument.
-    # It is off unless someone assigned a model to the task, and the
-    # caption below is not optional.
-    if cover_art and cover_art.get("image"):
-        _draw_cover_art(cv, T, cover_art)
-    # Top stripe
-    cv.setFillColor(_c(T["cover_accent"]))
-    cv.rect(0, H - 5*mm, W, 5*mm, fill=1, stroke=0)
-    # Right panel
-    cv.setFillColor(HexColor("#0D1F3C"))
-    cv.rect(W - 17*mm, 0, 17*mm, H, fill=1, stroke=0)
-    cv.setFillColor(_c(T["cover_accent"]))
-    cv.rect(W - 17*mm, 0, 1.8*mm, H, fill=1, stroke=0)
-    # Decorative circles
-    cv.setFillColor(HexColor("#112240"))
-    cv.circle(W * 0.73, H * 0.53, 190, fill=1, stroke=0)
-    cv.setFillColor(HexColor("#0D1A35"))
-    cv.circle(W * 0.73, H * 0.53, 135, fill=1, stroke=0)
-
-    # Whose report it is. Nothing else goes here: this is the first line
-    # a client reads, and it used to be the name of the software.
-    badge_y = H - 40*mm
-    if agency_name:
-        badge_y = H - 60*mm
-        cv.setFillColor(HexColor("#FFFFFF"))
-        _draw_fitted(cv, 20*mm, H - 34*mm, agency_name, W - 48*mm,
-                     FONT_BOLD, 16, min_size=9)
-        cv.setFillColor(_c(T["cover_accent"]))
-        cv.rect(20*mm, H - 42*mm, 55*mm, 1.2*mm, fill=1, stroke=0)
-
-    # ── Client / Company Logo (top-right of cover) ────────
-    logo_path = config.get("logo_path", "")
-    if logo_path and os.path.exists(logo_path):
-        try:
-            cv.drawImage(
-                logo_path,
-                W - 68*mm, H - 45*mm,
-                width=48*mm, height=20*mm,
-                preserveAspectRatio=True,
-                mask="auto",
-            )
-        except Exception:
-            pass  # logo fails gracefully — PDF still builds
-
-    # Domain badge
-    cv.setFillColor(_c(T["domain_badge"]))
-    cv.roundRect(20*mm, badge_y, 85*mm, 11*mm, 3, fill=1, stroke=0)
-    cv.setFillColor(HexColor("#FFFFFF"))
-    cv.setFont(FONT_BOLD, 8)
-    # Carlito has no U+25C6 diamond; U+25CF is present and reads
-    # the same at badge size. A missing glyph renders as a box.
-    cv.drawString(25*mm, badge_y + 4*mm, "\u25CF  " + domain_lbl)
-
-    # Title (word wrap at ~28 chars)
-    words, lines, line = title.split(), [], ""
-    for w in words:
-        test = (line + " " + w).strip()
-        if len(test) <= 28:
-            line = test
-        else:
-            if line: lines.append(line)
-            line = w
-    if line: lines.append(line)
-
-    cv.setFillColor(HexColor("#FFFFFF"))
-    # One size for the whole title, and one face: a line at a time, a
-    # title came out in two sizes. A long one grows upwards, because what
-    # is under it stays where it is.
-    size = 30 if max(map(len, lines), default=0) <= 20 else 24
-    face = (FONT_SERIF_BOLD if all(_has(FONT_SERIF_BOLD, ch) for ch in title)
-            else FONT_BOLD)
-    y_title = H / 2 + 20*mm + max(0, len(lines) - 2) * 11*mm
-    for ln in lines:
-        _draw_fitted(cv, 20*mm, y_title, ln, W - 44*mm, face, size,
-                     min_size=12)
-        y_title -= 11*mm
-
-    if subtitle:
-        cv.setFillColor(HexColor(T["accent2"]))
-        _draw_fitted(cv, 20*mm, H / 2 - 8*mm, subtitle, W - 48*mm,
-                     FONT_BODY, 10, min_size=7)
-    cv.setFillColor(_c(T["cover_accent"]))
-    cv.rect(20*mm, H / 2 - 14*mm, W - 37*mm, 1.5*mm, fill=1, stroke=0)
-
-    # KPI strip (up to 4)
-    kpis = kpis_preview[:4]
-    bw   = (W - 37*mm) / max(len(kpis), 1)
-    # The strip sat at the vertical midpoint and the meta bar at the foot,
-    # leaving a third of the cover as an empty navy band. Dropped to just
-    # above the meta bar it gives the page three bands — identity, title,
-    # figures — instead of two and a hole.
-    strip_y = 46*mm
-    for i, kpi in enumerate(kpis):
-        x = 20*mm + i * bw
-        cv.setFillColor(HexColor("#1A3A5C"))
-        cv.roundRect(x + 1.5, strip_y - 6*mm, bw - 3, 22*mm, 3,
-                     fill=1, stroke=0)
-        cv.setFillColor(HexColor(kpi.get("color", T["accent2"])))
-        # Shrink rather than slice: "100 / 100" is nine characters and
-        # any longer value was losing its tail mid-number.
-        _draw_fitted_centred(cv, x + bw / 2, strip_y + 9*mm,
-                             str(kpi.get("value", "")), bw - 8*mm,
-                             FONT_BOLD, 16, min_size=9)
-        cv.setFillColor(HexColor("#FFFFFF"))
-        cv.setFont(FONT_BOLD, 7)
-        cv.drawCentredString(x + bw / 2, strip_y + 3.5*mm,
-                             _fit_text(kpi.get("label", ""), 18))
-        cv.setFillColor(HexColor(T["accent2"]))
-        cv.setFont(FONT_BODY, 6.5)
-        cv.drawCentredString(x + bw / 2, strip_y - 1.5*mm,
-                             _fit_text(kpi.get("sub", ""), 20))
-
-    # Bottom meta
-    cv.setFillColor(HexColor("#0D1F3C"))
-    cv.rect(0, 0, W - 17*mm, 30*mm, fill=1, stroke=0)
-    cv.setFillColor(_c(T["cover_accent"]))
-    cv.rect(0, 30*mm, W - 17*mm, 1.2*mm, fill=1, stroke=0)
-    meta = [("PREPARED FOR", client_name)] if client_name else []
-    meta.append(("DATE", report_date))
-    prepared_by = named(config, "prepared_by")
-    if config.get("confidential"):
-        meta.append(("CLASSIFICATION", "CONFIDENTIAL"))
-    elif prepared_by:
-        # A dash under "CLASSIFICATION" is a field admitting it has
-        # nothing to say. The name of whoever is accountable for the
-        # analysis is worth more space on a cover than that.
-        meta.append(("PREPARED BY", prepared_by))
-    mw = (W - 37*mm) / max(len(meta), 1)
-    for i, (k, v) in enumerate(meta):
-        x = 20*mm + i * mw
-        cv.setFillColor(HexColor(T["accent2"]))
-        cv.setFont(FONT_BODY, 6.5); cv.drawString(x, 21*mm, k)
-        cv.setFillColor(HexColor("#FFFFFF"))
-        # Shrink to fit rather than slice. "Northwind Manufacturing"
-        # became "Northwind Manufacturin" on the cover of a client
-        # deliverable — the client's own name, misspelled, in the first
-        # thing they read.
-        _draw_fitted(cv, x, 13*mm, str(v), mw - 6*mm, FONT_BOLD, 8)
-
-    # The cover previously carried "Powered by Groq Llama 3.3 70B". Naming
-    # the model on the front page of a client deliverable invites the
-    # reader to discount everything behind it, and says nothing about
-    # whether the analysis is sound. Confidentiality marking belongs here
-    # instead.
-    if config.get("confidential"):
-        cv.setFillColor(HexColor(T["accent2"]))
-        cv.setFont(FONT_BODY, 6.5)
-        cv.drawRightString(W - 21*mm, 5*mm, "Confidential")
-    if mark:
-        cv.setFillColor(HexColor(T["accent2"]))
-        cv.setFont(FONT_BODY, 6.5)
-        cv.drawString(20*mm, 5*mm, mark)
-    cv.save()
-    buf.seek(0)
-    return buf.read()

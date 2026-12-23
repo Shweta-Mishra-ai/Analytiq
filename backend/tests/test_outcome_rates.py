@@ -14,6 +14,8 @@ importantly, check the things that must NOT come back: an effect too
 small to matter, one too uncertain to claim, and a column that defines
 the outcome rather than driving it.
 """
+import re
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -184,7 +186,9 @@ def test_every_insight_carries_an_action_and_its_evidence():
     out = rate_insights(_frame(), "churned", "churn")
     for insight in out["insights"]:
         assert insight.action.strip()
-        assert "p = " in insight.evidence
+        # The probability, as a figure or as a bound: never "p = 1.2e-14".
+        assert re.search(r"\bp [=<] 0\.\d+\b", insight.evidence), \
+            insight.evidence
         assert insight.impact.strip()
     assert out["actions"] and out["opportunities"]
 

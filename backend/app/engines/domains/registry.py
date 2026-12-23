@@ -644,7 +644,7 @@ register(DomainSpec(
     insight_fn=_insights_saas,
     outcome_keywords=("churned", "churn", "cancelled", "canceled", "renewed"),
     outcome_noun="churn",
-    pdf_theme="Dark Tech",
+    pdf_theme="Corporate Light",
     chart_metrics=("mrr", "arr", "monthlycharges", "totalcharges", "churn",
                    "expansion", "seats", "activeusers", "nps"),
     kpis=(
@@ -904,7 +904,7 @@ register(DomainSpec(
     insight_fn=_insights_energy,
     outcome_keywords=(),
     outcome_noun="",
-    pdf_theme="Dark Tech",
+    pdf_theme="Corporate Light",
     chart_metrics=("consumption", "kwh", "demand", "load", "emissions",
                    "co2", "cost"),
     kpis=(

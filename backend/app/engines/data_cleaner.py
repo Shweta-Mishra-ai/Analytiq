@@ -3,7 +3,9 @@ import re
 import pandas as pd
 import numpy as np
 from dataclasses import dataclass, field
-from typing import List, Dict, Any
+from typing import List, Dict, Any, Tuple
+from app.engines.present import num, plural
+from app.engines.statistics import far_out
 from app.services.dtypes import is_text_dtype
 
 logger = logging.getLogger(__name__)
@@ -599,7 +601,8 @@ def _clean_column(df: pd.DataFrame, col: str, report: CleaningReport,
         if ws_count > 0:
             df[col] = stripped
             s = df[col]
-            report.add(col, "{} values had leading/trailing spaces".format(ws_count),
+            report.add(col, "{} {} had leading/trailing spaces".format(
+                           ws_count, plural(ws_count, "value")),
                        "whitespace stripped", ws_count, 0, ws_count,
                        sql="UPDATE {{table}} SET {c} = TRIM({c}) WHERE {c} <> TRIM({c});".format(
                            c=_q(col)))
@@ -613,8 +616,7 @@ def _clean_column(df: pd.DataFrame, col: str, report: CleaningReport,
             if policy.drop_sparse_columns:
                 df.drop(columns=[col], inplace=True)
                 report.add(col,
-                           "{:.1f}% missing ({} cells)".format(
-                               missing_pct, missing),
+                           _gaps(missing, missing_pct),
                            "column dropped — too sparse",
                            "{} missing".format(missing), "removed", missing,
                            sql="ALTER TABLE {{table}} DROP COLUMN {};".format(
@@ -627,7 +629,7 @@ def _clean_column(df: pd.DataFrame, col: str, report: CleaningReport,
             # that away before anything has looked at it.
             report.retained_sparse[col] = round(missing_pct, 1)
             report.add(col,
-                       "{:.1f}% missing ({} cells)".format(missing_pct, missing),
+                       _gaps(missing, missing_pct),
                        "kept — too sparse for a reliable average, but the "
                        "pattern of presence may itself carry signal. Not "
                        "imputed: filling {:.0f}% of a column invents most of "
@@ -650,8 +652,7 @@ def _clean_column(df: pd.DataFrame, col: str, report: CleaningReport,
             # report can say why.
             report.informative_missingness.append(col)
             report.add(col,
-                       "{} missing values ({:.1f}%) — not missing at random".format(
-                           missing, missing_pct),
+                       _gaps(missing, missing_pct) + " — not missing at random",
                        "left as missing deliberately; the pattern of absence "
                        "predicts other columns and is reported as a finding",
                        "{} nulls".format(missing), "{} nulls".format(missing), 0,
@@ -677,8 +678,9 @@ def _clean_column(df: pd.DataFrame, col: str, report: CleaningReport,
                       "spread and correlations are partly synthetic"
                       if missing_pct >= 20 else "")
             report.add(col,
-                       "{} missing values ({:.1f}%)".format(missing, missing_pct),
-                       "filled with median ({:.4g}){}".format(median_val, caveat),
+                       _gaps(missing, missing_pct),
+                       "filled with median ({}){}".format(num(median_val),
+                                                          caveat),
                        "{} nulls".format(missing), 0, missing,
                        sql=("-- median of the non-null values, computed once and\n"
                             "-- written as a literal so the result is reproducible:\n"
@@ -694,8 +696,9 @@ def _clean_column(df: pd.DataFrame, col: str, report: CleaningReport,
                 fill_val = mode_vals[0]
                 df[col] = s.fillna(fill_val)
                 report.add(col,
-                           "{} missing values ({:.1f}%)".format(missing, missing_pct),
-                           "filled with mode ('{}')".format(str(fill_val)[:30]),
+                           _gaps(missing, missing_pct),
+                           "filled with the most common value ({})".format(
+                               str(fill_val)[:30]),
                            "{} nulls".format(missing), 0, missing,
                            sql=("-- most frequent value of {c}, written as a literal:\n"
                                 "--   SELECT {c} FROM {{table}} WHERE {c} IS NOT NULL\n"
@@ -705,7 +708,7 @@ def _clean_column(df: pd.DataFrame, col: str, report: CleaningReport,
             else:
                 df[col] = s.fillna("Unknown")
                 report.add(col,
-                           "{} missing values ({:.1f}%)".format(missing, missing_pct),
+                           _gaps(missing, missing_pct),
                            "filled with 'Unknown'",
                            "{} nulls".format(missing), 0, missing,
                            sql=("UPDATE {{table}} SET {c} = 'Unknown' "
@@ -729,10 +732,11 @@ def _clean_column(df: pd.DataFrame, col: str, report: CleaningReport,
                 lo = q1 - 3.0 * iqr   # 3x IQR = extreme outliers only
                 hi = q3 + 3.0 * iqr
                 extreme = ((df[col] < lo) | (df[col] > hi)).sum()
-                if extreme > 0:
+                if extreme > 0 and far_out(df[col], reach=3.0).any():
                     report.add(col,
-                               "{} extreme outliers (3x IQR: {:.2g} – {:.2g})".format(
-                                   extreme, lo, hi),
+                               "{} extreme {} (outside {} to {})".format(
+                                   extreme, plural(extreme, "outlier"),
+                                   num(lo), num(hi)),
                                "flagged — not removed (review recommended)",
                                extreme, extreme, extreme,
                                sql=("-- Flagged only. Nothing is deleted: an extreme value\n"
@@ -755,8 +759,8 @@ def _clean_column(df: pd.DataFrame, col: str, report: CleaningReport,
             if converted.notna().mean() > 0.95:
                 df[col] = converted
                 report.add(col,
-                           "boolean-like text values",
-                           "converted to bool (True/False)",
+                           "yes/no answers stored as text",
+                           "read as yes or no",
                            "text", "bool", len(df),
                            sql=("ALTER TABLE {{table}} ADD COLUMN {n} BOOLEAN;\n"
                                 "UPDATE {{table}} SET {n} = CASE\n"
@@ -767,6 +771,24 @@ def _clean_column(df: pd.DataFrame, col: str, report: CleaningReport,
                                 "-- ALTER TABLE {{table}} DROP COLUMN {c};\n"
                                 "-- ALTER TABLE {{table}} RENAME COLUMN {n} TO {c};").format(
                                     c=_q(col), n=_q(col + "_bool")))
+
+
+def _gaps(missing: int, pct: float) -> str:
+    return "{:,} missing {} ({:.1f}%)".format(
+        missing, plural(missing, "value"), pct)
+
+
+def filled_in(summary) -> Tuple[int, List[str]]:
+    """How many missing values were given one, and in which columns.
+
+    Two pages of the report said that nothing in it was estimated, over a
+    table listing the gaps that had been filled with a median.
+    """
+    done = [a for a in (summary or {}).get("actions") or []
+            if getattr(a, "applied", True)
+            and str(getattr(a, "action", "")).startswith("filled with")]
+    return (sum(int(getattr(a, "rows_affected", 0) or 0) for a in done),
+            [str(a.column) for a in done])
 
 
 def get_cleaning_summary(report: CleaningReport) -> dict:
@@ -797,7 +819,7 @@ def get_cleaning_summary(report: CleaningReport) -> dict:
             groups["flagged"].append(a)
         elif "whitespace" in issue_l or "spaces" in issue_l:
             groups["whitespace"].append(a)
-        elif "bool" in action_l or "convert" in action_l:
+        elif "read as" in action_l or "convert" in action_l:
             groups["type_fix"].append(a)
         else:
             groups["other"].append(a)

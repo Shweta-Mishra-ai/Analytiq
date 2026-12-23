@@ -30,7 +30,7 @@ import numpy as np
 import pandas as pd
 from scipy import stats as scipy_stats
 
-from app.engines.domains.base import is_id_column
+from app.engines.domains.base import is_clock, is_id_column
 
 logger = logging.getLogger(__name__)
 
@@ -166,7 +166,7 @@ def find_interactions(df: pd.DataFrame, max_results: int = 3
     try:
         cats = _usable_categoricals(df)
         nums = [c for c in df.select_dtypes(include="number").columns
-                if not is_id_column(c, df[c])
+                if not is_id_column(c, df[c]) and not is_clock(c)
                 and not str(c).endswith("__was_missing")]
         if len(cats) < 2 or not nums:
             return results

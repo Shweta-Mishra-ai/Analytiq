@@ -141,8 +141,11 @@ def test_correlation_heatmap_survives_a_read_only_frame():
     """np.fill_diagonal on .values raises on a read-only array; dataforge's
     version caught it and silently degraded to the first ten columns."""
     from app.engines.chart_exporter import make_correlation_heatmap
-    n = 200
-    df = pd.DataFrame({f"m{i}": np.random.rand(n) * (i + 1) for i in range(14)})
+    # Columns with something in common: noise has no matrix to draw.
+    rng = np.random.default_rng(0)
+    shared = rng.normal(size=200)
+    df = pd.DataFrame({f"m{i}": shared * (i % 3) + rng.normal(size=200)
+                       for i in range(14)})
     for c in df.columns:
         df[c].values.flags.writeable = False
     assert len(make_correlation_heatmap(df, "Correlation Matrix",

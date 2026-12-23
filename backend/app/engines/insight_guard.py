@@ -129,17 +129,16 @@ def guard_insights(insights: List) -> GuardResult:
     for ins in insights or []:
         try:
             if not _is_quantified(ins):
-                dropped.append((ins, "no figure a reader could check"))
+                dropped.append((ins, "gave no figure a reader could check"))
                 continue
             if _asserts_a_future(ins):
                 dropped.append(
-                    (ins, "stated a future outcome as fact rather than as a "
-                          "projection with its assumption"))
+                    (ins, "promised a result without saying what it "
+                          "assumes"))
                 continue
             if _asserts_causation(ins):
                 dropped.append(
-                    (ins, "asserted cause without saying what the data does "
-                          "not establish"))
+                    (ins, "named a cause that this data cannot show"))
                 continue
             kept.append(ins)
         except Exception:
@@ -160,8 +159,10 @@ def withheld_note(result: GuardResult) -> str:
     if not result.dropped:
         return ""
     reasons = sorted(set(result.drop_reasons))
+    several = len(result.dropped) != 1
     return (
-        "{} candidate finding(s) were produced by the analysis and withheld "
-        "from this report because they did not meet the evidence standard "
-        "applied throughout it ({}).".format(
-            len(result.dropped), "; ".join(reasons)))
+        "{} candidate finding{} produced by the analysis and withheld from "
+        "this report because {} did not meet the evidence standard applied "
+        "throughout it ({}).".format(
+            len(result.dropped), "s were" if several else " was",
+            "they" if several else "it", "; ".join(reasons)))

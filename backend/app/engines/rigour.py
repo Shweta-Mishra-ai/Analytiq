@@ -186,8 +186,8 @@ def assess_classifier(y_true, y_pred, y_proba=None,
             acc * 100, base * 100,
             "nothing" if lift <= 0 else "{:.1f} percentage points".format(
                 (acc - base) * 100),
-            "; ".join(r.capitalize() if i == 0 else r
-                      for i, r in enumerate(reasons)))
+            # Not capitalize(), which writes "AUC" as "Auc".
+            _first_up("; ".join(reasons)))
 
     return ModelVerdict(
         usable=usable, task="classification", baseline_score=round(base, 4),
@@ -197,6 +197,10 @@ def assess_classifier(y_true, y_pred, y_proba=None,
         minority_recall=(round(minority_recall, 4)
                          if minority_recall is not None else None),
         reason="; ".join(reasons), verdict=verdict)
+
+
+def _first_up(text: str) -> str:
+    return text[:1].upper() + text[1:]
 
 
 def assess_regressor(y_true, y_pred) -> ModelVerdict:
@@ -230,7 +234,7 @@ def assess_regressor(y_true, y_pred) -> ModelVerdict:
         verdict = ("No reliable predictive signal was found. {}. Predicting "
                    "the mean for every row would do about as well, so the "
                    "drivers below are not reported."
-                   ).format("; ".join(r.capitalize() for r in reasons))
+                   ).format(_first_up("; ".join(reasons)))
 
     return ModelVerdict(
         usable=usable, task="regression", baseline_score=0.0,

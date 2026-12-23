@@ -25,6 +25,9 @@ MODULES = [
     "app.engines.pdf.performance_page",
     "app.engines.pdf.predictive_sections",
     "app.engines.pdf.builder",
+    "app.engines.pdf.cover",
+    "app.engines.pdf.document",
+    "app.engines.pdf.layout",
 ]
 
 # Comfortably above today's largest module, far below the 1,664-line

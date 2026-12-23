@@ -82,7 +82,7 @@ def test_a_prediction_stated_as_fact_is_withheld():
              problem="Attrition is 27.8% and will reach 35% next quarter.",
              evidence="Current rate 27.8%, n=800")])
     assert result.kept == []
-    assert "projection" in result.dropped[0][1]
+    assert "without saying what it assumes" in result.dropped[0][1]
 
 
 def test_a_projection_that_names_itself_survives():

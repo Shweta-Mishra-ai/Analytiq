@@ -26,7 +26,8 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 import pandas as pd
 
-from app.services.dtypes import MONTH_END
+from app.engines import periods
+from app.engines.present import num as _num
 
 logger = logging.getLogger(__name__)
 
@@ -67,58 +68,43 @@ class ForecastResult:
     seasonal_periods: Optional[int] = None
     verdict: str = ""
     reason: str = ""
+    # The word for one period, and the ones the file holds only part of,
+    # which were not used.
+    grain: str = "month"
+    left_out: List[str] = field(default_factory=list)
 
 
 # ══════════════════════════════════════════════════════════
 #  SERIES PREPARATION
 # ══════════════════════════════════════════════════════════
 
-_FREQ_LABEL = {"D": "daily", "W": "weekly", "ME": "monthly",
-               "M": "monthly", "QE": "quarterly", "Q": "quarterly"}
-_SEASON = {"D": 7, "W": 52, "ME": 12, "M": 12, "QE": 4, "Q": 4}
-
-
-def _pick_frequency(index: pd.DatetimeIndex) -> str:
-    """The grain to forecast at.
-
-    Chosen from the median gap between observations rather than from the
-    row count: a year of daily data and a decade of monthly data have
-    similar lengths and want completely different treatment.
-    """
-    if len(index) < 3:
-        return MONTH_END
-    gap = pd.Series(index.sort_values()).diff().dt.days.median()
-    if gap is None or not np.isfinite(gap):
-        return MONTH_END
-    if gap <= 1.5:
-        return "D"
-    if gap <= 10:
-        return "W"
-    if gap <= 45:
-        return MONTH_END
-    return "QE"
+_FREQ_LABEL = {"day": "daily", "week": "weekly", "month": "monthly",
+               "quarter": "quarterly", "year": "yearly"}
+_SEASON = {"day": 7, "week": 52, "month": 12, "quarter": 4}
 
 
 def build_series(df: pd.DataFrame, date_col: str, value_col: str,
                  how: str = "sum") -> Optional[pd.Series]:
-    """A regular, gap-free series from an irregular event table."""
+    """A regular, gap-free series from an irregular event table.
+
+    By the month wherever there is a year of months, since that is what a
+    business plans by, and without a period the file only holds part of.
+    """
     try:
-        work = df[[date_col, value_col]].dropna()
-        if work.empty:
+        when = periods.as_dates(df[date_col])
+        values = pd.to_numeric(df[value_col], errors="coerce")
+        known = when.notna() & values.notna()
+        if not known.any():
             return None
-        work[date_col] = pd.to_datetime(work[date_col], errors="coerce")
-        work = work.dropna(subset=[date_col])
-        if work.empty:
-            return None
-        freq = _pick_frequency(pd.DatetimeIndex(work[date_col]))
-        series = (work.set_index(date_col)[value_col]
-                      .resample(freq).agg(how))
-        # Interior gaps are real zeros for a count and unknown for a level;
-        # forward-filling a level is the lesser distortion, and either way
-        # the gap is not evidence of a drop to nothing.
-        series = series.interpolate(limit_direction="both")
-        series.attrs["freq"] = freq
-        return series.dropna()
+        when = when[known]
+        grain = periods.for_a_projection(when, MIN_PERIODS)
+        series, left_out = periods.grouped(when, values[known], grain, how)
+        # A gap in a level is not evidence of a drop to nothing.
+        series = series.asfreq(periods.RULES[grain]).interpolate(
+            limit_direction="both").dropna()
+        series.attrs["grain"] = grain
+        series.attrs["left_out"] = left_out
+        return series
     except Exception:
         logger.debug("could not build a series for %r", value_col,
                      exc_info=True)
@@ -198,25 +184,26 @@ def forecast_series(series: pd.Series, horizon: int = 3,
     naive baseline scored the same way. Whichever wins is refitted on the
     whole series to produce the forecast.
     """
-    freq = series.attrs.get("freq", MONTH_END)
-    label = _FREQ_LABEL.get(freq, "period")
-    season = _SEASON.get(freq)
+    grain = series.attrs.get("grain", "month")
+    label = _FREQ_LABEL[grain]
+    season = _SEASON.get(grain)
     n = len(series)
 
     result = ForecastResult(
         column=column or str(series.name or "value"), date_col=date_col,
         freq=label, method="none", usable=False, n_periods=n,
         horizon=horizon,
-        history=[(str(i.date()), round(float(v), 4))
+        history=[(periods.name(i, grain), round(float(v), 4))
                  for i, v in series.tail(36).items()],
-        seasonal_periods=season)
+        seasonal_periods=season, grain=grain,
+        left_out=list(series.attrs.get("left_out", [])))
 
     if n < MIN_PERIODS:
         result.reason = ("only {} {} periods — a pattern cannot be "
                          "separated from noise below {}".format(
                              n, label, MIN_PERIODS))
         result.verdict = ("Not enough history to forecast. " +
-                          result.reason.capitalize() + ".")
+                          result.reason[:1].upper() + result.reason[1:] + ".")
         return result
 
     holdout = max(2, min(holdout, n // 4))
@@ -257,11 +244,12 @@ def forecast_series(series: pd.Series, horizon: int = 3,
             "periods (best improvement {:.0%})".format(max(result.skill, 0)))
         result.verdict = (
             "This series is best described as a level with noise around it. "
-            "Nothing tested predicted it better than assuming next {} looks "
-            "like this one, so no forecast is shown — the honest planning "
-            "figure is the current level, {} the typical swing of {}."
-            .format(label.rstrip("ly") if label.endswith("ly") else label,
-                    "plus or minus", _fmt(float(series.diff().abs().median()))))
+            "Nothing tested predicted it better than assuming the next {} "
+            "looks like this one, so no forecast is shown. The honest "
+            "planning figure is the current level of {}, plus or minus the "
+            "typical swing of {}."
+            .format(grain, _fmt(float(series.tail(4).mean())),
+                    _fmt(float(series.diff().abs().median()))))
         return result
 
     # Refit the winner on everything and project forward.
@@ -275,14 +263,17 @@ def forecast_series(series: pd.Series, horizon: int = 3,
     # compounds the further out the projection runs, and a flat band
     # understates the risk at the far end.
     spread = max(best_err, float(np.std(actual - candidates[best_name])))
-    future_index = pd.date_range(series.index[-1], periods=horizon + 1,
-                                 freq=freq)[1:]
-    for i, (idx, value) in enumerate(zip(future_index, full_pred), start=1):
+    # Sales cannot fall below nothing, and "between -554 and 1,639" says to
+    # a reader that whoever worked it out did not look at it.
+    floor = 0.0 if float(series.min()) >= 0 else -np.inf
+    ahead = periods.following(series.index[-1], grain, horizon)
+    for i, (opened, value) in enumerate(zip(ahead, full_pred), start=1):
         widen = spread * 1.96 * np.sqrt(i)
         result.points.append(ForecastPoint(
-            period=str(idx.date()), value=round(float(value), 4),
-            lower=round(float(value - widen), 4),
-            upper=round(float(value + widen), 4)))
+            period=periods.name(opened, grain),
+            value=round(max(float(value), floor), 4),
+            lower=round(max(float(value - widen), floor), 4),
+            upper=round(max(float(value + widen), floor), 4)))
 
     result.usable = True
     last = result.points[-1]
@@ -291,14 +282,15 @@ def forecast_series(series: pd.Series, horizon: int = 3,
                  else "below" if last.value < current else "level with")
     change = abs(last.value - current)
     result.verdict = (
-        "Projected over the next {} {} periods to {}, which is {} {} the "
-        "current {}. The range at that point is {} to {}. {} was selected "
-        "because it predicted held-out periods {:.0%} more accurately than "
-        "carrying the last value forward."
-    ).format(horizon, label, _fmt(last.value),
-             _fmt(change) if direction != "level with" else "",
-             direction, _fmt(current), _fmt(last.lower), _fmt(last.upper),
-             best_name, result.skill)
+        "Projected at {} for {}, which is {}{} the {} of {}. The range at "
+        "that point is {} to {}. {} was selected because it predicted "
+        "held-out {}s {:.0%} more accurately than carrying the last value "
+        "forward."
+    ).format(_fmt(last.value), last.period,
+             _fmt(change) + " " if direction != "level with" else "",
+             direction, _fmt(current), periods.name(series.index[-1], grain),
+             _fmt(last.lower), _fmt(last.upper), best_name, grain,
+             result.skill)
     return result
 
 
@@ -314,13 +306,7 @@ def _refit(series: pd.Series, method: str, horizon: int,
 
 
 def _fmt(v: float) -> str:
-    if v is None or not np.isfinite(v):
-        return "—"
-    if abs(v) >= 1_000_000:
-        return "{:,.1f}M".format(v / 1_000_000)
-    if abs(v) >= 1000:
-        return "{:,.0f}".format(v)
-    return "{:,.2f}".format(v)
+    return _num(v)
 
 
 # ══════════════════════════════════════════════════════════
@@ -410,7 +396,7 @@ def run_forecast(df: pd.DataFrame, date_col: Optional[str] = None,
     how = "sum"
     try:
         from app.engines.chart_exporter import _agg_for_metric
-        how, _is_score = _agg_for_metric(v)
+        how, _is_score = _agg_for_metric(v, df[v])
     except Exception:
         logger.debug("aggregation lookup failed for %r", v, exc_info=True)
     series = build_series(df, d, v, how=how)

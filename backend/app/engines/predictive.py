@@ -79,6 +79,12 @@ def pick_heatmap_dims(df: pd.DataFrame, target_col: str):
         return None
 
 
+def _edge(x: float) -> str:
+    """Where a band begins or ends: 2.5, 40, 57,121. "%g" printed the
+    last as 57121 and 1,234,567 as 1.23457e+06."""
+    return _present.num(x) if abs(x) >= 1000 else "{:g}".format(x)
+
+
 def find_top_cluster(df: pd.DataFrame, target_col: str) -> Optional[TopCluster]:
     """
     The single most concrete, actionable finding: the 2-way segment that
@@ -105,7 +111,10 @@ def find_top_cluster(df: pd.DataFrame, target_col: str) -> Optional[TopCluster]:
             if is_categorical_like(s) or s.nunique() <= 6:
                 if 2 <= s.nunique(dropna=True) <= 12:
                     seg_cols.append(c)
-                    work[c] = s.astype(str)
+                    # As the file has it. str() made a job level of 2 into
+                    # "2.0", and records with no answer into a group of
+                    # their own, called "nan".
+                    work[c] = s.map(_present.value, na_action="ignore")
             elif pd.api.types.is_numeric_dtype(s) and s.nunique() > 8 \
                     and any(k in c.lower() for k in
                             ("year", "tenure", "age", "income", "salary", "hour",
@@ -118,13 +127,13 @@ def find_top_cluster(df: pd.DataFrame, target_col: str) -> Optional[TopCluster]:
                         for k in range(len(edges) - 1):
                             lo, hi = edges[k], edges[k + 1]
                             if k == 0:
-                                labels.append(f"≤ {hi:g}")
+                                labels.append(f"≤ {_edge(hi)}")
                             elif k == len(edges) - 2:
-                                labels.append(f"> {lo:g}")
+                                labels.append(f"> {_edge(lo)}")
                             else:
-                                labels.append(f"{lo:g}–{hi:g}")
+                                labels.append(f"{_edge(lo)}–{_edge(hi)}")
                         band = pd.cut(s, bins=edges, labels=labels,
-                                      include_lowest=True).astype(str)
+                                      include_lowest=True).astype(object)
                         work[c + "__band"] = band
                         if 2 <= band.nunique() <= 6:
                             seg_cols.append(c + "__band")
@@ -719,8 +728,11 @@ def compute_drivers(df: pd.DataFrame, target_col: str,
                 for c in drivers2:
                     if c in num.columns:
                         med = float(hi_rows[c].median())
+                        # A satisfaction of 2 is "2" and not "2.00".
+                        whole = (hi_rows[c].dropna() % 1 == 0).all()
                         bits.append("{} around {}".format(
-                            _present.label(c), _present.num(med)))
+                            _present.label(c),
+                            _edge(med) if whole else _present.num(med)))
                     elif c in cats:
                         mode_val = hi_rows[c].mode()
                         if len(mode_val):

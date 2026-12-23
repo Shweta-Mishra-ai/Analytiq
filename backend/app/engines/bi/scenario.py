@@ -14,6 +14,7 @@ logger = logging.getLogger(__name__)
 from typing import Optional
 
 from app.engines.bi.results import ScenarioResult
+from app.engines.statistics import format_p
 from app.services.stat_guards import is_restatement
 
 
@@ -123,11 +124,11 @@ def analyze_scenario(
         "If {} {} by {:.0f}% (from an average of {:.2f} to {:.2f}), the "
         "historical relationship in this dataset projects {} would move "
         "from {:.2f} to {:.2f} ({:+.1f}%). This relationship explains "
-        "{:.0f}% of the variance in {} (R\u00b2={:.2f}, p={:.4f}).".format(
+        "{:.0f}% of the variance in {} (R\u00b2={:.2f}, {}).".format(
             driver_col, direction, abs(change_pct), driver_mean,
             driver_mean + driver_delta, target_col, target_mean,
             projected_target, projected_change_pct,
-            r_squared * 100, target_col, r_squared, p_value)
+            r_squared * 100, target_col, r_squared, format_p(p_value))
     )
     if restates:
         interpretation += (

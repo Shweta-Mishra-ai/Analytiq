@@ -25,8 +25,9 @@ logger = logging.getLogger(__name__)
 # Everything a reader sees goes through present: column names as
 # words rather than identifiers, numbers as figures rather than
 # scientific notation.
-from app.engines.present import (label as _L, num as _N,
+from app.engines.present import (label as _L, num as _N, signed,
                                  truncate as _T)
+from app.engines.statistics import format_p
 
 # A segment gap has to clear one of these to be worth a client's attention:
 # either the groups differ by a quarter, or by a quarter of the column's own
@@ -129,21 +130,18 @@ def _insights_general(df: pd.DataFrame, stats: Dict, corrs: List) -> Dict:
                     _L(col), "right" if skew > 0 else "left",
                     _N(mean), _N(median)))
 
-    for corr in corrs[:3]:
-        if corr.get("strength") in ("strong", "moderate"):
-            # correlations() computes the real p-value — report it instead of
-            # asserting "statistically significant" unconditionally.
+    for corr in [c for c in corrs if not c.get("arithmetic")][:3]:
+        # One that chance could have made is not a finding, and saying "not
+        # significant" after it did not make it one.
+        if abs(corr["r"]) >= 0.4 and corr.get("significant"):
             p = corr.get("p")
-            if corr.get("significant"):
-                sig_txt = "p<0.001" if (p is not None and p < 0.001) else \
-                          ("p={:.3f}".format(p) if p is not None else "significant")
-            else:
-                sig_txt = "not significant (p={:.2f})".format(p) if p is not None \
-                          else "significance unknown"
             findings.append(
-                "{} {} relationship: '{}' and '{}' (r={:.2f}, {})".format(
-                    corr["strength"].title(), corr["direction"],
-                    corr["col_a"], corr["col_b"], corr["r"], sig_txt))
+                "{} and {} {} (r = {}, {}{}).".format(
+                    _L(corr["col_a"]), _L(corr["col_b"]),
+                    "rise and fall together" if corr["r"] > 0
+                    else "move in opposite directions",
+                    signed(corr["r"], 2), corr["strength"],
+                    "" if p is None else ", " + format_p(p)))
 
     # ── Generic opportunity detection — works on ANY column names ────────────
     # Looks for P90/median uplift potential, high-variability improvement room
@@ -435,7 +433,7 @@ def _best_segment_difference(df: pd.DataFrame, num_cols) -> dict | None:
                 if best is None or score > best["h"]:
                     best = {
                         "cat": cat, "num": num, "h": float(h),
-                        "ptxt": "p<0.001" if p < 0.001 else "p={:.3f}".format(p),
+                        "ptxt": format_p(p),
                         "k": len(groups), "n": len(sub),
                         "lo_seg": str(med.index[0])[:30], "hi_seg": str(med.index[-1])[:30],
                         "lo": lo, "hi": hi,

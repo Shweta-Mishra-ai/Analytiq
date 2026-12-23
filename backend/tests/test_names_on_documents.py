@@ -303,7 +303,9 @@ def test_every_report_goes_through_the_one_guard():
     for folder, _, files in os.walk(app):
         for name in files:
             path = os.path.join(folder, name)
-            if not name.endswith(".py") or path.endswith("pdf/primitives.py"):
+            # layout.py asks whether a block is one; it makes none.
+            if not name.endswith(".py") or path.endswith(
+                    ("pdf/primitives.py", "pdf/layout.py")):
                 continue
             tree = ast.parse(open(path, encoding="utf-8").read())
             elsewhere += [

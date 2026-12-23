@@ -2,37 +2,151 @@
 engines/charts/plots.py — drawing one chart.
 
 Each function here turns a frame and a pair of columns into PNG bytes.
-They share the palette and axis rules from style.py and know nothing
-about which chart a report should contain — that is selection.py's job.
+What a chart shows is worked out in figures.py, how it looks is decided in
+style.py, and which charts a report should contain is selection.py's job.
+
+A picture carries no title and no caption. The page prints those as text,
+from `title` and from the sentence stored in the file: a heading inside a
+picture as well said everything twice, in another typeface.
 """
 from __future__ import annotations
 
 import logging
+import re
 
-import matplotlib
-matplotlib.use("Agg")                      # no display; PNG bytes only
-import matplotlib.pyplot as plt            # noqa: E402
+import numpy as np
 import pandas as pd
+from matplotlib.colors import LinearSegmentedColormap, to_rgb
+from matplotlib.ticker import FuncFormatter, MaxNLocator
 
-from app.engines import present as _present                        # noqa: E402
-
+from app.engines.charts import figures
+from app.engines.charts.style import (
+    WIDE, _canvas, _look, _pretty, fig_to_bytes, reader, redrawable,
+)
+from app.engines.palette import CATEGORICAL_DARK, CATEGORICAL_LIGHT
+from app.engines.pdf_primitives import truncate_label
+from app.engines.present import value as _value
 
 logger = logging.getLogger(__name__)
 
+SMALL = 7.5
+TEXT = 8.5
 
 
-from app.engines.pdf_primitives import truncate_label
-from app.services.dtypes import MONTH_END
-from app.engines.palette import (STATUS_DARK as _STATUS_DARK,
-                                 STATUS_LIGHT as _STATUS_LIGHT)
-from app.engines.charts.style import (
-    _agg_for_metric, _apply_style, _axis_label, _footnote, _gap_headline,
-    _get_colors, _get_style, _pretty, _reference_line, _single_color,
-    _tick_budget,
-    fig_to_bytes,
-)
+# ══════════════════════════════════════════════════════════
+#  BARS
+# ══════════════════════════════════════════════════════════
+
+_MONTHS = ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep",
+           "oct", "nov", "dec")
+_DAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+_STEPS = ("very low", "low", "medium", "moderate", "mid", "high", "very high")
+_SIZES = ("xs", "s", "m", "l", "xl", "xxl")
 
 
+def _natural_order(names):
+    """The names in the order anybody would list them, or None.
+
+    Months, weekdays, bands and grades have an order of their own. Ranked
+    by size they read as shuffled: "Mar, Nov, Jan, Aug".
+    """
+    low = [str(n).strip().lower() for n in names]
+    for known in (_MONTHS, _DAYS):
+        if all(n[:3] in known for n in low):
+            return sorted(range(len(low)), key=lambda i: known.index(low[i][:3]))
+    for known in (_STEPS, _SIZES):
+        if all(n in known for n in low):
+            return sorted(range(len(low)), key=lambda i: known.index(low[i]))
+    # "18-25", "Under 18", "65+", "0 - 5 years", "Q1".
+    bands = [re.match(r"^(<|under |below |up to |q)?\s*(\d+(?:\.\d+)?)"
+                      r"\s*(?:(?:-|\u2013|to)\s*\d+(?:\.\d+)?|\+|$|\s)", n)
+             for n in low]
+    if all(bands):
+        return sorted(range(len(low)), key=lambda i: (
+            float(bands[i].group(2)),
+            0 if bands[i].group(1) in ("<", "under ", "below ") else 1))
+    return None
+
+
+def _halo(look):
+    """Lets a number stand on a line without being struck through by it."""
+    return {"facecolor": look["paper"], "edgecolor": "none", "pad": 0.8}
+
+
+def _bars(shown: "figures.Grouped", theme_name: str, title: str) -> bytes:
+    look = _look(theme_name)
+    values = shown.values.head(shown.drawn)
+    write = reader(values, shown.share)
+    order = _natural_order(values.index)
+    if order is not None:
+        values = values.iloc[order]
+    names = [_value(n) for n in values.index]
+    numbers = values.to_numpy(dtype=float)
+    where = np.arange(len(names))
+
+    # Columns only for groups that run in an order and whose names fit
+    # under them; anything else is a list, and a list is read downwards.
+    upright = order is not None and 4 <= len(names) <= 12 and \
+        max(len(n) for n in names) <= 48 // len(names) + 2
+
+    if upright:
+        fig, ax = _canvas(look, 2.7)
+        ax.bar(where, numbers, width=0.62, color=look["mark"])
+        ax.set_xticks(where, names)
+        ax.tick_params(axis="x", labelsize=TEXT, colors=look["ink"])
+        ax.set_yticks([])
+        ax.axhline(0, color=look["rule"], lw=0.8, zorder=3)
+        ax.axhline(shown.reference, color=look["soft"], lw=0.9,
+                   ls=(0, (4, 3)), zorder=2)
+        ax.annotate("{}\n{}".format(shown.reference_label,
+                                    write(shown.reference)),
+                    xy=(1, shown.reference), xycoords=("axes fraction", "data"),
+                    xytext=(4, 0), textcoords="offset points", va="center",
+                    fontsize=SMALL, color=look["soft"])
+        for x, v in zip(where, numbers):
+            ax.annotate(write(v), xy=(x, v), xytext=(0, 3 if v >= 0 else -3),
+                        textcoords="offset points", ha="center",
+                        va="bottom" if v >= 0 else "top", fontsize=TEXT,
+                        color=look["ink"], bbox=_halo(look), zorder=4)
+        ax.set_ylabel(shown.measure, fontsize=SMALL, color=look["soft"])
+        ax.margins(x=0.02, y=0.12)
+    else:
+        n = len(names)
+        fig, ax = _canvas(look, 0.62 + (0.32 if n <= 6 else 0.28
+                                        if n <= 10 else 0.265) * n)
+        ax.barh(where, numbers, height=0.62, color=look["mark"])
+        ax.set_yticks(where, [truncate_label(name, 34) for name in names])
+        ax.tick_params(axis="y", labelsize=TEXT, colors=look["ink"])
+        ax.set_ylim(n - 0.45, -0.55)
+        ax.set_xticks([])
+        ax.axvline(0, color=look["rule"], lw=0.8, zorder=3)
+        ax.axvline(shown.reference, color=look["soft"], lw=0.9,
+                   ls=(0, (4, 3)), zorder=2)
+        ax.annotate("{} {}".format(shown.reference_label,
+                                   write(shown.reference)),
+                    xy=(shown.reference, 1), xycoords=("data",
+                                                       "axes fraction"),
+                    xytext=(0, 3), textcoords="offset points", ha="center",
+                    va="bottom", fontsize=SMALL, color=look["soft"])
+        for y, v in zip(where, numbers):
+            ax.annotate(write(v), xy=(v, y), xytext=(4 if v >= 0 else -4, 0),
+                        textcoords="offset points", va="center",
+                        ha="left" if v >= 0 else "right", fontsize=TEXT,
+                        color=look["ink"], bbox=_halo(look), zorder=4)
+        label = shown.measure
+        if len(shown.values) > len(names):
+            label += "  (the {} largest of {} groups)".format(
+                len(names), len(shown.values))
+        ax.set_xlabel(label, fontsize=SMALL, color=look["soft"], loc="left")
+        ax.margins(x=0.01)
+        if numbers.min() < 0:
+            # Its value stands to the left of it, over the names.
+            low, high = ax.get_xlim()
+            ax.set_xlim(low - 0.10 * (high - low), high)
+    return fig_to_bytes(fig, said=shown.finding())
+
+
+@redrawable
 def make_bar_chart(
     df: pd.DataFrame,
     x_col: str,
@@ -41,250 +155,12 @@ def make_bar_chart(
     theme_name: str = "Corporate Light",
     top_n: int = 15,
 ) -> bytes:
-    """Smart bar: mean for score/rating metrics, sum for revenue/count metrics.
-    Fixes the bug where satisfaction_level (0-1 range) displayed as 2,544 (count)."""
-    style  = _get_style(theme_name)
-    colors = _get_colors(theme_name)
-
-    agg_func, is_score = _agg_for_metric(y_col)
-    fmt      = "{:.3f}" if is_score else "{:,.0f}"
-    # The axis is named after the aggregation actually performed. It was
-    # named from is_score, which is a different question, so a chart of
-    # mean monthly income carried an axis reading "Total Monthly Income".
-    y_label  = _axis_label(y_col, agg_func)
-
-    agg = (df.groupby(x_col)[y_col]
-             .agg(agg_func)
-             .reset_index()
-             .sort_values(y_col, ascending=False)
-             .head(top_n))
-
-    org_avg, avg_label = _reference_line(df, y_col, agg, agg_func)
-    bar_colors = [colors[0] if v >= org_avg else "#64748B"  # slate-500 — below avg
-                  for v in agg[y_col]]
-
-    fig, ax = plt.subplots(figsize=(10, 5))
-    fig.patch.set_facecolor(style["figure.facecolor"])
-    _apply_style(ax, style)
-
-    bars = ax.bar(
-        range(len(agg)), agg[y_col],
-        color=bar_colors, alpha=0.88,
-        edgecolor=style["axes.edgecolor"], linewidth=0.5
-    )
-
-    for bar in bars:
-        h = bar.get_height()
-        ax.text(
-            bar.get_x() + bar.get_width() / 2,
-            h * 1.012,
-            fmt.format(h),
-            ha="center", va="bottom",
-            fontsize=8, color=style["text.color"], fontweight="bold"
-        )
-
-    ax.axhline(org_avg, color=(colors[1] if len(colors) > 1 else "#888888"),
-               linestyle="--", linewidth=1.2, alpha=0.7,
-               label="{}: {}".format(avg_label, fmt.format(org_avg)))
-    ax.legend(fontsize=8, framealpha=0)
-
-    ax.set_xticks(range(len(agg)))
-    # Three short category names were being tilted 35°, which reads as a
-    # chart that ran out of room when it had not. Rotate only when the
-    # labels genuinely will not sit side by side.
-    _tick_text = [truncate_label(str(v), _tick_budget(len(agg), 14))
-                  for v in agg[x_col]]
-    _crowded = (len(_tick_text) > 6
-                or max((len(t) for t in _tick_text), default=0) > 10)
-    ax.set_xticklabels(
-        _tick_text,
-        rotation=30 if _crowded else 0,
-        ha="right" if _crowded else "center",
-        fontsize=8.5,
-    )
-    ax.set_ylabel(y_label, fontsize=9, color=style["axes.labelcolor"])
-    # Headline states the finding; the descriptive title becomes the subtitle
-    headline = _gap_headline(agg, x_col, y_col, fmt)
-    desc = title or "{} by {}".format(y_label, _pretty(x_col))
-    if headline:
-        ax.set_title(headline, fontsize=11.5, fontweight="bold",
-                     color=style["text.color"], pad=18, loc="left")
-        ax.text(0, 1.02, desc, transform=ax.transAxes,
-                fontsize=8.5, color="#64748B")
-    else:
-        ax.set_title(desc, fontsize=11, fontweight="bold",
-                     color=style["text.color"], pad=12)
-    _footnote(fig, int(df[[x_col, y_col]].dropna().shape[0]), style,
-              note="aggregation: " + agg_func)
-    fig.tight_layout()
-    return fig_to_bytes(fig, dpi=170)
-
-
-def make_line_chart(
-    df: pd.DataFrame,
-    x_col: str,
-    y_col: str,
-    title: str = "",
-    theme_name: str = "Corporate Light",
-) -> bytes:
-    """
-    Smart line chart:
-    - If x is datetime: aggregate by month
-    - If x is numeric with >50 unique values: bin into 20 buckets
-    - If x is categorical: bar chart style instead
-    - Otherwise: plot directly
-    """
-    style  = _get_style(theme_name)
-    colors = _get_colors(theme_name)
-
-    data = df[[x_col, y_col]].dropna().copy()
-
-    fig, ax = plt.subplots(figsize=(10, 5))
-    fig.patch.set_facecolor(style["figure.facecolor"])
-    _apply_style(ax, style)
-
-    x_is_datetime = pd.api.types.is_datetime64_any_dtype(data[x_col])
-    x_is_numeric  = pd.api.types.is_numeric_dtype(data[x_col])
-    n_unique      = data[x_col].nunique()
-
-    if x_is_datetime:
-        # Aggregate by month
-        data[x_col] = pd.to_datetime(data[x_col])
-        data = data.set_index(x_col).resample(MONTH_END)[y_col].mean().reset_index()
-        x_vals = range(len(data))
-        y_vals = data[y_col].values
-        labels = [str(d)[:7] for d in data[x_col]]
-
-    elif x_is_numeric and n_unique > 50:
-        # Bin into 20 buckets for clean trend
-        data["_bin"] = pd.cut(data[x_col], bins=20)
-        agg = data.groupby("_bin")[y_col].mean().reset_index()
-        agg = agg.dropna()
-        x_vals = range(len(agg))
-        y_vals = agg[y_col].values
-        labels = [truncate_label(str(b), 10) for b in agg["_bin"]]
-
-    elif x_is_numeric and n_unique <= 50:
-        # Sort and plot directly
-        data = data.sort_values(x_col)
-        x_vals = range(len(data))
-        y_vals = data[y_col].values
-        labels = [str(v) for v in data[x_col]]
-
-    else:
-        # Categorical x — aggregate by mean
-        agg = data.groupby(x_col)[y_col].mean().reset_index().sort_values(y_col, ascending=False).head(15)
-        x_vals = range(len(agg))
-        y_vals = agg[y_col].values
-        labels = [truncate_label(str(v), _tick_budget(len(agg), 12))
-                  for v in agg[x_col]]
-
-    ax.plot(
-        x_vals, y_vals,
-        color=colors[0], linewidth=2.5,
-        marker="o", markersize=4,
-        markerfacecolor=colors[1],
-        markeredgecolor=colors[0]
-    )
-    ax.fill_between(x_vals, y_vals, alpha=0.12, color=colors[0])
-
-    # X axis labels — max 10
-    step = max(1, len(labels) // 10)
-    ax.set_xticks(list(x_vals)[::step])
-    ax.set_xticklabels(labels[::step], rotation=35, ha="right", fontsize=8)
-
-    ax.set_ylabel(_pretty(y_col), fontsize=9, color=style["axes.labelcolor"])
-    # Headline: direction and size of the change across the period
-    try:
-        first_v, last_v = float(y_vals[0]), float(y_vals[-1])
-        if first_v != 0 and len(y_vals) >= 3:
-            chg = (last_v - first_v) / abs(first_v) * 100
-            word = "up" if chg > 1 else "down" if chg < -1 else "flat"
-            # "{:.3g}" turned 2,780 into "2.78e+03". Scientific
-            # notation is correct and unreadable, and it appeared in the
-            # headline of a chart on page one of a client report.
-            # present.num() is the same formatter the tables use.
-            headline = "{} {} {:.0f}% across the period ({} → {})".format(
-                _pretty(y_col), word, abs(chg),
-                _present.num(first_v), _present.num(last_v)) \
-                if word != "flat" else \
-                "{} is stable across the period (about {})".format(
-                    _pretty(y_col), _present.num(last_v))
-            ax.set_title(headline, fontsize=11.5, fontweight="bold",
-                         color=style["text.color"], pad=18, loc="left")
-            ax.text(0, 1.02, title or "{} Over Time".format(_pretty(y_col)),
-                    transform=ax.transAxes, fontsize=8.5, color="#64748B")
-        else:
-            raise ValueError("headline not computable")
-    except Exception:
-        ax.set_title(title or "{} Over Time".format(_pretty(y_col)),
-                     fontsize=11, fontweight="bold",
-                     color=style["text.color"], pad=10)
-    _footnote(fig, int(len(df[[x_col, y_col]].dropna())), style)
-    fig.tight_layout()
-    return fig_to_bytes(fig)
-
-
-def make_histogram(
-    df: pd.DataFrame,
-    col: str,
-    title: str = "",
-    theme_name: str = "Corporate Light",
-    bins: int = 25,
-) -> bytes:
-    style  = _get_style(theme_name)
-    colors = _get_colors(theme_name)
-    data   = df[col].dropna()
-
-    fig, ax = plt.subplots(figsize=(10, 5))
-    fig.patch.set_facecolor(style["figure.facecolor"])
-    _apply_style(ax, style)
-
-    # One distribution is one series, so it wears the single-series
-    # colour. The mean and median lines are annotations, not series, and
-    # take reserved status colours — taking them from categorical slots
-    # 3 and 4 meant a chart with three real series and a mean line drew
-    # two different things in the same hue.
-    ax.hist(data, bins=bins, color=_single_color(theme_name),
-            alpha=0.9, edgecolor=style["figure.facecolor"],
-            linewidth=0.4)
-
-    mean_val   = data.mean()
-    median_val = data.median()
-    _stat = _STATUS_DARK if theme_name == "Dark Tech" else _STATUS_LIGHT
-
-    ax.axvline(mean_val, color=_stat["critical"],
-               linestyle="--", linewidth=1.6,
-               label="Mean: {}".format(_present.num(mean_val)))
-    ax.axvline(median_val, color=_stat["good"],
-               linestyle=":", linewidth=1.6,
-               label="Median: {}".format(_present.num(median_val)))
-    ax.legend(fontsize=8, frameon=False)
-
-    ax.set_xlabel(_pretty(col), fontsize=9, color=style["axes.labelcolor"])
-    ax.set_ylabel("Frequency", fontsize=9, color=style["axes.labelcolor"])
-    # Headline: typical value + spread — what a reader actually needs.
-    # "{:.2f}" printed "Typical revenue is 2334.97 (P10 529.19 – P90
-    # 4874.76)": four decimals nobody needs and no separator on numbers
-    # in the thousands.
-    try:
-        p10, p90 = float(data.quantile(0.10)), float(data.quantile(0.90))
-        headline = "Typical {} is {} (middle 80% runs {} to {})".format(
-            _pretty(col), _present.num(median_val),
-            _present.num(p10), _present.num(p90))
-        ax.set_title(headline, fontsize=11.5, fontweight="bold",
-                     color=style["text.color"], pad=18, loc="left")
-        ax.text(0, 1.02, title or "Distribution of {}".format(_pretty(col)),
-                transform=ax.transAxes, fontsize=8.5,
-                color=style["axes.labelcolor"], alpha=0.7)
-    except Exception:
-        logger.warning("histogram headline failed", exc_info=True)
-        ax.set_title(title or "Distribution of {}".format(_pretty(col)),
-                     fontsize=11, fontweight="bold",
-                     color=style["text.color"], pad=10)
-    _footnote(fig, int(len(data)), style)
-    fig.tight_layout()
-    return fig_to_bytes(fig)
+    """One measure across the groups of a column: totals of what adds up,
+    averages of what does not, rates of a yes-or-no column."""
+    shown = figures.by_group(df, x_col, y_col, top_n)
+    if shown is None or len(shown.values) < 2:
+        return None
+    return _bars(shown, theme_name, title)
 
 
 def make_ranked_bar_chart(
@@ -294,369 +170,395 @@ def make_ranked_bar_chart(
     title: str = "",
     theme_name: str = "Corporate Light",
 ) -> bytes:
-    """Horizontal ranked bar — clearer than a pie chart for comparing
-    many roughly-equal categories on a score metric."""
-    style  = _get_style(theme_name)
-    colors = _get_colors(theme_name)
+    """The same chart, of the fifteen largest. It sorted the other way and
+    took the first fifteen, so of thirty groups it showed the smallest."""
+    return make_bar_chart(df, x_col, y_col, title, theme_name)
 
-    agg_func, is_score = _agg_for_metric(y_col)
-    fmt      = "{:.3f}" if is_score else "{:,.0f}"
 
-    agg = (df.groupby(x_col)[y_col]
-             .agg(agg_func)
-             .reset_index()
-             .sort_values(y_col, ascending=True)
-             .head(15))
+# ══════════════════════════════════════════════════════════
+#  LINES
+# ══════════════════════════════════════════════════════════
 
-    org_avg, avg_label = _reference_line(df, y_col, agg, agg_func)
-    bar_colors = [colors[0] if v >= org_avg else "#64748B"
-                  for v in agg[y_col]]
+def _time_axis(ax, look, names):
+    step = max(1, int(np.ceil(len(names) / 8)))
+    at = list(range(0, len(names), step))
+    ax.set_xticks(at, [names[i] for i in at])
+    ax.spines["bottom"].set_visible(True)
+    ax.spines["bottom"].set_color(look["rule"])
 
-    fig, ax = plt.subplots(figsize=(9, max(4, len(agg) * 0.45)))
-    fig.patch.set_facecolor(style["figure.facecolor"])
-    _apply_style(ax, style)
 
-    bars = ax.barh(
-        range(len(agg)), agg[y_col],
-        color=bar_colors, alpha=0.88,
-        edgecolor=style["axes.edgecolor"], linewidth=0.5
-    )
+def _value_axis(ax, look, write):
+    ax.yaxis.set_major_locator(MaxNLocator(4))
+    ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _pos: write(v)))
+    ax.grid(True, axis="y", color=look["rule"], lw=0.5)
 
-    for bar in bars:
-        w = bar.get_width()
-        ax.text(w * 1.005, bar.get_y() + bar.get_height() / 2,
-                fmt.format(w), va="center", ha="left", fontsize=8,
-                color=style["text.color"], fontweight="bold")
 
-    ax.axvline(org_avg, color=(colors[3] if len(colors) > 3 else colors[1]),
-               linestyle="--", linewidth=1.2, alpha=0.7,
-               label="{}: {}".format(avg_label, fmt.format(org_avg)))
-    ax.legend(fontsize=8, framealpha=0)
+def _from_zero(numbers) -> bool:
+    """Whether a line can start from nothing and still show its shape. A
+    rating that lives between 3.9 and 4.2 would be drawn flat along the
+    top."""
+    low, high = float(np.min(numbers)), float(np.max(numbers))
+    return low >= 0 and low <= 0.7 * high
 
-    ax.set_yticks(range(len(agg)))
-    ax.set_yticklabels(
-        [truncate_label(str(v), _tick_budget(len(agg), 16))
-         for v in agg[x_col]], fontsize=9)
-    ax.set_xlabel(_axis_label(y_col, agg_func),
-                  fontsize=9, color=style["axes.labelcolor"])
-    headline = _gap_headline(agg.sort_values(y_col, ascending=False), x_col, y_col, fmt)
-    desc = title or "{} Ranking by {}".format(
-        _pretty(y_col), _pretty(x_col))
-    if headline:
-        ax.set_title(headline, fontsize=11.5, fontweight="bold",
-                     color=style["text.color"], pad=18, loc="left")
-        ax.text(0, 1.02, desc, transform=ax.transAxes,
-                fontsize=8.5, color="#64748B")
+
+def _heights(ax, numbers, room: float):
+    """Where the value axis starts and stops, with room over the highest
+    point: pinned to zero first, the axis stopped at the line's own top
+    and cut the thickness of it off."""
+    low, high = float(np.min(numbers)), float(np.max(numbers))
+    if _from_zero(numbers):
+        ax.set_ylim(0, (high or 1.0) * (1 + room))
     else:
-        ax.set_title(desc, fontsize=11, fontweight="bold",
-                     color=style["text.color"], pad=12)
-    _footnote(fig, int(df[[x_col, y_col]].dropna().shape[0]), style,
-              note="aggregation: " + agg_func)
-    fig.tight_layout()
-    return fig_to_bytes(fig, dpi=170)
+        reach = (high - low) or abs(high) or 1.0
+        ax.set_ylim(low - room * reach, high + room * reach)
+    ax.margins(x=0.02)
 
 
-def make_pie_chart(
+@redrawable
+def make_line_chart(
     df: pd.DataFrame,
-    names_col: str,
-    values_col: str,
+    x_col: str,
+    y_col: str,
     title: str = "",
     theme_name: str = "Corporate Light",
 ) -> bytes:
-    style  = _get_style(theme_name)
-    colors = _get_colors(theme_name)
+    """A measure over time, by the day, week, month, quarter or year that
+    suits how long the file runs."""
+    shown = figures.over_time(df, x_col, y_col)
+    if shown is None:
+        return None
+    look = _look(theme_name)
+    names, numbers = list(shown.values.index), shown.values.to_numpy(float)
+    where = np.arange(len(numbers))
+    write = reader(numbers, shown.share)
 
-    agg = (df.groupby(names_col)[values_col]
-             .sum()
-             .reset_index()
-             .sort_values(values_col, ascending=False)
-             .head(8))
-
-    fig, ax = plt.subplots(figsize=(9, 6))
-    fig.patch.set_facecolor(style["figure.facecolor"])
-
-    wedges, texts, autotexts = ax.pie(
-        agg[values_col],
-        labels=None,
-        autopct="%1.1f%%",
-        colors=colors[:len(agg)],
-        startangle=90,
-        pctdistance=0.75,
-        wedgeprops={"edgecolor": style["figure.facecolor"], "linewidth": 2}
-    )
-    for at in autotexts:
-        at.set_fontsize(9)
-        at.set_color("white")
-        at.set_fontweight("bold")
-
-    ax.legend(
-        wedges,
-        [truncate_label(str(v), 15) for v in agg[names_col]],
-        loc="center left",
-        bbox_to_anchor=(1, 0.5),
-        fontsize=9,
-        framealpha=0,
-        labelcolor=style["text.color"]
-    )
-    ax.set_title(title or "{} by {}".format(values_col, names_col),
-                 fontsize=11, fontweight="bold",
-                 color=style["text.color"], pad=10)
-    fig.tight_layout()
-    return fig_to_bytes(fig)
+    fig, ax = _canvas(look, 2.7)
+    ax.plot(where, numbers, color=look["mark"], lw=1.8,
+            solid_capstyle="round", solid_joinstyle="round")
+    if _from_zero(numbers):
+        ax.fill_between(where, numbers, 0, color=look["mark"], alpha=0.10,
+                        lw=0)
+    _time_axis(ax, look, names)
+    _value_axis(ax, look, write)
+    # The two ends are what the sentence above the chart compares.
+    for i, side in ((0, "left"), (len(numbers) - 1, "right")):
+        ax.plot([where[i]], [numbers[i]], "o", ms=5, color=look["mark"],
+                mec=look["paper"], mew=1.0, zorder=5)
+        inner = numbers[1] if i == 0 else numbers[-2]
+        above = numbers[i] >= inner
+        ax.annotate(write(numbers[i]), xy=(where[i], numbers[i]),
+                    xytext=(0, 6 if above else -6),
+                    textcoords="offset points", ha=side,
+                    va="bottom" if above else "top", fontsize=TEXT,
+                    color=look["ink"], bbox=_halo(look), zorder=6)
+    _heights(ax, numbers, 0.14)
+    ax.set_ylabel(shown.measure, fontsize=SMALL, color=look["soft"])
+    if shown.left_out:
+        ax.set_xlabel("Left out as the file holds only part of it: "
+                      + ", ".join(shown.left_out), fontsize=SMALL,
+                      color=look["soft"], loc="left")
+    return fig_to_bytes(fig, said=shown.finding())
 
 
+@redrawable
+def make_forecast_chart(fc, theme_name: str = "Corporate Light") -> bytes:
+    """What was recorded, what is projected, and how sure that is."""
+    if fc is None or not fc.usable or not fc.points or len(fc.history) < 2:
+        return None
+    look = _look(theme_name)
+    past = [(str(name), float(v)) for name, v in fc.history[-24:]]
+    names = [n for n, _ in past] + [str(p.period) for p in fc.points]
+    was = np.array([v for _, v in past])
+    last = len(was) - 1
+    ahead = np.arange(last, last + len(fc.points) + 1)
+    middle = np.array([was[-1]] + [p.value for p in fc.points], dtype=float)
+    low = np.array([was[-1]] + [p.lower for p in fc.points], dtype=float)
+    high = np.array([was[-1]] + [p.upper for p in fc.points], dtype=float)
+    every = np.concatenate([was, low, high])
+    write = reader(every)
+    fig, ax = _canvas(look, 2.7)
+    ax.fill_between(ahead, low, high, color=look["mark"], alpha=0.16, lw=0)
+    ax.plot(np.arange(len(was)), was, color=look["mark"], lw=1.8,
+            solid_capstyle="round")
+    ax.plot(ahead, middle, color=look["mark"], lw=1.8, ls=(0, (3, 2)))
+    _time_axis(ax, look, names)
+    _value_axis(ax, look, write)
+    ax.axvline(last, color=look["rule"], lw=0.9)
+    ax.annotate("Recorded", xy=(last, 1), xycoords=("data", "axes fraction"),
+                xytext=(-5, -2), textcoords="offset points", ha="right",
+                va="top", fontsize=SMALL, color=look["soft"],
+                bbox=_halo(look))
+    ax.annotate("Projected", xy=(last, 1), xycoords=("data", "axes fraction"),
+                xytext=(5, -2), textcoords="offset points", ha="left",
+                va="top", fontsize=SMALL, color=look["soft"],
+                bbox=_halo(look))
+    ax.annotate(write(middle[-1]), xy=(ahead[-1], middle[-1]),
+                xytext=(5, 0), textcoords="offset points", va="center",
+                fontsize=TEXT, color=look["ink"])
+    _heights(ax, every, 0.18)
+    end = fc.points[-1]
+    said = "{} is projected at {} for {}, with a 95% interval of {} to " \
+           "{}.".format(_pretty(fc.column), write(end.value), end.period,
+                        write(end.lower), write(end.upper))
+    return fig_to_bytes(fig, said=said)
+
+
+# ══════════════════════════════════════════════════════════
+#  SPREAD
+# ══════════════════════════════════════════════════════════
+
+@redrawable
+def make_histogram(
+    df: pd.DataFrame,
+    col: str,
+    title: str = "",
+    theme_name: str = "Corporate Light",
+    bins: int = 24,
+) -> bytes:
+    shown = figures.spread(df, col, bins)
+    if shown is None:
+        return None
+    look = _look(theme_name)
+    fig, ax = _canvas(look, 2.6)
+    # Whole numbers are separate answers, so their bars stand apart.
+    apart = shown.edges[1] - shown.edges[0] == 1
+    ax.hist(shown.shown, bins=shown.edges, color=look["mark"],
+            edgecolor=look["paper"], linewidth=0.8,
+            rwidth=0.72 if apart else None)
+    ax.spines["bottom"].set_visible(True)
+    ax.spines["bottom"].set_color(look["rule"])
+    ax.yaxis.set_major_locator(MaxNLocator(4, integer=True))
+    ax.yaxis.set_major_formatter(FuncFormatter(
+        lambda v, _pos: "{:,.0f}".format(v)))
+    ax.grid(True, axis="y", color=look["rule"], lw=0.5)
+    write = reader([shown.limit])
+    if apart and len(shown.edges) <= 13:
+        ax.set_xticks(shown.edges[:-1] + 0.5)
+    else:
+        ax.xaxis.set_major_locator(MaxNLocator(7))
+    ax.xaxis.set_major_formatter(FuncFormatter(lambda v, _pos: write(v)))
+
+    # Named above the bars, away from each other: whichever is lower has
+    # its name to the left of its line, so they cannot run together.
+    middle, mean = float(shown.values.median()), float(shown.values.mean())
+    say = reader([middle, mean])
+    lines = ((middle, "Median", "-", mean),
+             (mean, "Mean", (0, (4, 3)), middle))
+    if say(middle) == say(mean):
+        lines = ((middle, "Median and mean", "-", mean + 1),)
+    for v, name, dash, other in lines:
+        if v > shown.limit:
+            continue
+        ax.axvline(v, color=look["ink"], lw=1.1, ls=dash)
+        lower = v < other or (v == other and name == "Median")
+        ax.annotate("{} {}".format(name, say(v)), xy=(v, 1),
+                    xycoords=("data", "axes fraction"),
+                    xytext=(-1 if lower else 1, 3),
+                    textcoords="offset points", va="bottom",
+                    ha="right" if lower else "left", fontsize=SMALL,
+                    color=look["ink"])
+    ax.set_ylabel("Records", fontsize=SMALL, color=look["soft"])
+    label = _pretty(col)
+    if shown.beyond:
+        label += "  ({:,} records above {} are not shown)".format(
+            shown.beyond, write(shown.limit))
+    ax.set_xlabel(label, fontsize=SMALL, color=look["soft"], loc="left")
+    ax.margins(x=0.01)
+    return fig_to_bytes(fig, said=shown.finding())
+
+
+# ══════════════════════════════════════════════════════════
+#  GRIDS
+# ══════════════════════════════════════════════════════════
+
+def _ramp(look, *stops):
+    return LinearSegmentedColormap.from_list("page", stops)
+
+
+def _ink_on(colour, look) -> str:
+    """Whichever of white and near-black can be read on this fill."""
+    r, g, b = to_rgb(colour)
+    lit = [c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+           for c in (r, g, b)]
+    light = 0.2126 * lit[0] + 0.7152 * lit[1] + 0.0722 * lit[2]
+    return "#FFFFFF" if 1.05 / (light + 0.05) >= (light + 0.05) / 0.058 \
+        else "#16202E"
+
+
+def _cells(ax, look, colours, words):
+    """A grid of filled cells with a hairline of paper between them."""
+    rows, cols = len(words), len(words[0])
+    for i in range(rows):
+        for j in range(cols):
+            if words[i][j] is None:
+                continue
+            fill = colours[i][j]
+            ax.add_patch(_box(j, i, fill or look["quiet"], look["paper"]))
+            ax.text(j, i, words[i][j], ha="center", va="center",
+                    fontsize=TEXT - 0.5, linespacing=1.15,
+                    color=_ink_on(fill, look) if fill else look["soft"])
+    ax.set_xlim(-0.5, cols - 0.5)
+    ax.set_ylim(rows - 0.5, -0.5)
+
+
+def _box(x, y, fill, edge):
+    from matplotlib.patches import Rectangle
+    return Rectangle((x - 0.5, y - 0.5), 1, 1, facecolor=fill, edgecolor=edge,
+                     linewidth=1.6)
+
+
+def _wrapped(name: str, width: int) -> str:
+    """A column heading over two lines rather than tilted or cut."""
+    words, lines = str(name).split(), [""]
+    for word in words:
+        if lines[-1] and len(lines[-1]) + 1 + len(word) > width:
+            lines.append(word)
+        else:
+            lines[-1] = (lines[-1] + " " + word).strip()
+    if len(lines) > 2:
+        lines = [lines[0], truncate_label(" ".join(lines[1:]), width)]
+    return "\n".join(truncate_label(line, width) for line in lines)
+
+
+@redrawable
 def make_correlation_heatmap(
     df: pd.DataFrame,
     title: str = "Correlation Matrix",
     theme_name: str = "Corporate Light",
 ) -> bytes:
-    style    = _get_style(theme_name)
-    from app.engines.pdf_primitives import is_id_col, truncate_label
-    num_cols = [c for c in df.select_dtypes(include="number").columns.tolist()
-                if not is_id_col(c, df[c])]
-
-    if len(num_cols) < 2:
+    """How closely each pair of measures moves together. Each pair once:
+    the other half of the square is the same numbers again."""
+    matrix = figures.correlated(df)
+    if matrix is None or len(matrix) < 3:
         return None
-
-    if len(num_cols) > 10:
-        # Pick the 10 columns most involved in a strong relationship, not
-        # just the first 10 by raw column order — otherwise a genuinely
-        # strong pair (e.g. JobLevel-MonthlyIncome) can be invisible on the
-        # chart just because both columns happen to sit late in the
-        # dataframe, while the chart shows only weak/incidental pairs among
-        # whatever came first.
-        try:
-            full_corr = df[num_cols].corr().abs()
-            # Blank the diagonal without writing through .values: on a
-            # read-only backing array np.fill_diagonal raises
-            # "underlying array is read-only" and the ranking silently
-            # falls back to the first 10 columns by order.
-            import numpy as _np
-            full_corr = full_corr.mask(
-                _np.eye(len(full_corr), dtype=bool), 0.0)
-            max_partner_corr = full_corr.max(axis=1)
-            num_cols = max_partner_corr.sort_values(ascending=False).index[:10].tolist()
-        except Exception:
-            logger.warning("heatmap column ranking failed — using first 10 by order", exc_info=True)
-            num_cols = num_cols[:10]
-
-    corr = df[num_cols[:10]].corr().round(2)
-    n    = len(corr)
-
-    fig, ax = plt.subplots(figsize=(max(7, n), max(5, n - 1)))
-    fig.patch.set_facecolor(style["figure.facecolor"])
-    ax.set_facecolor(style["axes.facecolor"])
-
-    im = ax.imshow(corr.values, cmap="RdBu_r", vmin=-1, vmax=1, aspect="auto")
-
-    for i in range(n):
-        for j in range(n):
-            val = corr.values[i, j]
-            ax.text(j, i, "{:.2f}".format(val),
-                    ha="center", va="center", fontsize=8,
-                    color="white" if abs(val) > 0.5 else style["text.color"])
-
-    ax.set_xticks(range(n))
-    ax.set_yticks(range(n))
-    # Ten characters clipped "discount_pct" to "discount_..." — a label
-    # that names nothing. Human labels, and enough room for them.
-    ax.set_xticklabels([truncate_label(_pretty(c), 16) for c in corr.columns],
-                       rotation=30, ha="right", fontsize=8,
-                       color=style["xtick.color"])
-    ax.set_yticklabels([truncate_label(_pretty(c), 16) for c in corr.index],
-                       fontsize=8, color=style["ytick.color"])
-    ax.set_title(title, fontsize=11, fontweight="bold",
-                 color=style["text.color"], pad=10)
-
-    plt.colorbar(im, ax=ax, shrink=0.8)
-    _footnote(fig, int(len(df)), style)
-    fig.tight_layout()
-    return fig_to_bytes(fig)
+    # A grid of zeros took a third of a page to say that there is nothing
+    # to see in it. The statistics section says so in a sentence.
+    if not figures.matrix_finding(matrix):
+        return None
+    look = _look(theme_name)
+    apart, together = (CATEGORICAL_DARK if look["dark"]
+                       else CATEGORICAL_LIGHT)[1::-1]
+    ramp = _ramp(look, apart, look["quiet"], together)
+    names = [_pretty(c) for c in matrix.columns]
+    n = len(names)
+    words, fills = [], []
+    for i in range(1, n):
+        row = [float(matrix.iloc[i, j]) if j < i else None
+               for j in range(n - 1)]
+        words.append([None if r is None else "{:.2f}".format(r)
+                      .replace("-0.00", "0.00").replace("-", "\u2212")
+                      for r in row])
+        fills.append([None if r is None else ramp((r + 1) / 2) for r in row])
+    cell = (WIDE - 1.7) / (n - 1)
+    fig, ax = _canvas(look, 0.45 + 0.31 * (n - 1), fixed=0.45, least=0.7)
+    _cells(ax, look, fills, words)
+    ax.set_xticks(range(n - 1), [_wrapped(name, max(8, int(cell * 14)))
+                                 for name in names[:-1]])
+    ax.set_yticks(range(n - 1), [truncate_label(name, 26)
+                                 for name in names[1:]])
+    ax.tick_params(colors=look["ink"], labelsize=8)
+    return fig_to_bytes(fig, said=figures.matrix_finding(matrix))
 
 
-def make_bullet_chart(
-    value: float, target: float, label: str,
-    theme_name: str = "Corporate Light",
-    good_low: bool = True, vmax: float = None, unit: str = "%",
-) -> bytes:
-    """
-    Executive bullet chart: one measure (value) against a target marker, over
-    qualitative bands (good / watch / poor). Far more 'boardroom' than a plain
-    bar for a single KPI like 'attrition 16% vs 10% target'.
-    good_low=True means lower is better (attrition, churn, cost).
-    """
-    style  = _get_style(theme_name)
-    vmax = vmax or max(value, target) * 1.6
-    fig, ax = plt.subplots(figsize=(9, 1.7))
-    fig.patch.set_facecolor(style["figure.facecolor"])
-    ax.set_facecolor(style["figure.facecolor"])
-
-    # Qualitative bands (green→amber→red for good_low)
-    b1, b2 = target, target * 1.5
-    bands = [(0, b1, "#D1FAE5"), (b1, b2, "#FEF3C7"), (b2, vmax, "#FEE2E2")]
-    if not good_low:
-        bands = [(0, b1, "#FEE2E2"), (b1, b2, "#FEF3C7"), (b2, vmax, "#D1FAE5")]
-    for lo, hi, c in bands:
-        ax.barh([0], hi - lo, left=lo, height=0.5, color=c, edgecolor="none")
-
-    # The measure bar
-    mcolor = "#DC2626" if (good_low and value > b2) else \
-             "#D97706" if (good_low and value > b1) else "#059669"
-    ax.barh([0], value, height=0.22, color=mcolor, edgecolor="none", zorder=3)
-    # Target marker
-    ax.plot([target, target], [-0.3, 0.3], color="#0A1628", linewidth=2.5, zorder=4)
-    ax.text(target, 0.42, "Target {:.0f}{}".format(target, unit),
-            ha="center", va="bottom", fontsize=8, color="#0A1628", fontweight="bold")
-    ax.text(value, -0.45, "{:.1f}{}".format(value, unit),
-            ha="center", va="top", fontsize=11, color=mcolor, fontweight="bold")
-
-    ax.set_xlim(0, vmax)
-    ax.set_ylim(-0.7, 0.7)
-    ax.set_yticks([])
-    ax.set_xticks([])
-    for sp in ax.spines.values():
-        sp.set_visible(False)
-    ax.set_title(label, fontsize=11, fontweight="bold",
-                 color=style["text.color"], loc="left", pad=8)
-    fig.tight_layout()
-    return fig_to_bytes(fig, dpi=170)
-
-
+@redrawable
 def make_risk_heatmap(
     df: pd.DataFrame, target_col: str, dim_a: str, dim_b: str,
     theme_name: str = "Corporate Light", event_label: str = "event",
 ) -> bytes:
-    """
-    Signature 2-way risk grid: event rate (%) for every combination of two
-    segments, colour-scaled red = high. This is the Deloitte-style visual that
-    makes a risk concentration jump off the page (e.g. attrition by Job Role ×
-    Overtime). Returns None if not computable.
-    """
+    """How often the outcome happens for every combination of two
+    segments. A cell of a few records is left uncoloured: one case moves
+    its rate by more than the difference being pointed at."""
     try:
         from app.engines.predictive import _to_binary
+        happened = _to_binary(df[target_col])
     except Exception:
+        logger.debug("no outcome to grid", exc_info=True)
         return None
-    y = _to_binary(df[target_col])
-    if y is None:
+    if happened is None:
         return None
-    style = _get_style(theme_name)
-    work = df[[dim_a, dim_b]].astype(str).copy()
-    work["_e"] = y.values
-    piv = work.pivot_table(index=dim_a, columns=dim_b, values="_e", aggfunc="mean") * 100
-    cnt = work.pivot_table(index=dim_a, columns=dim_b, values="_e", aggfunc="count")
-    if piv.size == 0 or piv.shape[0] > 12 or piv.shape[1] > 12:
+    work = pd.DataFrame({
+        "a": df[dim_a].map(_value), "b": df[dim_b].map(_value),
+        "e": pd.Series(np.asarray(happened, dtype=float), index=df.index),
+    }).dropna()
+    grid = work.pivot_table(index="a", columns="b", values="e",
+                            aggfunc="mean") * 100
+    count = work.pivot_table(index="a", columns="b", values="e",
+                             aggfunc="count")
+    if grid.size < 2 or grid.shape[0] > 12 or grid.shape[1] > 12:
         return None
+    rows_are, cols_are = dim_a, dim_b
+    if grid.shape[1] > grid.shape[0]:
+        grid, count, rows_are, cols_are = grid.T, count.T, dim_b, dim_a
+    for axis in (0, 1):
+        order = _natural_order(grid.axes[axis])
+        if order is not None:
+            grid = grid.iloc[order] if axis == 0 else grid.iloc[:, order]
+    count = count.loc[grid.index, grid.columns]
 
-    fig, ax = plt.subplots(figsize=(max(6, piv.shape[1] * 1.3), max(3.5, piv.shape[0] * 0.7)))
-    fig.patch.set_facecolor(style["figure.facecolor"])
-    im = ax.imshow(piv.values, cmap="OrRd", aspect="auto",
-                   vmin=0, vmax=float(min(100, max(1.0, piv.max().max()))))
-    for i in range(piv.shape[0]):
-        for j in range(piv.shape[1]):
-            v = piv.values[i, j]
-            if v == v:  # not NaN
-                n = cnt.values[i, j]
-                ax.text(j, i, "{:.0f}%\n(n={:.0f})".format(v, n),
-                        ha="center", va="center", fontsize=8,
-                        color="white" if v > piv.max().max() * 0.55 else "#1A1A1A",
-                        fontweight="bold")
-    ax.set_xticks(range(piv.shape[1]))
-    ax.set_yticks(range(piv.shape[0]))
-    ax.set_xticklabels([truncate_label(_pretty(c), 14) for c in piv.columns], rotation=25, ha="right",
-                       fontsize=9, color=style["xtick.color"])
-    ax.set_yticklabels([truncate_label(str(r), 16) for r in piv.index], fontsize=9,
-                       color=style["ytick.color"])
-    ax.set_xlabel(_pretty(dim_b), fontsize=9, color=style["axes.labelcolor"])
-    ax.set_ylabel(_pretty(dim_a), fontsize=9, color=style["axes.labelcolor"])
-    ax.set_title("{} rate by {} × {}".format(
-        event_label.title(), _pretty(dim_a), _pretty(dim_b)),
-        fontsize=11.5, fontweight="bold", color=style["text.color"], pad=10, loc="left")
-    cbar = plt.colorbar(im, ax=ax, shrink=0.8)
-    cbar.set_label("{} rate %".format(event_label), fontsize=8)
-    _footnote(fig, int(len(df)), style)
-    fig.tight_layout()
-    return fig_to_bytes(fig, dpi=170)
+    look = _look(theme_name)
+    ramp = _ramp(look, look["quiet"], look["mark"])
+    steady = count >= figures.STEADY
+    most = float(np.nanmax(grid.where(steady).to_numpy())) \
+        if steady.to_numpy().any() else 0.0
+    words, fills = [], []
+    for i in range(grid.shape[0]):
+        words.append([None if pd.isna(grid.iloc[i, j]) else "{:.0f}%\nn = "
+                      "{:,.0f}".format(grid.iloc[i, j], count.iloc[i, j])
+                      for j in range(grid.shape[1])])
+        fills.append([ramp(float(grid.iloc[i, j]) / most)
+                      if most and bool(steady.iloc[i, j]) else None
+                      for j in range(grid.shape[1])])
+    cell = (WIDE - 1.9) / grid.shape[1]
+    fig, ax = _canvas(look, 0.55 + 0.42 * grid.shape[0], fixed=0.55,
+                      least=0.85)
+    _cells(ax, look, fills, words)
+    ax.set_xticks(range(grid.shape[1]),
+                  [_wrapped(c, max(8, int(cell * 14))) for c in grid.columns])
+    ax.set_yticks(range(grid.shape[0]),
+                  [truncate_label(str(r), 28) for r in grid.index])
+    ax.tick_params(colors=look["ink"], labelsize=TEXT)
+    ax.set_xlabel(_pretty(cols_are), fontsize=SMALL, color=look["soft"])
+    ax.set_ylabel(_pretty(rows_are), fontsize=SMALL, color=look["soft"])
+
+    said = ""
+    if most:
+        worst = grid.where(steady).stack().idxmax()
+        said = "The highest {} rate is {:.0f}%, where {} is {} and {} is " \
+               "{}, against {:.0f}% overall.".format(
+                   _pretty(event_label), most, _pretty(rows_are), worst[0],
+                   _pretty(cols_are), worst[1], work["e"].mean() * 100)
+    return fig_to_bytes(fig, said=said)
 
 
+@redrawable
 def make_driver_importance_chart(
     drivers,                       # list of (name, importance_pct)
     theme_name: str = "Corporate Light",
-    title: str = "What Most Predicts the Outcome",
+    title: str = "",
     target_label: str = "",
 ) -> bytes:
-    """
-    Signature visual for the predictive section: a clean horizontal bar chart
-    of model-derived driver importance. The #1 driver is highlighted so the
-    single most important factor reads at a glance — more memorable than a
-    table of numbers.
-    """
-    style  = _get_style(theme_name)
-    colors = _get_colors(theme_name)
-    drivers = list(drivers)[:8]
+    """What a model relies on most, longest first."""
+    drivers = [(str(n), float(v)) for n, v in list(drivers)[:8]]
     if not drivers:
         return None
-    names = [_pretty(str(n)) for n, _ in drivers][::-1]      # top at the top
-    vals  = [float(v) for _, v in drivers][::-1]
-    top_v = max(vals) if vals else 1.0
-
-    fig, ax = plt.subplots(figsize=(9, max(3.2, len(drivers) * 0.52)))
-    fig.patch.set_facecolor(style["figure.facecolor"])
-    _apply_style(ax, style)
-    ax.grid(False)
-    # Highlight the strongest driver (the last one after the reverse = top row)
-    bar_colors = [colors[0] if v == top_v else "#94A3B8" for v in vals]
-    bars = ax.barh(range(len(vals)), vals, color=bar_colors, alpha=0.9,
-                   edgecolor=style["axes.edgecolor"], linewidth=0.4, height=0.66)
-    for i, (bar, v) in enumerate(zip(bars, vals)):
-        ax.text(v + top_v * 0.015, bar.get_y() + bar.get_height()/2,
-                "{:.1f}%".format(v), va="center", ha="left",
-                fontsize=9, fontweight="bold", color=style["text.color"])
-    ax.set_yticks(range(len(names)))
-    ax.set_yticklabels(names, fontsize=9.5, color=style["ytick.color"])
-    ax.set_xlim(0, top_v * 1.18)
+    look = _look(theme_name)
+    where = np.arange(len(drivers))
+    fig, ax = _canvas(look, 0.35 + 0.30 * len(drivers), fixed=0.35)
+    ax.barh(where, [v for _, v in drivers], height=0.62, color=look["mark"])
+    ax.set_yticks(where, [truncate_label(_pretty(n), 34) for n, _ in drivers])
+    ax.tick_params(axis="y", labelsize=TEXT, colors=look["ink"])
+    ax.set_ylim(len(drivers) - 0.45, -0.55)
     ax.set_xticks([])
-    for sp in ("top", "right", "bottom"):
-        ax.spines[sp].set_visible(False)
-    sub = (title + (f" — {target_label}" if target_label else ""))
-    ax.set_title(sub, fontsize=11.5, fontweight="bold",
-                 color=style["text.color"], pad=12, loc="left")
-    _footnote(fig, 0, style, note="model-derived importance")
-    # Footnote helper prints n=0; overwrite with a cleaner caption
-    fig.texts[-1].set_text("Random-forest feature importance | Source: client dataset")
-    fig.tight_layout()
-    return fig_to_bytes(fig, dpi=170)
-
-
-def make_box_plot(
-    df: pd.DataFrame,
-    col: str,
-    title: str = "",
-    theme_name: str = "Corporate Light",
-) -> bytes:
-    style  = _get_style(theme_name)
-    colors = _get_colors(theme_name)
-    data   = df[col].dropna()
-
-    fig, ax = plt.subplots(figsize=(8, 5))
-    fig.patch.set_facecolor(style["figure.facecolor"])
-    _apply_style(ax, style)
-
-    bp = ax.boxplot(
-        data, vert=True, patch_artist=True,
-        notch=False, widths=0.4,
-        flierprops=dict(marker="o", markerfacecolor=colors[4] if len(colors) > 4 else colors[0],
-                        markersize=4, alpha=0.5)
-    )
-    bp["boxes"][0].set_facecolor(colors[0])
-    bp["boxes"][0].set_alpha(0.7)
-    bp["medians"][0].set_color(colors[1])
-    bp["medians"][0].set_linewidth(2)
-
-    ax.set_xticklabels([col], fontsize=9, color=style["xtick.color"])
-    ax.set_title(title or "Outlier Analysis: {}".format(col),
-                 fontsize=11, fontweight="bold",
-                 color=style["text.color"], pad=10)
-    fig.tight_layout()
-    return fig_to_bytes(fig)
-
-
+    ax.axvline(0, color=look["rule"], lw=0.8, zorder=3)
+    for y, (_, v) in zip(where, drivers):
+        ax.annotate("{:.1f}%".format(v), xy=(v, y), xytext=(4, 0),
+                    textcoords="offset points", va="center", fontsize=TEXT,
+                    color=look["ink"])
+    ax.set_xlabel("Share of the model's predictive weight", fontsize=SMALL,
+                  color=look["soft"], loc="left")
+    said = "{} carries the most weight, {:.0f}% of it".format(
+        _pretty(drivers[0][0]), drivers[0][1])
+    if len(drivers) > 1:
+        said += ", ahead of {} at {:.0f}%".format(
+            _pretty(drivers[1][0]), drivers[1][1])
+    return fig_to_bytes(fig, said=said + ".")

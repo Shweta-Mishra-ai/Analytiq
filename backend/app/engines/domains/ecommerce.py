@@ -11,6 +11,7 @@ import pandas as pd
 from app.engines.domains.base import (build_insight, infer_scale_bounds)
 from app.engines.domains.customer_analytics import run_customer_analytics
 from app.engines.industry_benchmarks import lookup_benchmark
+from app.engines.statistics import format_p
 
 logger = logging.getLogger(__name__)
 
@@ -273,8 +274,8 @@ def _insights_ecommerce(df: pd.DataFrame, stats: Dict, corrs: List) -> Dict:
                 if len(groups) >= 2:
                     h, p = _sc.kruskal(*groups)
                     significant = bool(p < 0.05)
-                    sig_txt = ("Kruskal-Wallis H={:.1f}, p<0.001".format(h) if p < 0.001
-                               else "Kruskal-Wallis H={:.1f}, p={:.3f}".format(h, p))
+                    sig_txt = "Kruskal-Wallis H={:.1f}, {}".format(
+                        h, format_p(p))
             except Exception:
                 logger.warning("category significance test failed", exc_info=True)
 

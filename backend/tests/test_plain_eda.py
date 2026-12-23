@@ -201,8 +201,7 @@ def test_the_report_reads_real_attribute_names():
     from app.engines.pdf import data_sections
 
     known = {f.name for f in dataclasses.fields(ColumnStats)}
-    source = inspect.getsource(data_sections._stats_section)
-    tree = ast.parse(source.lstrip())
+    tree = ast.parse(inspect.getsource(data_sections))
 
     reached_for = set()
     for node in ast.walk(tree):

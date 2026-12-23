@@ -21,7 +21,7 @@ from scipy.stats import pearsonr, spearmanr
 from app.engines.plain_language import (correlation_plain,
                                         group_difference_plain)
 from app.engines.eda.results import BivariateResult, GroupComparisonResult
-from app.engines.statistics import (compare_groups)
+from app.engines.statistics import (compare_groups, format_p)
 
 
 def _effect_label(d: float) -> str:
@@ -73,9 +73,9 @@ def analyze_bivariate_numeric(
 
     interp = (
         "{} {} correlation between '{}' and '{}' "
-        "(r={:.3f}, p={:.4f}, effect={}).".format(
+        "(r={:.3f}, {}, effect={}).".format(
             effect_lbl, dirn, col_a, col_b,
-            round(r, 3), round(p, 4), effect_lbl)
+            round(r, 3), format_p(p), effect_lbl)
     )
     if sig and effect_lbl in ("Medium", "Large"):
         rec = "Significant relationship — consider including both in models or investigating causation."
@@ -162,11 +162,11 @@ def analyze_group_comparison(
     sig = p < 0.05
     interp = (
         "{} test: {} difference in '{}' across {} groups of '{}' "
-        "(F/H={:.3f}, p={:.4f}, eta²={:.3f} — {} effect).".format(
+        "(F/H={:.3f}, {}, eta²={:.3f} — {} effect).".format(
             test_name,
             "Significant" if sig else "No significant",
             numeric_col, n_groups, group_col,
-            round(float(stat), 3), round(float(p), 4),
+            round(float(stat), 3), format_p(float(p)),
             round(eta_sq, 4), eta_lbl)
     )
 

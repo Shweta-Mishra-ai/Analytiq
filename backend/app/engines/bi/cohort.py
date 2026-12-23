@@ -13,7 +13,8 @@ import pandas as pd
 
 logger = logging.getLogger(__name__)
 
-from app.engines.statistics import (assess_normality, compare_groups)
+from app.engines.statistics import (assess_normality, compare_groups,
+                                    format_p)
 
 
 from app.services.stat_guards import is_binned_from, is_determined_by
@@ -125,13 +126,13 @@ def analyze_cohort(
     interp = (
         "{} cohorts compared on '{}'. "
         "Best: '{}' (mean={:.2f}), Worst: '{}' (mean={:.2f}). "
-        "Gap: {:.1f}% ({} difference, {} p={:.4f}).".format(
+        "Gap: {:.1f}% ({} difference, {}, {}).".format(
             len(valid), metric_col,
             best_cohort, cohorts[0]["mean"],
             worst_cohort, cohorts[-1]["mean"],
             gap_pct,
             "statistically significant" if is_sig else "NOT significant",
-            test_used, p_val)
+            test_used, format_p(p_val))
     )
 
     if is_definitional:

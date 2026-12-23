@@ -24,14 +24,14 @@ from reportlab.lib.enums import TA_CENTER, TA_LEFT, TA_RIGHT
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import ParagraphStyle
 from reportlab.lib.units import mm
-from reportlab.platypus import (BaseDocTemplate, Frame, HRFlowable,
-                                PageTemplate, Spacer, Table, TableStyle)
+from reportlab.platypus import HRFlowable, Spacer, Table, TableStyle
 
 from app.engines.imprint import prepared_for
+from app.engines.pdf.layout import FlowDoc
 from app.engines.pdf.primitives import Paragraph, _escape
 from app.engines.pdf.theme import (FONT_BODY, FONT_BOLD, FONT_SERIF_BOLD,
-                                   THEMES, _domain_theme, _ReportCanvas,
-                                   in_serif)
+                                   SIDE, THEMES, _domain_theme,
+                                   _ReportCanvas, in_serif, page_template)
 
 logger = logging.getLogger(__name__)
 
@@ -324,8 +324,7 @@ def report_pdf(markdown: str, title: str, *, sources: Sequence[dict] = (),
     T = THEMES[_domain_theme("general")]
     s = _styles(T)
     today = datetime.now().strftime("%B %d, %Y")
-    margin = 18 * mm
-    width, height = A4[0] - 2 * margin, A4[1] - 47 * mm
+    width = A4[0] - 2 * SIDE
 
     def canvas(fn, **kw):
         return _ReportCanvas(
@@ -334,12 +333,10 @@ def report_pdf(markdown: str, title: str, *, sources: Sequence[dict] = (),
             agency_name=agency_name, mark=mark, **kw)
 
     buf = io.BytesIO()
-    doc = BaseDocTemplate(
+    doc = FlowDoc(
         buf, pagesize=A4, title=title, author=agency_name or prepared_by,
         creator="", producer="")
-    doc.addPageTemplates([PageTemplate(id="page", frames=[Frame(
-        margin, 17 * mm, width, height, leftPadding=0, rightPadding=0,
-        topPadding=0, bottomPadding=0)])])
+    doc.addPageTemplates([page_template(T)])
 
     story = [
         Paragraph(in_serif(_escape(title)), s["title"]),

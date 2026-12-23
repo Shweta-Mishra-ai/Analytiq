@@ -12,6 +12,7 @@ import pandas as pd
 from scipy import stats as scipy_stats
 
 from app.engines.domains.base import build_insight
+from app.engines.statistics import format_p
 from app.services.stat_guards import MIN_N
 
 logger = logging.getLogger(__name__)
@@ -396,7 +397,8 @@ def _finance_cost_structure(df, cols, stats, insights, findings, risks, opps) ->
                       "this data — the split is inferred from how cost moves with revenue, "
                       "not from a cost classification.",
                 evidence=f"OLS of {cost_col} on {rev_col}: slope={slope:.3f}, "
-                         f"intercept={intercept:,.0f}, R²={r2:.2f}, p={fit.pvalue:.2g}, n={n}",
+                         f"intercept={intercept:,.0f}, R²={r2:.2f}, "
+                         f"{format_p(fit.pvalue)}, n={n}",
                 action=f"1. Reconcile the {intercept:,.0f} fixed estimate against the actual "
                        f"fixed-cost line items  2. Test the {contribution_margin * 100:.0f}% "
                        "contribution margin on a known period  3. Set a revenue floor alert "

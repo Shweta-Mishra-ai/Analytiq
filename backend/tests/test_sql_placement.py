@@ -99,10 +99,13 @@ def test_the_table_of_changes_stays_in_the_body(cleaned):
     whole report on trust."""
     df, summary = cleaned
     pages = _report_pages(df, summary)
-    prep = _first_page_matching(pages, "Data Preparation")
-    appendix = _first_page_matching(pages, "Appendix — Methodology")
-    assert prep < appendix, "the change table was moved out of the body"
-    assert "Treatment" in pages[prep], "the change table is not on that page"
+    # In reading order: a short report has both on one page. The contents
+    # page names both, so the search starts at the heading of the section.
+    text = "\n".join(pages)
+    changes = text.index("Treatment")
+    assert text.index("Data Preparation") < changes
+    assert changes < text.rindex("Appendix — Methodology"), \
+        "the change table was moved out of the body"
 
 
 def test_a_report_without_cleaning_still_builds(cleaned):

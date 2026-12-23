@@ -113,10 +113,10 @@ def _generate_key_findings(report: "EDAReport") -> List[str]:
     if sig_groups:
         top = sig_groups[0]
         findings.append(
-            "'{}' differs by '{}' ({}, p={:.4f}, effect {}). The gap is "
+            "'{}' differs by '{}' ({}, {}, effect {}). The gap is "
             "both statistically reliable and large enough to act on.".format(
                 top.numeric_col, top.group_col,
-                top.test_used, top.p_value, top.effect_label)
+                top.test_used, format_p(top.p_value), top.effect_label)
         )
 
     # Interactions lead, because an effect that reverses across a second

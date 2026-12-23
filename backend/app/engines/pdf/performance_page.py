@@ -16,11 +16,10 @@ from __future__ import annotations
 import logging
 
 import pandas as pd
-from reportlab.lib.units import mm
-from reportlab.platypus import Spacer
 
-from app.engines.present import label as _PL, truncate as _fit
-from app.engines.pdf.primitives import Paragraph, _gtable, _sec
+from app.engines.present import (label as _PL, num as _PN, signed,
+                                 truncate as _fit, value as _PV)
+from app.engines.pdf.primitives import Paragraph, _gtable, _note, _sec
 
 logger = logging.getLogger(__name__)
 
@@ -67,7 +66,7 @@ def _verdict_against(card, domain: str = "general") -> str:
         from app.engines.industry_benchmarks import DOMAIN_BENCHMARKS
         from app.engines.domains.registry import spec_for
         if card.value is None:
-            return "No published range — read against your own history."
+            return ""
         # The card carries the range already rendered as prose. The
         # numeric bounds needed for a verdict live in the published
         # table, indexed by the key on the KPI's own spec.
@@ -75,14 +74,14 @@ def _verdict_against(card, domain: str = "general") -> str:
                     if k.label == card.label and getattr(k, "benchmark", "")),
                    "")
         if not key:
-            return "No published range — read against your own history."
+            return ""
         bm = (DOMAIN_BENCHMARKS.get(str(domain).lower(), {}) or {}).get(key)
         if bm is None:
-            return "No published range — read against your own history."
+            return ""
         low = float(getattr(bm, "low", 0) or 0)
         high = float(getattr(bm, "high", 0) or 0)
         if high <= 0:
-            return "No published range — read against your own history."
+            return ""
         value = float(card.value)
         if value < low:
             side = "below"
@@ -101,7 +100,7 @@ def _verdict_against(card, domain: str = "general") -> str:
             side.capitalize(), low, high, reading)
     except Exception:
         logger.debug("benchmark verdict failed", exc_info=True)
-        return "No published range — read against your own history."
+        return ""
 
 
 def _dimensions(df):
@@ -151,7 +150,7 @@ def deep_page_title(domain: str) -> str:
     page-number map is keyed on the heading, so the entry matched
     nothing and the line printed with the number column blank.
     """
-    from app.engines.domains.registry import label_for
+    from app.engines.domains.registry import label_for, spec_for
 
     label = (label_for(domain) or "Business").strip()
     # .title() was applied unconditionally, which capitalises `sales`
@@ -164,7 +163,11 @@ def deep_page_title(domain: str) -> str:
     # Analytics Performance Analysis" says analysis twice.
     if label.lower().endswith(" analytics"):
         label = label[: -len(" analytics")]
-    return "{} Performance Analysis".format(label)
+    # A page of a domain's own, such as the finance tables, is not the
+    # scorecard the others share, and is not called one.
+    return "{} {}".format(label, "Performance Analysis"
+                          if spec_for(domain).deep_page is None
+                          else "Analysis")
 
 
 def _domain_performance_page(story, s, T, df, config, CW, profile=None,
@@ -193,19 +196,24 @@ def _domain_performance_page(story, s, T, df, config, CW, profile=None,
         for card in cards:
             if card.value is None:
                 continue
-            if card.unit == "%":
-                shown = "{:,.1f}%".format(float(card.value))
-            elif abs(float(card.value)) >= 1000:
-                shown = "{:,.0f}".format(float(card.value))
-            else:
-                shown = "{:,.2f}".format(float(card.value))
+            shown = ("{:,.1f}%".format(float(card.value))
+                     if card.unit == "%" else _PN(card.value))
             rows.append([card.label, shown,
-                         _fit(_PL(card.source_column or "—"), 24),
+                         _fit(_PL(card.source_column or "—"), 34),
                          _verdict_against(card, domain)])
-        if rows:
-            _gtable(story, T, ["Measure", "Value", "From column", "Reading"],
-                    rows, [CW * 0.22, CW * 0.14, CW * 0.22, CW * 0.42])
-            story.append(Spacer(1, 3 * mm))
+        if any(row[3] for row in rows):
+            _gtable(story, T, ["Measure", "Value", "From column",
+                               "Against the published range"],
+                    [row[:3] + [row[3] or "—"] for row in rows],
+                    [CW * 0.24, CW * 0.14, CW * 0.22, CW * 0.40])
+        elif rows:
+            _gtable(story, T, ["Measure", "Value", "From column"],
+                    [row[:3] for row in rows],
+                    [CW * 0.42, CW * 0.20, CW * 0.38])
+            _note(
+                story, s,
+                "No published range is quoted for these measures: read them "
+                "against your own earlier periods.")
 
     # ── 2. Who the outcome happens to ─────────────────────
     outcome_col, noun, good = _outcome_column(df, spec)
@@ -245,21 +253,20 @@ def _domain_performance_page(story, s, T, df, config, CW, profile=None,
                     "case.".format(overall,
                                    "lowest" if good else "highest",
                                    MIN_GROUP_ROWS),
-                    s["note"]))
+                    s["intro"]))
                 rows = []
                 for name, row in table.iterrows():
                     delta = float(row["rate"]) - overall
                     rows.append([
-                        _fit(str(name), 28),
+                        _fit(_PV(name), 36),
                         "{:,.0f}".format(float(row["size"])),
                         "{:.1f}%".format(float(row["rate"])),
-                        "{:+.1f} pp".format(delta),
+                        signed(delta, 1, " pp"),
                     ])
                 _gtable(story, T,
                         [_PL(dim), "Records", noun.title() + " rate",
                          "vs overall"],
                         rows, [CW * 0.34, CW * 0.16, CW * 0.25, CW * 0.25])
-                story.append(Spacer(1, 3 * mm))
 
     # ── 3. Where the value sits ───────────────────────────
     try:
@@ -292,9 +299,9 @@ def _domain_performance_page(story, s, T, df, config, CW, profile=None,
                 share = float(row["sum"]) / total * 100
                 running += share
                 rows.append([
-                    _fit(str(name), 26),
+                    _fit(_PV(name), 34),
                     "{:,.0f}".format(float(row["size"])),
-                    "{:,.0f}".format(float(row["sum"])),
+                    _PN(row["sum"]),
                     "{:.1f}%".format(share),
                     "{:.1f}%".format(running),
                 ])
@@ -303,11 +310,11 @@ def _domain_performance_page(story, s, T, df, config, CW, profile=None,
                      "Share", "Cumulative"],
                     rows, [CW * 0.28, CW * 0.14, CW * 0.22, CW * 0.16,
                            CW * 0.20])
-            story.append(Paragraph(
+            _note(
+                story, s,
                 "Cumulative share is the concentration check: when the top "
                 "two lines carry most of the column, an average across all "
-                "of them describes none of them.", s["note"]))
-            story.append(Spacer(1, 3 * mm))
+                "of them describes none of them.")
 
     if not wrote_something:
         # Never leave the heading standing over nothing.
@@ -318,7 +325,8 @@ def _domain_performance_page(story, s, T, df, config, CW, profile=None,
 
 
 def _primary_measure(df, spec):
-    """The number this domain is mostly about."""
+    """The number this domain is mostly about, if it is one to add up."""
+    from app.engines.charts.style import _agg_for_metric
     from app.engines.domains._common import binary_mask, find_measure
     from app.engines.domains.base import is_id_column
 
@@ -327,6 +335,10 @@ def _primary_measure(df, spec):
         if col is None or col not in df.columns:
             return False
         if is_id_column(col, df[col]):
+            return False
+        # Years of service, a price or a score is not added up over
+        # people or orders: "Total Years at Company" was 41% women's.
+        if _agg_for_metric(str(col), df[col])[0] != "sum":
             return False
         # The domain's chart metrics include its outcome — `on_time` for
         # logistics — and that route reached this function before the
@@ -342,8 +354,7 @@ def _primary_measure(df, spec):
     # which is the number of on-time shipments, not an amount of
     # anything. Flags are covered by the rate tables above.
     numeric = [c for c in df.select_dtypes(include="number").columns
-               if not is_id_column(c, df[c])
-               and df[c].nunique(dropna=True) > 2]
+               if _usable(c) and df[c].nunique(dropna=True) > 2]
     if not numeric:
         return None
     # The widest-spread column carries the most information.

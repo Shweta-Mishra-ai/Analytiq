@@ -10,29 +10,35 @@ decides what is worth drawing; plots.py draws it.
 from __future__ import annotations
 
 import logging
-
-import matplotlib
-matplotlib.use("Agg")                      # no display; PNG bytes only
-import pandas as pd                        # noqa: E402
-
-
-logger = logging.getLogger(__name__)
-
 from typing import List, NamedTuple, Optional, Tuple
 
-from app.engines.domains.base import is_id_column
+import pandas as pd
+
+from app.engines.domains.base import is_clock, is_id_column as _is_id
 from app.engines.charts.style import (
-    _SCORE_KEYWORDS, _agg_for_metric, _is_grouping_column, _pretty,
+    _SCORE_KEYWORDS, _agg_for_metric, _is_grouping_column, _pretty, _words_in,
 )
 from app.engines.charts.plots import (
     make_bar_chart, make_correlation_heatmap, make_histogram,
     make_line_chart, make_ranked_bar_chart,
 )
 
+logger = logging.getLogger(__name__)
 
-_ID_METRIC_KW = ("id", "index", "number", "code", "zip", "phone", "guid", "uuid")
+# Whole words. Looked for inside the name, "id" also threw out "Paid
+# Amount", "Bid Price" and "Video Views".
+_ID_METRIC_KW = {"id", "ids", "index", "number", "no", "code", "zip", "phone",
+                 "guid", "uuid"}
 
 
+def is_id_column(col, series=None) -> bool:
+    """A number there is no sense in charting: one that names a record, or
+    says when it was."""
+    return is_clock(col) or _is_id(col, series)
+
+
+def _names_a_record(col) -> bool:
+    return bool(_ID_METRIC_KW.intersection(_words_in(col)))
 
 
 # Generated missingness companions (see data_cleaner). They belong to
@@ -98,7 +104,7 @@ def _pick_best_metric(num_cols, df=None, cat_cols=None):
     best, best_score = None, -1.0
     for c in num_cols:
         cl = c.lower()
-        if any(k in cl for k in _ID_METRIC_KW) or _is_generated_indicator(c):
+        if _names_a_record(c) or _is_generated_indicator(c):
             continue
         # Value-aware check as well as the name check: a monotonic 1-step
         # integer sequence is an identifier whatever it is called.
@@ -125,8 +131,30 @@ def _pick_best_metric(num_cols, df=None, cat_cols=None):
 # ('Stock Option Level by Marital Status') manufactures a spurious — and
 # sometimes discriminatory — comparison. Only chart by them when the metric
 # is clearly related (e.g. a pay-equity review), never as the auto-headline.
-_SENSITIVE_DIMS = ("marital", "gender", "sex", "race", "ethnic", "religion",
-                   "nationality", "disab", "age", "orientation")
+_SENSITIVE_DIMS = {"marital", "gender", "sex", "race", "ethnic", "ethnicity",
+                   "religion", "nationality", "disability", "disabled", "age",
+                   "orientation"}
+
+
+def _is_sensitive(col) -> bool:
+    """By the words of the name. "age" is also the middle of "Manager" and
+    the end of "Deal Stage", neither of which was ever charted."""
+    return bool(_SENSITIVE_DIMS.intersection(_words_in(col)))
+
+
+# Dates that belong to a person or a contract rather than to the figure
+# beside them. Salaries lined up by hiring date are not salaries over time.
+_NOT_WHEN = {"hire", "hired", "hiring", "join", "joined", "joining", "birth",
+             "born", "dob", "expiry", "expires", "expiration", "termination",
+             "exit", "renewal"}
+
+
+def _when(df: pd.DataFrame) -> Optional[str]:
+    """The column that says when each record happened."""
+    for c in df.select_dtypes(include=["datetime", "datetimetz"]).columns:
+        if not _NOT_WHEN.intersection(_words_in(c)):
+            return c
+    return None
 
 
 def _best_metric_by_category(df, num_cols, cat_cols, exclude_pairs=None,
@@ -140,14 +168,14 @@ def _best_metric_by_category(df, num_cols, cat_cols, exclude_pairs=None,
     exclude_pairs = exclude_pairs or set()
     best = None
     for cat in cat_cols:
-        if not allow_sensitive and any(k in cat.lower() for k in _SENSITIVE_DIMS):
+        if not allow_sensitive and _is_sensitive(cat):
             continue
         nun = df[cat].nunique(dropna=True)
         if not (2 <= nun <= 25) or not _is_grouping_column(df, cat):
             continue
         for metric in num_cols:
             if (cat, metric) in exclude_pairs or \
-                    any(k in metric.lower() for k in _ID_METRIC_KW) or \
+                    _names_a_record(metric) or \
                     _is_generated_indicator(metric) or \
                     is_id_column(metric, df[metric]):
                 continue
@@ -155,8 +183,9 @@ def _best_metric_by_category(df, num_cols, cat_cols, exclude_pairs=None,
                 # Rank pairs by the SAME aggregation the chart will render
                 # (mean for scores, sum for additive metrics) so the category
                 # a chart highlights matches what the narrative reports.
-                agg_func, _ = _agg_for_metric(metric)
-                g = df.groupby(cat)[metric].agg(agg_func).dropna()
+                agg_func, _ = _agg_for_metric(metric, df[metric])
+                g = df.groupby(cat, observed=True)[metric].agg(
+                    agg_func).dropna()
                 if len(g) < 2:
                     continue
                 lo, hi = float(g.min()), float(g.max())
@@ -188,17 +217,15 @@ def generate_all_charts(
     theme_name: str = "Corporate Light",
     max_charts: int = 5,
 ) -> List[Tuple[str, bytes, "ChartSpec"]]:
-    """Auto-generate best charts for this dataset.
+    """The charts worth printing for this data, most telling first.
 
-    FIX: previously always used num_cols[0] for every chart and a numeric-bin
-    line chart with unreadable x-axis labels when no datetime column existed.
-    Now picks the best score metric and falls back to a second categorical
-    breakdown or ranked bar chart instead of meaningless numeric bins.
+    A chart that could not be drawn is left out here. It used to be passed
+    on without a picture, and took a numbered page of the report to say so.
     """
-    num_cols  = df.select_dtypes(include="number").columns.tolist()
-    cat_cols  = df.select_dtypes(include=["object", "string"]).columns.tolist()
-    date_cols = df.select_dtypes(include="datetime").columns.tolist()
-    charts    = []
+    num_cols = df.select_dtypes(include="number").columns.tolist()
+    cat_cols = df.select_dtypes(include=["object", "string",
+                                         "category"]).columns.tolist()
+    charts: List[Tuple[str, bytes, ChartSpec]] = []
 
     best_metric = _pick_best_metric(num_cols, df=df, cat_cols=cat_cols)
     if best_metric is None:
@@ -208,129 +235,89 @@ def generate_all_charts(
                     len(num_cols))
         return []
 
-    # Chart 1: the (category, metric) pair that VARIES most — the chart that
-    # actually shows a finding, instead of flat bars on a near-constant score.
-    pair1 = _best_metric_by_category(df, num_cols, cat_cols) if (num_cols and cat_cols) else None
-    if pair1:
-        best_cat, chart1_metric, _ = pair1
-        title = "{} by {}".format(_pretty(chart1_metric), _pretty(best_cat))
+    def add(title, draw, spec) -> bool:
+        if any(spec == made for _t, _p, made in charts):
+            return False
         try:
-            charts.append((title,
-                           make_bar_chart(df, best_cat, chart1_metric,
-                                          title, theme_name),
-                           ChartSpec("bar", chart1_metric, best_cat)))
+            picture = draw()
         except Exception:
-            logger.warning("chart 1 failed", exc_info=True)
-    else:
-        best_cat = next((c for c in cat_cols
-                         if _is_grouping_column(df, c)
-                         and not any(k in c.lower() for k in _SENSITIVE_DIMS)),
-                        None) if cat_cols else None
-        if best_cat is None and cat_cols:
-            # Only fall back to a qualifying column — never force cat_cols[0]
-            # regardless of cardinality. A column like a review_id/order_id
-            # with tens of thousands of unique values (or, on a small
-            # dataset, an ID column whose cardinality coincidentally looks
-            # 'reasonable') is not a usable chart dimension just because it
-            # happened to be first; forcing it produces charts with as many
-            # bars as there are rows.
-            best_cat = next((c for c in cat_cols if _is_grouping_column(df, c)), None)
-        chart1_metric = best_metric
-        if best_cat and best_metric:
-            title = "{} by {}".format(_pretty(best_metric), _pretty(best_cat))
-            try:
-                charts.append((title,
-                               make_bar_chart(df, best_cat, best_metric,
-                                              title, theme_name),
-                               ChartSpec("bar", best_metric, best_cat)))
-            except Exception:
-                logger.warning("chart 1 fallback failed", exc_info=True)
-        # If no categorical dimension qualifies, Chart 1 is simply skipped —
-        # Chart 3 below already shows Distribution: {best_metric}, so a
-        # histogram fallback here would just be a duplicate of that chart.
+            logger.warning("chart failed: %s", title, exc_info=True)
+            return False
+        if not picture:
+            return False
+        charts.append((title, picture, spec))
+        return True
 
-    # 2. Second view — datetime trend OR the next most-varying (cat, metric)
-    #    pair, never repeating chart 1's pair.
-    if date_cols and best_metric:
-        title = "{} Over Time".format(_pretty(best_metric))
-        try:
-            charts.append((title,
-                           make_line_chart(df, date_cols[0], best_metric,
-                                           title, theme_name),
-                           ChartSpec("trend", best_metric, date_cols[0])))
-        except Exception:
-            logger.warning("chart 2 (trend) failed", exc_info=True)
+    def bars(cat, metric) -> bool:
+        title = "{} by {}".format(_pretty(metric), _pretty(cat))
+        return add(title, lambda: make_bar_chart(df, cat, metric, title,
+                                                 theme_name),
+                   ChartSpec("bar", metric, cat))
+
+    def spread_of(metric) -> bool:
+        title = "Distribution: {}".format(_pretty(metric))
+        return add(title, lambda: make_histogram(df, metric, title,
+                                                 theme_name),
+                   ChartSpec("hist", metric, None))
+
+    # 1. The (category, metric) pair that VARIES most: the chart that shows
+    #    a finding, instead of flat bars on a near-constant score.
+    first = _best_metric_by_category(df, num_cols, cat_cols)
+    if first:
+        bars(first[0], first[1])
+        best_cat = first[0]
     else:
-        pair2 = (_best_metric_by_category(
+        grouping = [c for c in cat_cols if _is_grouping_column(df, c)]
+        # Never forced onto a column that does not group. One with as many
+        # values as there are rows makes a chart with a bar for every row.
+        best_cat = next((c for c in grouping if not _is_sensitive(c)),
+                        grouping[0] if grouping else None)
+        if best_cat:
+            bars(best_cat, best_metric)
+
+    # 2. How the leading measure moved, or the next most telling breakdown.
+    when = _when(df)
+    leading = (_rank_measures(df, num_cols) or [best_metric])[0]
+    moved = bool(when) and add(
+        "{} Over Time".format(_pretty(leading)),
+        lambda: make_line_chart(df, when, leading, "", theme_name),
+        ChartSpec("trend", leading, when))
+    if not moved:
+        second = _best_metric_by_category(
             df, num_cols, cat_cols,
-            exclude_pairs={(pair1[0], pair1[1])} if pair1 else set())
-            if (num_cols and cat_cols) else None)
-        if pair2 and pair2[2] > 0.03:
-            c2, m2, _ = pair2
-            title = "{} by {}".format(_pretty(m2), _pretty(c2))
-            try:
-                charts.append((title,
-                               make_bar_chart(df, c2, m2, title,
-                                              theme_name),
-                               ChartSpec("bar", m2, c2)))
-            except Exception:
-                logger.warning("chart 2 (pair) failed", exc_info=True)
-        elif len(num_cols) >= 2:
-            second_metric = next((c for c in num_cols if c != best_metric), num_cols[0])
-            title = "Distribution: {}".format(_pretty(second_metric))
-            try:
-                charts.append((title,
-                               make_histogram(df, second_metric, title,
-                                              theme_name),
-                               ChartSpec("hist", second_metric, None)))
-            except Exception:
-                logger.warning("chart 2 (hist) failed", exc_info=True)
+            exclude_pairs={(first[0], first[1])} if first else set())
+        if second and second[2] > 0.03:
+            bars(second[0], second[1])
+        else:
+            other = next((c for c in _rank_measures(df, num_cols)
+                          if c != best_metric), None)
+            if other:
+                spread_of(other)
 
-    # 3. Histogram — distribution of primary metric
-    if best_metric:
-        title = "Distribution: {}".format(_pretty(best_metric))
-        try:
-            charts.append((title,
-                           make_histogram(df, best_metric, title, theme_name),
-                           ChartSpec("hist", best_metric, None)))
-        except Exception:
-            logger.warning("%s unexpected failure", exc_info=True)
+    # 3. How the leading measure is spread. A yes-or-no column has nothing
+    #    to spread: its two bars are the rate already printed.
+    for metric in [best_metric] + _rank_measures(df, num_cols):
+        if df[metric].nunique(dropna=True) > 2 and spread_of(metric):
+            break
 
-    # 4. Correlation heatmap
+    # 4. What moves with what.
     if len(num_cols) >= 3:
-        try:
-            charts.append(("Correlation Matrix",
-                           make_correlation_heatmap(df, "Correlation Matrix",
-                                                    theme_name),
-                           ChartSpec("correlation", None, None)))
-        except Exception:
-            logger.warning("%s unexpected failure", exc_info=True)
+        add("Correlation Matrix",
+            lambda: make_correlation_heatmap(df, "Correlation Matrix",
+                                             theme_name),
+            ChartSpec("correlation", None, None))
 
-    # 5. Ranked bar of a DIFFERENT metric than charts 1-3 used. Repeating the
-    #    same variable a 4th time is what makes a report feel padded/AI-made.
-    #    Pick the second metric with the most spread (highest CV), ranked by
-    #    the category where it varies most.
-    alt_metric = _pick_second_metric(df, num_cols, exclude={best_metric})
-    if alt_metric and best_cat:
-        rank_cat = _pick_high_spread_dimension(df, alt_metric, exclude=set()) or best_cat
-        title = "{} Ranking by {}".format(_pretty(alt_metric), _pretty(rank_cat))
-        try:
-            charts.append((title,
-                           make_ranked_bar_chart(df, rank_cat, alt_metric,
-                                                 title, theme_name),
-                           ChartSpec("bar", alt_metric, rank_cat)))
-        except Exception:
-            logger.warning("ranked chart 5 failed", exc_info=True)
-    elif best_cat and best_metric:
-        # Only one numeric metric exists — a ranked view of it is still useful
-        title = "{} Ranking by {}".format(_pretty(best_metric), _pretty(best_cat))
-        try:
-            charts.append((title,
-                           make_ranked_bar_chart(df, best_cat, best_metric,
-                                                 title, theme_name),
-                           ChartSpec("bar", best_metric, best_cat)))
-        except Exception:
-            logger.warning("ranked chart 5 fallback failed", exc_info=True)
+    # 5. A DIFFERENT measure than the ones above, by the category where it
+    #    varies most. The same variable a fourth time is what makes a
+    #    report feel padded.
+    used = {spec.metric for _t, _p, spec in charts if spec.kind == "bar"}
+    other = _pick_second_metric(df, num_cols, exclude=used)
+    if other and best_cat:
+        rank_cat = _pick_high_spread_dimension(df, other) or best_cat
+        title = "{} Ranking by {}".format(_pretty(other), _pretty(rank_cat))
+        add(title, lambda: make_ranked_bar_chart(df, rank_cat, other, title,
+                                                 theme_name),
+            ChartSpec("bar", other, rank_cat))
 
     return charts[:max_charts]
 
@@ -341,7 +328,8 @@ def _pick_second_metric(df, num_cols, exclude=None):
     exclude = exclude or set()
     best, best_cv = None, 0.0
     for c in num_cols:
-        if c in exclude or any(k in c.lower() for k in ("id", "number", "code")):
+        if c in exclude or _names_a_record(c) or _is_generated_indicator(c) \
+                or is_id_column(c, df[c]):
             continue
         try:
             s = df[c].dropna()
@@ -357,17 +345,18 @@ def _pick_second_metric(df, num_cols, exclude=None):
 
 
 def _pick_high_spread_dimension(df, metric, exclude=None):
-    """Categorical column (2-15 groups) whose group-means of `metric` show
-    the LARGEST relative spread — where the metric actually varies."""
+    """Categorical column (2-15 groups) whose groups differ the MOST on
+    `metric`, added up or averaged the way the chart will show it."""
     exclude = exclude or set()
     best, best_spread = None, 0.0
-    for c in df.select_dtypes(include=["object", "string"]).columns:
-        if c in exclude or not _is_grouping_column(df, c, max_unique=15):
-            continue
-        if any(k in c.lower() for k in _SENSITIVE_DIMS):
+    how, _ = _agg_for_metric(metric, df[metric])
+    for c in df.select_dtypes(include=["object", "string",
+                                       "category"]).columns:
+        if c in exclude or not _is_grouping_column(df, c, max_unique=15) \
+                or _is_sensitive(c):
             continue
         try:
-            g = df.groupby(c)[metric].mean().dropna()
+            g = df.groupby(c, observed=True)[metric].agg(how).dropna()
             if len(g) < 2:
                 continue
             lo, hi = float(g.min()), float(g.max())

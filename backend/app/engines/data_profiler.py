@@ -19,6 +19,8 @@ logger = logging.getLogger(__name__)
 #  DATA CLASSES
 # ══════════════════════════════════════════════════════════
 
+from app.engines.present import join_and, label
+from app.engines.statistics import far_out
 from app.services.dtypes import text_columns
 
 
@@ -230,16 +232,9 @@ def _profile_column(df: pd.DataFrame, col: str) -> ColumnProfile:
             if q25_v is not None and q75_v is not None:
                 q25 = round(q25_v, 6)
                 q75 = round(q75_v, 6)
-                iqr = q75_v - q25_v
-
-                # Outlier detection — IQR method
-                if iqr > 0:
-                    lo = q25_v - 1.5 * iqr
-                    hi = q75_v + 1.5 * iqr
-                    outlier_mask  = (arr < lo) | (arr > hi)
-                    outlier_count = int(outlier_mask.sum())
-                    has_outliers  = outlier_count > 0
-                    outlier_pct   = round(outlier_count / max(n, 1) * 100, 1)
+                outlier_count = int(far_out(arr).sum())
+                has_outliers  = outlier_count > 0
+                outlier_pct   = round(outlier_count / max(n, 1) * 100, 1)
 
             # Skewness
             try:
@@ -353,130 +348,108 @@ def _generate_recommendations(
     total:        int,
     n_rows:       int,
 ) -> List[str]:
-    """
-    Senior analyst level recommendations.
-    Plain English, no jargon, no emojis (PDF safe).
-    Prioritized: Critical → Warning → Info.
+    """What to do about the state of this file, most serious first.
+
+    Printed in the report and shown in the app as they stand, so: whole
+    sentences, the columns by the names a person would use, and one
+    instruction each. They used to open with a label in capitals, "SKEWED
+    DISTRIBUTIONS: 1 column(s) are heavily skewed", of a column of yes and
+    no as well.
     """
     recs = []
 
-    # Critical: Duplicates
+    def names(cols, limit=3):
+        return join_and([label(c) for c in cols], limit=limit)
+
+    def verb(items, one, many):
+        return one if len(items) == 1 else many
+
     if dup_rows > 0:
-        dup_pct = dup_rows / max(n_rows, 1) * 100
         recs.append(
-            "CRITICAL: {:,} duplicate rows detected ({:.1f}% of data). "
-            "Remove duplicates before any analysis — they inflate counts "
-            "and distort aggregations.".format(dup_rows, dup_pct)
-        )
+            "Find out why {} ({:.1f}% of the file) and stop it at the "
+            "source: every copy is counted and added up again.".format(
+                "one row is an exact copy of another" if dup_rows == 1 else
+                "{:,} rows are exact copies of others".format(dup_rows),
+                dup_rows / max(n_rows, 1) * 100))
 
-    # Critical: High missing overall
-    miss_pct_overall = missing / max(total, 1) * 100
-    if miss_pct_overall > 20:
+    empty = missing / max(total, 1) * 100
+    if empty > 20:
         recs.append(
-            "CRITICAL: {:.1f}% of all data is missing. "
-            "Analysis reliability is compromised. "
-            "Review data collection process and imputation strategy.".format(miss_pct_overall)
-        )
+            "{:.1f}% of all cells are empty, too many to act on a total or an "
+            "average. Check how this data is collected first.".format(empty))
 
-    # Per-column issues — sorted by severity
-    drop_cols   = []
-    impute_cols = []
-    outlier_cols= []
-    skew_cols   = []
-    id_cols     = []
-    const_cols  = []
-
+    mostly_empty, gaps, far_out, long_tail = [], [], [], []
+    record_names, constant = [], []
     for p in profiles:
         if p.is_constant:
-            const_cols.append(p.name)
+            constant.append(p.name)
         elif p.is_id_like:
-            id_cols.append(p.name)
+            record_names.append(p.name)
         elif p.missing_pct > 50:
-            drop_cols.append((p.name, p.missing_pct))
+            mostly_empty.append(p)
         elif p.missing_pct > 5:
-            impute_cols.append((p.name, p.missing_pct, p.inferred_type))
+            gaps.append(p)
+        # A column of two values has neither outliers nor a tail: the rarer
+        # answer is not an extreme one.
+        if p.unique_count <= 2 or p.is_constant or p.is_id_like:
+            continue
         if p.has_outliers and p.outlier_pct > 5:
-            outlier_cols.append((p.name, p.outlier_count, p.outlier_pct))
+            far_out.append(p)
         if p.skewness and abs(p.skewness) > 2:
-            skew_cols.append((p.name, p.skewness))
+            long_tail.append(p.name)
 
-    # Constant columns
-    if const_cols:
+    for p in mostly_empty[:3]:
         recs.append(
-            "DROP COLUMNS: {} column(s) have zero variance ({}) — "
-            "they add no analytical value and should be removed.".format(
-                len(const_cols), ", ".join(const_cols[:3]))
-        )
+            "{} is {:.0f}% empty. Filling in more than half of a column "
+            "means inventing it: leave it out unless it cannot be done "
+            "without.".format(label(p.name), p.missing_pct))
 
-    # High missing — recommend drop
-    for col, pct in drop_cols[:3]:
+    if gaps:
+        numeric = [p for p in gaps if p.inferred_type == "numeric"]
         recs.append(
-            "CONSIDER DROPPING '{}': {:.1f}% missing values. "
-            "Imputing more than 50% of a column introduces more noise than signal. "
-            "Drop unless the column is critical.".format(col, pct)
-        )
+            "{} {} gaps. {}".format(
+                join_and(["{} ({:.0f}% empty)".format(label(p.name),
+                                                      p.missing_pct)
+                          for p in gaps], limit=3),
+                verb(gaps, "has", "have"),
+                "If they must be filled, use the median: extreme values do "
+                "not move it." if len(numeric) == len(gaps) else
+                "Give the empty ones a group of their own, such as Unknown, "
+                "rather than the commonest answer." if not numeric else
+                "Fill numbers with the median, and give empty text a group "
+                "of its own, such as Unknown."))
 
-    # Missing — recommend imputation
-    numeric_impute = [(c,p) for c,p,t in impute_cols if t == "numeric"]
-    cat_impute     = [(c,p) for c,p,t in impute_cols if t != "numeric"]
-
-    if numeric_impute:
+    if far_out:
+        worst = max(far_out, key=lambda p: p.outlier_pct)
         recs.append(
-            "IMPUTE (Numeric): {} column(s) have missing values — {}. "
-            "Use median imputation (robust to outliers) not mean.".format(
-                len(numeric_impute),
-                ", ".join(["'{}' ({:.0f}%)".format(c,p) for c,p in numeric_impute[:3]]))
-        )
+            "{} {} values far outside the usual range{}. Find out whether "
+            "they are mistakes or genuine before taking any of them "
+            "out.".format(
+                names([p.name for p in far_out]), verb(far_out, "has", "have"),
+                ": {:,} of them, {:.1f}%".format(worst.outlier_count,
+                                                 worst.outlier_pct)
+                if len(far_out) == 1 else ", {} the most ({:.1f}%)".format(
+                    label(worst.name), worst.outlier_pct)))
 
-    if cat_impute:
+    if long_tail:
         recs.append(
-            "IMPUTE (Categorical): {} column(s) have missing values — {}. "
-            "Fill with mode (most frequent value) or a dedicated 'Unknown' category.".format(
-                len(cat_impute),
-                ", ".join(["'{}' ({:.0f}%)".format(c,p) for c,p in cat_impute[:3]]))
-        )
+            "Quote the median for {}, not the average: a few extreme values "
+            "pull the average away from a typical record.".format(
+                names(long_tail)))
 
-    # Outliers
-    if outlier_cols:
-        top_out = max(outlier_cols, key=lambda x: x[2])
+    if constant:
         recs.append(
-            "OUTLIERS DETECTED: {} column(s) have significant outliers. "
-            "Worst: '{}' ({:,} values, {:.1f}%). "
-            "Investigate: are these data entry errors or genuine extremes? "
-            "Do NOT remove without understanding root cause.".format(
-                len(outlier_cols), top_out[0], top_out[1], top_out[2])
-        )
+            "{} {} the same value in every row and can be left out.".format(
+                names(constant), verb(constant, "holds", "hold")))
 
-    # Skewness
-    if skew_cols:
+    if record_names:
         recs.append(
-            "SKEWED DISTRIBUTIONS: {} column(s) are heavily skewed — {}. "
-            "Use MEDIAN not mean for reporting these columns. "
-            "Apply log-transform if using in regression models.".format(
-                len(skew_cols),
-                ", ".join(["'{}' (skew={:.1f})".format(c,s) for c,s in skew_cols[:3]]))
-        )
-
-    # ID columns
-    if id_cols:
-        recs.append(
-            "ID COLUMNS DETECTED: {} ({}) — exclude from statistical analysis, "
-            "grouping, and ML features. Use only as row identifiers.".format(
-                len(id_cols), ", ".join(id_cols[:4]))
-        )
-
-    # Positive finding
-    good_cols = [p for p in profiles if p.quality_score >= 95]
-    # `profiles` is empty for a file with no columns, where 0 >= 0 is True
-    # and the percentage below divides by zero. That crash reached
-    # health_engine, which swallowed it and reported a completeness-only
-    # score of 100 for a file containing nothing at all.
-    if profiles and len(good_cols) >= len(profiles) * 0.7:
-        recs.append(
-            "GOOD: {:.0f}% of columns ({}/{}) have high data quality scores (95+). "
-            "Dataset is suitable for reliable analysis.".format(
-                len(good_cols)/len(profiles)*100, len(good_cols), len(profiles))
-        )
+            "{} {} a record rather than {} it, so {} left out of averages "
+            "and comparisons.".format(
+                names(record_names, 4),
+                verb(record_names, "names", "name"),
+                "measuring",
+                verb(record_names, "it is", "they are")))
 
     return recs
 

@@ -12,6 +12,8 @@ import numpy as np
 import pandas as pd
 from scipy import stats as scipy_stats
 
+from app.engines.statistics import far_out
+
 logger = logging.getLogger(__name__)
 
 
@@ -74,6 +76,22 @@ def is_id_column(col: str, series=None) -> bool:
         except Exception:
             logger.debug("is_id_column value check failed for %r", col)
     return False
+
+
+# Read off a clock or a calendar. They are numbers, and their average is
+# not one of anything: "Average Hour is highest for Office, at 12.1".
+_CLOCK = {"hour", "hours_of_day", "minute", "weekday", "dayofweek",
+          "day_of_week", "day_of_month", "dayofmonth", "day_of_year",
+          "month", "month_num", "month_number", "week", "week_number",
+          "weeknum", "weekno", "quarter", "year", "fiscal_year", "yr"}
+
+
+def is_clock(col) -> bool:
+    """Whether a numeric column says when, rather than how much. It may
+    group or explain; it is not to be averaged."""
+    import re as _re
+    name = _re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", str(col)).lower()
+    return _re.sub(r"[^a-z0-9]+", "_", name).strip("_") in _CLOCK
 
 
 # Words that name something you want less of. A metric's direction is not
@@ -235,7 +253,7 @@ def col_stats(s: pd.Series) -> Dict:
     except Exception:
         kurt_v = 0.0
         logger.debug("kurtosis computation failed for column — data nearly constant")
-    out_mask = (s < q1 - 1.5 * iqr) | (s > q3 + 1.5 * iqr)
+    out_mask = far_out(s)
     out_pct  = float(out_mask.mean() * 100)
     cv       = std_v / abs(mean_v) if mean_v != 0 else 0.0
     return {
@@ -251,12 +269,20 @@ def col_stats(s: pd.Series) -> Dict:
     }
 
 
+_PAIRS_CHECKED = 12
+
+
 def correlations(df: pd.DataFrame, min_r: float = 0.25) -> List[Dict]:
     """
-    Spearman correlations — robust to non-normal distributions.
-    Returns pairs sorted by |r| descending, filtered to |r| >= min_r.
-    Raises ValueError if df has fewer than 2 numeric columns.
+    What moves with what, strongest first, filtered to |r| >= min_r.
+
+    The method is the one the two columns' shapes allow and the strength
+    is worded by the one function that words it, so that this and the
+    statistics table print the same figure and the same word.
     """
+    from app.engines.statistics import (
+        correlation_strength, correlation_table, near_normal,
+    )
     # Identifiers must not be correlated (a 'Response ID vs X' correlation is
     # spurious). Exclude them up front.
     num_cols = [c for c in df.select_dtypes(include="number").columns
@@ -264,37 +290,51 @@ def correlations(df: pd.DataFrame, min_r: float = 0.25) -> List[Dict]:
     if len(num_cols) < 2:
         return []
     results = []
+    # All of them at once first, and only what is worth telling one by one:
+    # sixty columns are 1,770 pairs, and testing each took six seconds.
+    table = correlation_table(df, num_cols).abs()
+    plain = {c: near_normal(df[c]) for c in num_cols}
     for i in range(len(num_cols)):
         for j in range(i + 1, len(num_cols)):
             a, b = num_cols[i], num_cols[j]
+            if not table.iat[i, j] >= min_r - 1e-6:
+                continue
+            straight = plain[a] and plain[b]
             common = df[[a, b]].dropna()
             if len(common) < 10:
                 continue
-            # A constant column has no variance — Spearman is undefined (NaN)
-            # and SciPy emits ConstantInputWarning. Skip it at the source.
+            # A constant column has no variance: its correlation is
+            # undefined and SciPy warns about it. Skip it at the source.
             if common[a].nunique() < 2 or common[b].nunique() < 2:
                 continue
             try:
-                r, p = scipy_stats.spearmanr(common[a], common[b])
+                r, p = (scipy_stats.pearsonr if straight
+                        else scipy_stats.spearmanr)(common[a], common[b])
                 r = float(r)
                 if np.isnan(r) or abs(r) < min_r:
                     continue
-                strength = (
-                    "strong"   if abs(r) >= 0.7 else
-                    "moderate" if abs(r) >= 0.4 else
-                    "weak"
-                )
                 results.append({
                     "col_a": a, "col_b": b,
                     "r": round(r, 4), "p": round(float(p), 6),
                     "r2": round(r ** 2, 4),
-                    "strength": strength,
+                    "strength": correlation_strength(r),
+                    "method": "Pearson" if straight else "Spearman",
                     "direction": "positive" if r > 0 else "negative",
                     "significant": p < 0.05,
                 })
             except Exception:
-                logger.warning("Spearman failed for %s/%s", a, b, exc_info=True)
+                logger.warning("no correlation for %s/%s", a, b,
+                               exc_info=True)
     results.sort(key=lambda x: abs(x["r"]), reverse=True)
+    # Units and revenue go together in every file that has both, because
+    # one is worked out from the other. Only the pairs strong enough to be
+    # told are looked at: the test costs more than the correlation.
+    from app.services.stat_guards import holds_by_arithmetic
+    for pair in results[:_PAIRS_CHECKED]:
+        pair["arithmetic"] = (
+            abs(pair["r"]) >= 0.3
+            and holds_by_arithmetic(df, pair["col_a"], pair["col_b"],
+                                    pair["r"]))
     return results
 
 

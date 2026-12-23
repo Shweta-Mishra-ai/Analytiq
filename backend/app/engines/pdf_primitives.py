@@ -51,7 +51,7 @@ def is_id_col(col: str, series: pd.Series) -> bool:
     cl = col.lower().strip()
     if cl in _ID_KW or _re.search(r'\bid\b|\bindex\b', cl):
         return True
-    if len(series.dropna()) > 10:
+    if len(series.dropna()) > 10 and pd.api.types.is_numeric_dtype(series):
         try:
             diffs = series.dropna().sort_values().diff().dropna()
             if (diffs == 1).mean() > 0.90:

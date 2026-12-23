@@ -16,7 +16,7 @@ from scipy import stats as scipy_stats
 
 logger = logging.getLogger(__name__)
 
-from app.engines.present import label as _L, num as _N, value as _V
+from app.engines.present import label as _L, num as _N, value as _V, words_in
 from app.engines.statistics import (clamp_p, cohens_d,
                                     effect_label, format_p)
 
@@ -32,6 +32,19 @@ from app.engines.bi.results import RootCauseResult
 
 #  ROOT CAUSE ANALYSIS
 # ══════════════════════════════════════════════════════════
+
+# What is left of a revenue, and what is charged on it. Either is low
+# because the revenue is, and never the other way round.
+_LEFT_OF_IT = {"profit", "margin", "ebitda", "ebit", "earnings",
+               "commission", "tax", "gst", "vat"}
+_THE_WHOLE = {"revenue", "sales", "turnover", "amount", "value", "gmv"}
+
+
+def _follows_from(candidate, target) -> bool:
+    of = set(words_in(target))
+    return (bool(_LEFT_OF_IT & set(words_in(candidate)))
+            and bool(_THE_WHOLE & of) and not _LEFT_OF_IT & of)
+
 
 def analyze_root_cause(
     df: pd.DataFrame,
@@ -78,7 +91,7 @@ def analyze_root_cause(
         # separates the low quantity group from the high one most is
         # revenue", then advised raising revenue to fix quantity.
         # Revenue follows from quantity; that arrow points backwards.
-        if is_composed_of(df, c, target_col):
+        if is_composed_of(df, c, target_col) or _follows_from(c, target_col):
             restated.append(c)
             continue
         num_cols.append(c)

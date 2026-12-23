@@ -26,6 +26,7 @@ import pandas as pd
 from app.services.dtypes import is_text_dtype
 
 from app.engines.industry_benchmarks import REPLACEMENT_COST_RANGE
+from app.engines.statistics import far_out
 
 logger = logging.getLogger(__name__)
 
@@ -85,9 +86,7 @@ def compute_health(df: pd.DataFrame) -> dict:
     for c in num_cols:
         s = df[c].dropna()
         if len(s) > 10:
-            q1, q3 = s.quantile(0.25), s.quantile(0.75)
-            iqr = q3 - q1
-            if iqr > 0 and ((s < q1 - 1.5*iqr) | (s > q3 + 1.5*iqr)).mean() > 0.05:
+            if far_out(s).mean() > 0.05:
                 outlier_cols += 1
             try:
                 if abs(float(s.skew())) > 1.5:
@@ -611,7 +610,10 @@ def _insight_to_card(ins) -> Dict:
     return {"tag": tag, "title": str(ins.title), "body": body,
             "action": str(ins.action), "severity": severity,
             "border": border, "bg": bg, "tag_color": border,
-            "confidence": str(getattr(ins, "confidence", "") or "")}
+            "confidence": str(getattr(ins, "confidence", "") or ""),
+            # The same, part by part, for the page that sets it out.
+            "parts": {k: str(getattr(ins, k, "") or "")
+                      for k in ("problem", "cause", "evidence", "impact")}}
 
 
 def build_report_payload(df: pd.DataFrame, niche: str,
@@ -638,6 +640,7 @@ def build_report_payload(df: pd.DataFrame, niche: str,
         "actions": [],
     }
 
+    story = None
     try:
         from app.engines.story_engine import generate_story
         story = generate_story(df)
@@ -651,11 +654,13 @@ def build_report_payload(df: pd.DataFrame, niche: str,
                        "payload — narrative sections will be empty",
                        exc_info=True)
 
-    payload["insights"] = build_full_insights(df, niche, max_cards=max_cards)
+    payload["insights"] = build_full_insights(df, niche, max_cards=max_cards,
+                                              story=story)
     return payload
 
 
-def build_full_insights(df: pd.DataFrame, niche: str, max_cards: int = 12) -> List[Dict]:
+def build_full_insights(df: pd.DataFrame, niche: str, max_cards: int = 12,
+                        story=None) -> List[Dict]:
     """Every insight the Health Report should carry, best-first.
 
     Sources, in priority order:
@@ -673,8 +678,9 @@ def build_full_insights(df: pd.DataFrame, niche: str, max_cards: int = 12) -> Li
     cards: List[Dict] = []
 
     try:
-        from app.engines.story_engine import generate_story
-        story = generate_story(df)
+        if story is None:
+            from app.engines.story_engine import generate_story
+            story = generate_story(df)
         for ins in story.top_insights:
             cards.append(_insight_to_card(ins))
     except Exception:

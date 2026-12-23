@@ -5,29 +5,30 @@ Today: the appendix and the prepared-by line. Domain deep pages (finance
 P&L, and the per-domain equivalents) belong here as they land.
 """
 import logging
+import re
 from datetime import datetime
 
 import numpy as np
 import pandas as pd
 
 from reportlab.lib.units import mm
-from reportlab.platypus import Spacer, Table, TableStyle
 
 logger = logging.getLogger(__name__)
 
+from app.engines import periods
+from app.engines.data_cleaner import filled_in
 from app.engines.imprint import named, prepared_for
-from app.engines.present import label as _PL, truncate as _fit
+from app.engines.present import (count, join_and, label as _PL, plural,
+                                 signed, truncate as _fit, value as _PV)
 
 # Shared with the contents, which locates a section by matching
 # this exact string. When the two drifted apart the appendix
 # simply lost its page number.
 APPENDIX_TITLE = "Appendix — Methodology, Sources & Glossary"
 
-from app.engines.pdf.theme import (
-    _c, FONT_BOLD,
-)
+from app.engines.pdf.layout import said
 from app.engines.pdf.primitives import (
-    Paragraph, _sec, _gtable, _clean, truncate_label,
+    Paragraph, _sec, _gtable, _note, _panel, _clean, Gap, is_id_col,
 )
 from app.engines.report_blueprints import blueprint_for
 
@@ -52,7 +53,7 @@ def _prepared_by_line(config: dict) -> str:
 
 
 def _appendix(story, s, T, config, CW, domain: str = "general",
-              used_terms=None, cleaning_summary=None,
+              used_terms=None, cleaning_summary=None, df=None,
               source_table="source_table"):
     _sec(story, s, T, APPENDIX_TITLE)
 
@@ -60,11 +61,19 @@ def _appendix(story, s, T, config, CW, domain: str = "general",
     # trust the rest. It states the tests actually applied and why each was
     # chosen — it does not describe the tooling that rendered the document,
     # which tells the reader nothing about validity.
+    filled, where = filled_in(cleaning_summary)
     story.append(Paragraph("A. Analytical Method", s["h3"]))
     story.append(Paragraph(
         "Every figure in this report is computed directly from the supplied "
-        "dataset. No values are estimated, imputed into the findings, or "
-        "carried over from other engagements.",
+        "dataset. " + (
+            "{:,} missing {} filled first, in {}, as the section on data "
+            "preparation sets out; nothing else was estimated, or carried "
+            "over from other engagements.".format(
+                filled, plural(filled, "value was", "values were"),
+                join_and([_PL(c) for c in where], limit=4))
+            if filled else
+            "No values are estimated, or carried over from other "
+            "engagements."),
         s["body"]))
     story.append(Paragraph(
         "<b>Distributional testing.</b> Normality is assessed with Shapiro-Wilk "
@@ -119,6 +128,24 @@ def _appendix(story, s, T, config, CW, domain: str = "general",
         "general expectation.",
         s["body"]))
 
+    # With the method and not at the very end, where it was often all there
+    # was on the last page.
+    story.append(Gap(3*mm))
+    story.append(_panel(Paragraph(
+        "<b>Basis of preparation.</b> "
+        "{}. All figures derive solely from the dataset "
+        "supplied for this engagement and describe the period it covers. "
+        "Statistical association is reported where present; it does not "
+        "establish causation. Any external reference range cited is "
+        "indicative and should be validated against the organisation's own "
+        "sector and prior periods before it informs a decision. "
+        "Recommendations assume the data is complete and accurate as "
+        "supplied.{}".format(
+            _clean(prepared_for(named(config, "client_name"),
+                                datetime.now().strftime("%B %d, %Y"))),
+            _prepared_by_line(config)),
+        s["sm"]), T["bg_light"]))
+
     story.append(Paragraph("B. Quality Score Formula", s["h3"]))
     _gtable(story, T,
             ["Component", "Weight", "Description"],
@@ -136,54 +163,32 @@ def _appendix(story, s, T, config, CW, domain: str = "general",
     # single list put SHRM and Gallup in the footer of every report
     # regardless of what it was about.
     _bp = blueprint_for(domain)
-    _sources = list(_bp.references) or [
+    from app.engines.pdf.narrative_sections import _has_reference_ranges
+    _sources = list(_bp.references) or ([
+        "Each published range is quoted with its source in Performance "
+        "Against Published Ranges. Every other comparison is with this "
+        "dataset's own distribution."]
+        if _has_reference_ranges(domain, df) else [
         "No external benchmark set applies to this dataset's domain. All "
         "comparisons in this report are internal — each metric is measured "
-        "against its own distribution within the supplied data."]
+        "against its own distribution within the supplied data."])
     story.append(Paragraph("C. Reference Ranges & Sources", s["h3"]))
     for src in _sources:
-        story.append(Paragraph("• " + src, s["bl"]))
+        story.append(Paragraph("\u2022&nbsp;&nbsp;" + src, s["bl"]))
     if _bp.reference_note:
-        story.append(Paragraph(_bp.reference_note, s["note"]))
+        _note(
+            story, s,
+            _bp.reference_note)
 
     # D. The SQL lineage. It sat at pages five and six of the body, ahead
     # of every finding; a reader who wants it will look for it here, and
     # a reader who does not is no longer made to scroll past it.
     if cleaning_summary:
-        story.append(Spacer(1, 4*mm))
         from app.engines.pdf.lineage import _sql_lineage_block
         _sql_lineage_block(story, s, T, cleaning_summary, CW,
                            table=source_table)
 
-    story.append(Spacer(1, 4*mm))
-    disc = Table([[Paragraph(
-        "<b>BASIS OF PREPARATION</b><br/>"
-        "{}. All figures derive solely from the dataset "
-        "supplied for this engagement and describe the period it covers. "
-        "Statistical association is reported where present; it does not "
-        "establish causation. Any external reference range cited is "
-        "indicative and should be validated against the organisation's own "
-        "sector and prior periods before it informs a decision. "
-        "Recommendations assume the data is complete and accurate as "
-        "supplied.{}".format(
-            _clean(prepared_for(named(config, "client_name"),
-                                datetime.now().strftime("%B %d, %Y"))),
-            _prepared_by_line(config)),
-        s["wh"])]],
-        colWidths=["100%"])
-    disc.setStyle(TableStyle([
-        ("BACKGROUND",    (0,0), (-1,-1), _c(T["header_bg"])),
-        ("TOPPADDING",    (0,0), (-1,-1), 10),
-        ("BOTTOMPADDING", (0,0), (-1,-1), 10),
-        ("LEFTPADDING",   (0,0), (-1,-1), 12),
-        ("RIGHTPADDING",  (0,0), (-1,-1), 12),
-        ("BOX",           (0,0), (-1,-1), 1.5, _c(T["accent"])),
-    ]))
-    story.append(disc)
-
-
-    story.append(Spacer(1, 4 * mm))
-    _glossary(story, s, T, CW, used_terms)
+    _glossary(story, s, T, CW, used_terms or _terms_in(story))
 
 
 # ══════════════════════════════════════════════════════════
@@ -241,300 +246,300 @@ def _revenue_by_period(df, period_col, rev_col):
     return rolled, "years"
 
 
+def _still_open(dates, grain) -> bool:
+    """Whether the file stops part-way through its last period."""
+    known = {"calendar months": "month", "quarters": "quarter",
+             "years": "year"}
+    if grain not in known:
+        return False
+    return periods.open_ends(periods.as_dates(dates), known[grain])[1]
+
+
 def _finance_page(story, s, T, df, config, CW, profile=None):
+    """The finance pages: a P&L, budget against actual, cost by category
+    and revenue by period, each only where the file supports it.
+
+    Every line names the column it was read from. "Net Profit" printed the
+    sum of `gross_profit`, because both names contain the word, and with
+    no column named beside it nobody could have seen why.
     """
-    Finance-domain PDF section.
-    Generates P&L summary, margin analysis, budget vs actual,
-    cost concentration, and period trend.
-    All values computed from dataset — no external benchmarks hardcoded.
-    """
-    def _find(keywords, exclude=None, numeric=True):
+    # Words that make a money column something other than an amount to add
+    # up: a margin is not summed, and a cost centre is a code.
+    NOT_AN_AMOUNT = ("margin", "pct", "percent", "%", "rate", "ratio",
+                     "growth", "per_", "center", "centre", "code", "_id")
+
+    def _find(keywords, exclude=(), numeric=True):
         """A column matching one of these words.
 
         `numeric` is not optional decoration: every value column found
-        here is summed or averaged a few lines later, and matching on
-        the name alone picked `cost_center` — a text column of "CC-100",
-        "CC-200" — for `cost`. Summing it raised ValueError, the whole
-        Finance Analysis section was dropped from the report, and the
-        reader got a finance report with no finance page in it.
+        here is summed a few lines later, and matching on the name alone
+        picked `cost_center` — a text column of "CC-100", "CC-200" — for
+        `cost`. Summing it raised ValueError, the whole Finance Analysis
+        section was dropped from the report, and the reader got a finance
+        report with no finance page in it.
         """
-        excl = exclude or []
         for c in df.columns:
-            cl = str(c).lower()
-            if not any(k in cl for k in keywords):
+            name = str(c).lower()
+            if not any(k in name for k in keywords):
                 continue
-            if any(e in cl for e in excl):
+            if any(e in name for e in exclude):
                 continue
-            if numeric and not pd.api.types.is_numeric_dtype(df[c]):
+            if numeric and (not pd.api.types.is_numeric_dtype(df[c])
+                            or any(w in name for w in NOT_AN_AMOUNT)
+                            or is_id_col(c, df[c])):
                 continue
             return c
         return None
 
-    _sec(story, s, T, "Finance Analysis",
-         "P&amp;L summary · Margin · Budget vs Actual · Cost breakdown "
-         "— all from dataset")
+    from app.engines.pdf.performance_page import deep_page_title
+    _sec(story, s, T, deep_page_title("finance"),
+         "What the submitted file supports of a P&amp;L, a budget "
+         "comparison, a cost breakdown and a revenue trend")
 
-    story.append(Paragraph(
-        "All figures below are computed directly from the submitted dataset. "
-        "No external benchmarks are embedded. Any general guidance references "
-        "are clearly labelled and must be verified against sector-specific data.",
-        s["body"]))
-    story.append(Spacer(1, 3*mm))
-
-    rev_col    = _find(["revenue","total_revenue","income","turnover","sales_amount"])
-    cost_col   = _find(["cost","cogs","cost_of_goods","direct_cost"])
-    profit_col = _find(["net_profit","profit","net_income"])
-    gross_col  = _find(["gross_profit","gross_income"])
-    budget_col = _find(["budget","plan","target","forecast"])
-    actual_col = _find(["actual","actuals"], exclude=["target","budget"])
-    if budget_col and not actual_col:
-        actual_col = rev_col
+    rev_col    = _find(["revenue", "income", "turnover", "sales_amount"],
+                       exclude=["net_income", "gross_income",
+                                "operating_income"])
+    cost_col   = _find(["cost", "cogs"])
+    gross_col  = _find(["gross_profit", "gross_income"])
+    profit_col = _find(["net_profit", "net_income", "profit"],
+                       exclude=["gross", "operating"])
+    budget_col = _find(["budget", "plan", "target", "forecast"])
+    actual_col = _find(["actual"], exclude=["target", "budget"])
     # These two are read as labels, not measured, so they are the
     # exception to the numeric rule above.
-    period_col = _find(["month","quarter","period","year","date"],
+    period_col = _find(["month", "quarter", "period", "year", "date"],
                        numeric=False)
-    cat_col    = _find(["category","department","cost_center","account",
+    cat_col    = _find(["category", "department", "cost_center", "account",
                         "segment"], numeric=False)
-    opex_col   = _find(["opex","operating_expense","overhead"])
-    expense_col= _find(["expense","spend","expenditure"])
+    opex_col   = _find(["opex", "operating_expense", "overhead"])
+    expense_col = _find(["expense", "spend", "expenditure"])
     val_col    = cost_col or expense_col or opex_col
 
-    # ── P&L Summary Table ─────────────────────────────────────────────────
-    # ReportLab parses Paragraph text as markup, so a bare "&" is read as
-    # the start of an entity and "P&L" renders as "P&L;" on the page.
-    story.append(Paragraph("P&amp;L Summary", s["h3"]))
+    printed = False
+    for part in (
+            lambda: _profit_and_loss(story, s, T, df, CW, rev_col, cost_col,
+                                     gross_col, opex_col, profit_col),
+            lambda: _against_budget(
+                story, s, T, df, CW, budget_col,
+                actual_col or _nearest(df, budget_col, (
+                    rev_col, cost_col, expense_col, opex_col)),
+                period_col, cat_col),
+            lambda: _cost_by_category(story, s, T, df, CW, cat_col, val_col),
+            lambda: _revenue_trend(story, s, T, df, CW, period_col, rev_col)):
+        # One table that cannot be made takes nothing else with it, and
+        # the reason is for the log: a client's report is no place for
+        # the text of a Python error.
+        so_far = len(story)
+        try:
+            printed = bool(part()) or printed
+        except Exception:
+            del story[so_far:]
+            logger.warning("a finance table was left out", exc_info=True)
 
-    pl_rows = []
-    total_rev, total_cost, gross_profit, gross_margin = 0, 0, 0, 0
-    total_opex, ebitda_proxy, total_profit = 0, 0, 0
+    if not printed:
+        story.append(Paragraph(
+            "This file has no revenue, cost or budget column that these "
+            "tables could be made from. The findings and statistics "
+            "sections cover what it does support.", s["body"]))
+        return
+    _note(
+        story, s,
+        "Every amount is added up from the column named beside it, and no "
+        "outside benchmark is applied. Have them checked by whoever keeps "
+        "the accounts before they go into board papers.")
 
+
+def _nearest(df, budget_col, candidates):
+    """What a budget with no "actual" beside it is a budget *for*.
+
+    It was always taken to be revenue, so a cost budget was compared with
+    sales and every department was "300% over". Plans are set near what
+    happens, so the column whose total lies nearest is the counterpart;
+    none within a factor of two is no counterpart at all.
+    """
+    if not budget_col:
+        return None
+    planned = float(df[budget_col].sum())
+    best, least = None, np.log(2)
+    for col in candidates:
+        if not col or col == budget_col:
+            continue
+        total = float(df[col].sum())
+        if planned > 0 and total > 0:
+            gap = abs(np.log(total / planned))
+            if gap < least:
+                best, least = col, gap
+    return best
+
+
+def _profit_and_loss(story, s, T, df, CW, rev_col, cost_col, gross_col,
+                     opex_col, profit_col) -> bool:
+    revenue = float(df[rev_col].sum()) if rev_col else 0.0
+    rows = []
+
+    def line(name, amount, origin, taken_off=False):
+        share = "{:.1f}%".format(abs(amount) / revenue * 100) \
+            if revenue else "\u2014"
+        if amount < 0 and revenue:
+            share = "\u2212" + share
+        shown = "{:,.0f}".format(abs(amount))
+        if taken_off:
+            shown, share = "({})".format(shown), "({})".format(share)
+        elif amount < 0:
+            shown = "\u2212" + shown
+        rows.append([name, shown, share, origin])
+
+    gross = None
     if rev_col:
-        total_rev = float(df[rev_col].sum())
-        pl_rows.append(["Total Revenue", f"{total_rev:,.0f}", "100.0%", "—"])
-
+        line("Total Revenue", revenue, _PL(rev_col))
     if cost_col:
-        total_cost  = float(df[cost_col].sum())
-        gross_profit = total_rev - total_cost
-        gross_margin = gross_profit / total_rev * 100 if total_rev else 0
-        pl_rows.append(["Cost of Goods / Direct Cost", f"({total_cost:,.0f})",
-                         f"({total_cost/total_rev*100:.1f}%)" if total_rev else "—",
-                         "Dataset computed"])
-        pl_rows.append(["Gross Profit", f"{gross_profit:,.0f}",
-                         f"{gross_margin:.1f}%",
-                         "Revenue minus direct cost"])
-    elif gross_col:
-        gross_profit = float(df[gross_col].sum())
-        gross_margin = gross_profit / total_rev * 100 if total_rev else 0
-        pl_rows.append(["Gross Profit", f"{gross_profit:,.0f}",
-                         f"{gross_margin:.1f}%", "Dataset computed"])
-
-    if opex_col:
-        total_opex   = float(df[opex_col].sum())
-        ebitda_proxy = gross_profit - total_opex
-        opex_ratio   = total_opex / total_rev * 100 if total_rev else 0
-        pl_rows.append(["Operating Expenses (OpEx)", f"({total_opex:,.0f})",
-                         f"({opex_ratio:.1f}%)", "Dataset computed"])
-        pl_rows.append(["Operating Profit (proxy)", f"{ebitda_proxy:,.0f}",
-                         f"{ebitda_proxy/total_rev*100:.1f}%" if total_rev else "—",
-                         "Gross profit minus OpEx"])
-
+        cost = float(df[cost_col].sum())
+        line("Direct Cost", cost, _PL(cost_col), taken_off=True)
+        if rev_col:
+            gross = revenue - cost
+            line("<b>Gross Profit</b>", gross, "Revenue less direct cost")
+    if gross is None and gross_col:
+        gross = float(df[gross_col].sum())
+        line("<b>Gross Profit</b>", gross, _PL(gross_col))
+    if opex_col and opex_col != cost_col:
+        opex = float(df[opex_col].sum())
+        line("Operating Expenses", opex, _PL(opex_col), taken_off=True)
+        if gross is not None:
+            line("<b>Operating Profit</b>", gross - opex,
+                 "Gross profit less operating expenses")
     if profit_col:
-        total_profit = float(df[profit_col].sum())
-        net_margin   = total_profit / total_rev * 100 if total_rev else 0
-        pl_rows.append(["Net Profit / Income", f"{total_profit:,.0f}",
-                         f"{net_margin:.1f}%", "Dataset computed"])
+        line("<b>{}</b>".format("Net Profit" if "net" in
+                                str(profit_col).lower() else "Profit"),
+             float(df[profit_col].sum()), _PL(profit_col))
+    if not rows:
+        return False
 
-    if pl_rows:
-        header = ["Line Item", "Amount", "% Revenue", "Source"]
-        all_rows = [header] + pl_rows
-        col_w = [CW*0.38, CW*0.22, CW*0.18, CW*0.22]
-        t = Table([[Paragraph(str(c), s["h3"] if ri == 0 else s["body"])
-                    for c in row]
-                   for ri, row in enumerate(all_rows)],
-                  colWidths=col_w)
-        pl_style = [
-            ("BACKGROUND",    (0,0), (-1,0), _c(T["header_bg"])),
-            ("TEXTCOLOR",     (0,0), (-1,0), _c("#FFFFFF")),
-            ("TOPPADDING",    (0,0), (-1,-1), 4),
-            ("BOTTOMPADDING", (0,0), (-1,-1), 4),
-            ("LEFTPADDING",   (0,0), (-1,-1), 6),
-            ("GRID",          (0,0), (-1,-1), 0.3, _c("#E2E8F0")),
-            ("ROWBACKGROUNDS",(0,1), (-1,-1), [_c("#FFFFFF"), _c("#F8FAFC")]),
-        ]
-        # Highlight the gross profit row, but only when there is one.
-        # These were written as `(...) if cost_col else ("",)` inline, and
-        # a bare ("",) is not a style command — ReportLab raised
-        # "not enough values to unpack" and the whole finance page was
-        # dropped for any dataset without a cost column.
-        if cost_col and len(all_rows) > 2:
-            pl_style.append(("BACKGROUND", (0,2), (-1,2), _c("#F0FDF4")))
-            pl_style.append(("FONTNAME",   (0,2), (-1,2), FONT_BOLD))
-        t.setStyle(TableStyle(pl_style))
-        story.append(t)
-        story.append(Spacer(1, 3*mm))
+    story.append(Paragraph("P&amp;L Summary", s["h3"]))
+    _gtable(story, T, ["Line item", "Amount", "% of revenue", "From"], rows,
+            [CW * 0.30, CW * 0.20, CW * 0.17, CW * 0.33])
+    if gross is not None and revenue:
+        _note(
+            story, s,
+            "Gross margin is {:.1f}%. Whether that is healthy depends on "
+            "the trade: compare it with your own earlier periods.".format(
+                gross / revenue * 100))
+    return True
 
-        # Margin summary chips
-        if gross_margin:
-            margin_color = T["positive"] if gross_margin > 40 else T["warning"] if gross_margin > 20 else T["negative"]
-            margin_box = Table([[Paragraph(
-                f"<b>Gross Margin: {gross_margin:.1f}%</b> | "
-                f"{'Healthy — focus on protecting it.' if gross_margin > 40 else 'Moderate — review cost drivers.' if gross_margin > 20 else 'Low — immediate cost review required.'}"
-                f" (Computed from dataset — compare to your prior periods, not generic norms.)",
-                s["note"])]],
-                colWidths=[CW])
-            margin_box.setStyle(TableStyle([
-                ("LEFTPADDING",  (0,0),(0,0), 10),
-                ("TOPPADDING",   (0,0),(0,0), 8),
-                ("BOTTOMPADDING",(0,0),(0,0), 8),
-                ("BOX",          (0,0),(0,0), 1, _c(margin_color)),
-            ]))
-            story.append(margin_box)
-            story.append(Spacer(1, 3*mm))
 
-    # ── Budget vs Actual Table ────────────────────────────────────────────
-    if budget_col and actual_col and budget_col != actual_col:
-        story.append(Paragraph("Budget vs Actual Variance", s["h3"]))
-        try:
-            comp_col = period_col or cat_col
-            if comp_col:
-                bva = df.groupby(comp_col)[[budget_col, actual_col]].sum().reset_index()
-                bva.columns = ["Period/Category", "Budget", "Actual"]
-                bva["Variance"]     = bva["Actual"] - bva["Budget"]
-                bva["Variance %"]   = ((bva["Actual"] - bva["Budget"]) /
-                                        bva["Budget"].replace(0, np.nan) * 100).round(1)
-                bva = bva.sort_values("Variance %", key=abs, ascending=False).head(12)
+def _against_budget(story, s, T, df, CW, budget_col, actual_col, period_col,
+                    cat_col) -> bool:
+    if not budget_col or not actual_col or budget_col == actual_col:
+        return False
+    group = period_col or cat_col
+    if not group:
+        return False
+    if period_col:
+        planned, grain = _revenue_by_period(df, period_col, budget_col)
+        actual, _ = _revenue_by_period(df, period_col, actual_col)
+        # Two hundred labels that are not dates are no reporting periods;
+        # the departments are the comparison, if there are any.
+        if len(planned) > PERIOD_ROLLUP_AT and not grain and cat_col:
+            group = cat_col
+    if group == cat_col:
+        planned = df.groupby(cat_col, observed=True)[budget_col].sum()
+        actual = df.groupby(cat_col, observed=True)[actual_col].sum()
 
-                bva_header = ["Period / Category", "Budget", "Actual", "Variance", "Variance %"]
-                bva_data   = [[truncate_label(str(row["Period/Category"]), 28),
-                               f"{row['Budget']:,.0f}",
-                               f"{row['Actual']:,.0f}",
-                               f"{row['Variance']:+,.0f}",
-                               f"{row['Variance %']:+.1f}%"]
-                              for _, row in bva.iterrows()]
+    both = pd.DataFrame({"plan": planned, "real": actual}).dropna()
+    both = both[both["plan"] != 0]
+    if len(both) < 2:
+        return False
+    both["gap"] = both["real"] - both["plan"]
+    both["pct"] = both["gap"] / both["plan"].abs() * 100
+    shown = both.reindex(both["pct"].abs().sort_values(
+        ascending=False).index).head(12)
 
-                all_rows_bva = [bva_header] + bva_data
-                col_w_bva    = [CW*0.30, CW*0.17, CW*0.17, CW*0.18, CW*0.18]
+    plan, real = _PL(budget_col), _PL(actual_col)
+    story.append(Paragraph("{} against {}".format(real, plan), s["h3"]))
+    _gtable(story, T, [_PL(group), plan, real, "Difference", "%"],
+            [[_fit(_PV(name), 34), "{:,.0f}".format(r["plan"]),
+              "{:,.0f}".format(r["real"]), signed(r["gap"], 0),
+              signed(r["pct"], 1, "%")] for name, r in shown.iterrows()],
+            [CW * 0.30, CW * 0.18, CW * 0.18, CW * 0.18, CW * 0.16])
+    over, under = int((both["pct"] > 10).sum()), int((both["pct"] < -10).sum())
+    _note(
+        story, s,
+        "{}{} of {} are more than 10% over and {} more than 10% under. The "
+        "10% line is a convention for what to look at first, not a "
+        "limit.".format(
+            "Largest gaps first; {} further rows are not shown. ".format(
+                len(both) - len(shown)) if len(both) > len(shown)
+            else "Largest gaps first. ", over, len(both), under))
+    return True
 
-                t_bva = Table([[Paragraph(str(c), s["h3"] if ri == 0 else s["body"])
-                                for c in row]
-                               for ri, row in enumerate(all_rows_bva)],
-                              colWidths=col_w_bva)
-                t_bva.setStyle(TableStyle([
-                    ("BACKGROUND",    (0,0), (-1,0), _c(T["header_bg"])),
-                    ("TEXTCOLOR",     (0,0), (-1,0), _c("#FFFFFF")),
-                    ("TOPPADDING",    (0,0), (-1,-1), 4),
-                    ("BOTTOMPADDING", (0,0), (-1,-1), 4),
-                    ("LEFTPADDING",   (0,0), (-1,-1), 5),
-                    ("GRID",          (0,0), (-1,-1), 0.3, _c("#E2E8F0")),
-                    ("ROWBACKGROUNDS",(0,1), (-1,-1), [_c("#FFFFFF"), _c("#F8FAFC")]),
-                ]))
-                story.append(t_bva)
-                story.append(Spacer(1, 3*mm))
 
-                # Variance summary
-                over_n  = int((bva["Variance %"] > 10).sum())
-                under_n = int((bva["Variance %"] < -10).sum())
-                if over_n + under_n > 0:
-                    story.append(Paragraph(
-                        f"⚠ {over_n} items exceed budget by >10% | "
-                        f"{under_n} items under budget by >10%. "
-                        f"A variance trigger of ±10% is commonly used as a review threshold — "
-                        f"adjust to your organisation's planning standards.",
-                        s["note"]))
-        except Exception as e:
-            story.append(Paragraph(f"Budget vs actual table unavailable: {e}", s["note"]))
+def _cost_by_category(story, s, T, df, CW, cat_col, val_col) -> bool:
+    if not cat_col or not val_col:
+        return False
+    cost = df.groupby(cat_col, observed=True)[val_col].sum().sort_values(
+        ascending=False)
+    total = float(cost.sum())
+    if len(cost) < 2 or total <= 0:
+        return False
+    top = cost.head(10)
+    story.append(Paragraph("{} by {}".format(_PL(val_col), _PL(cat_col)),
+                           s["h3"]))
+    _gtable(story, T, [_PL(cat_col), _PL(val_col), "Share", "Cumulative"],
+            [[_fit(_PV(name), 40), "{:,.0f}".format(amount),
+              "{:.1f}%".format(amount / total * 100),
+              "{:.1f}%".format(float(top.iloc[:i + 1].sum()) / total * 100)]
+             for i, (name, amount) in enumerate(top.items())],
+            [CW * 0.40, CW * 0.24, CW * 0.18, CW * 0.18])
+    note = "{} carries {:.1f}% of the total".format(
+        _fit(_PV(top.index[0]), 60), float(top.iloc[0]) / total * 100)
+    if len(cost) > 3:
+        note += "; the largest three carry {:.1f}%".format(
+            float(top.iloc[:3].sum()) / total * 100)
+    if len(cost) > len(top):
+        note += ". {} smaller ones are not listed".format(len(cost) - len(top))
+    _note(
+        story, s,
+        _clean(note) + ".")
+    return True
 
-    # ── Cost by Category ──────────────────────────────────────────────────
-    if cat_col and val_col:
-        story.append(Paragraph("Cost / Expense by Category", s["h3"]))
-        try:
-            cat_cost = df.groupby(cat_col)[val_col].sum().sort_values(ascending=False).head(10)
-            total_c  = float(cat_cost.sum())
-            cat_rows = [[_fit(idx, 32), f"{val:,.0f}", f"{val/total_c*100:.1f}%"]
-                        for idx, val in cat_cost.items()]
-            cat_header = ["Category / Segment", "Total Amount", "% of Total"]
-            all_cat    = [cat_header] + cat_rows
-            col_w_cat  = [CW*0.50, CW*0.28, CW*0.22]
-            t_cat = Table([[Paragraph(str(c), s["h3"] if ri == 0 else s["body"])
-                            for c in row]
-                           for ri, row in enumerate(all_cat)],
-                          colWidths=col_w_cat)
-            t_cat.setStyle(TableStyle([
-                ("BACKGROUND",    (0,0), (-1,0), _c(T["header_bg"])),
-                ("TEXTCOLOR",     (0,0), (-1,0), _c("#FFFFFF")),
-                ("TOPPADDING",    (0,0), (-1,-1), 4),
-                ("BOTTOMPADDING", (0,0), (-1,-1), 4),
-                ("LEFTPADDING",   (0,0), (-1,-1), 5),
-                ("GRID",          (0,0), (-1,-1), 0.3, _c("#E2E8F0")),
-                ("ROWBACKGROUNDS",(0,1), (-1,-1), [_c("#FFFFFF"), _c("#F8FAFC")]),
-            ]))
-            story.append(t_cat)
 
-            top_cat     = str(cat_cost.index[0])
-            top_pct     = float(cat_cost.iloc[0] / total_c * 100)
-            top3_pct    = float(cat_cost.iloc[:3].sum() / total_c * 100)
-            story.append(Spacer(1, 2*mm))
-            story.append(Paragraph(
-                f"'{top_cat}' = {top_pct:.1f}% of total | "
-                f"Top 3 combined = {top3_pct:.1f}%. "
-                f"{'High concentration — assess dependency risk.' if top_pct > 50 else 'Moderate concentration — monitor for shifts.'} "
-                f"All values from dataset.", s["note"]))
-        except Exception as e:
-            story.append(Paragraph(f"Cost breakdown unavailable: {e}", s["note"]))
+def _revenue_trend(story, s, T, df, CW, period_col, rev_col) -> bool:
+    if not period_col or not rev_col:
+        return False
+    series, grain = _revenue_by_period(df, period_col, rev_col)
+    if len(series) < 2:
+        return False
+    part = _still_open(df[period_col], grain)
+    changes = series.pct_change().replace([np.inf, -np.inf], np.nan) * 100
+    shown = series.tail(PERIOD_ROWS)
+    rows = []
+    for i, (name, amount) in enumerate(shown.items()):
+        at = len(series) - len(shown) + i
+        change = changes.iloc[at]
+        last = part and at == len(series) - 1
+        rows.append([
+            _fit(_PV(name), 30) + (" (part)" if last else ""),
+            "{:,.0f}".format(amount),
+            "\u2014" if last or pd.isna(change)
+            else signed(change, 1, "%")])
 
-    story.append(Spacer(1, 3*mm))
-
-    # ── Period Trend Summary ──────────────────────────────────────────────
-    if period_col and rev_col:
-        story.append(Paragraph("Period-over-Period Revenue Summary", s["h3"]))
-        try:
-            period_rev, grain = _revenue_by_period(df, period_col, rev_col)
-            if grain:
-                story.append(Paragraph(
-                    "Rolled up to {} — the raw column records {:,} distinct "
-                    "periods, and a table of those is a data extract rather "
-                    "than a summary.".format(grain, df[period_col].nunique()),
-                    s["note"]))
-            shown = period_rev.tail(PERIOD_ROWS)
-            if len(period_rev) > len(shown):
-                story.append(Paragraph(
-                    "Most recent {} of {:,} periods shown.".format(
-                        len(shown), len(period_rev)), s["note"]))
-                period_rev = shown
-
-            if len(period_rev) >= 2:
-                period_rows = [[truncate_label(str(idx), 20), f"{val:,.0f}",
-                                f"{(val - period_rev.iloc[max(0,i-1)]) / period_rev.iloc[max(0,i-1)] * 100:+.1f}%"
-                                if i > 0 else "—"]
-                               for i, (idx, val) in enumerate(period_rev.items())]
-                period_header = ["Period", "Revenue", "Change vs Prior"]
-                all_period    = [period_header] + period_rows
-                col_w_p       = [CW*0.38, CW*0.35, CW*0.27]
-                t_p = Table([[Paragraph(str(c), s["h3"] if ri == 0 else s["body"])
-                              for c in row]
-                             for ri, row in enumerate(all_period)],
-                            colWidths=col_w_p)
-                t_p.setStyle(TableStyle([
-                    ("BACKGROUND",    (0,0), (-1,0), _c(T["header_bg"])),
-                    ("TEXTCOLOR",     (0,0), (-1,0), _c("#FFFFFF")),
-                    ("TOPPADDING",    (0,0), (-1,-1), 4),
-                    ("BOTTOMPADDING", (0,0), (-1,-1), 4),
-                    ("LEFTPADDING",   (0,0), (-1,-1), 5),
-                    ("GRID",          (0,0), (-1,-1), 0.3, _c("#E2E8F0")),
-                    ("ROWBACKGROUNDS",(0,1), (-1,-1), [_c("#FFFFFF"), _c("#F8FAFC")]),
-                ]))
-                story.append(t_p)
-        except Exception as e:
-            story.append(Paragraph(f"Period trend unavailable: {e}", s["note"]))
-
-    # Disclaimer
-    story.append(Spacer(1, 3*mm))
-    story.append(Paragraph(
-        "All financial metrics above are computed from the submitted dataset only. "
-        "No external financial benchmarks are embedded. "
-        "Verify all figures with your accounting team before using in board materials.",
-        s["note"]))
-
+    story.append(Paragraph("{} by Period".format(_PL(rev_col)), s["h3"]))
+    _gtable(story, T, ["Period", _PL(rev_col), "Change on the one before"],
+            rows, [CW * 0.38, CW * 0.32, CW * 0.30])
+    notes = []
+    if grain:
+        notes.append("Rolled up to {} from {} distinct dates.".format(
+            grain, count(df[period_col].nunique())))
+    if len(series) > len(shown):
+        notes.append("The latest {} of {} periods.".format(
+            len(shown), len(series)))
+    if part:
+        notes.append("The file stops part-way through the last one, so it "
+                     "is not compared with the one before.")
+    if notes:
+        _note(
+            story, s,
+            " ".join(notes))
+    return True
 
 
 # ══════════════════════════════════════════════════════════
@@ -605,6 +610,23 @@ GLOSSARY = (
 )
 
 
+# The words that come with a model. A reader who meets one of them is
+# reading about the model and will meet the others.
+_OF_A_MODEL = {"AUC", "Base rate", "Baseline", "Calibration",
+               "Cross-validation", "Hit rate (precision)", "Lift", "Recall",
+               "Target leakage", "Threshold"}
+
+
+def _terms_in(story) -> list:
+    """The glossary's terms that this report uses."""
+    text = said(story).lower()
+    used = [term for term, _ in GLOSSARY if term not in _OF_A_MODEL
+            and term.lower() in text]
+    if re.search(r"\bauc\b", text):
+        used += sorted(_OF_A_MODEL)
+    return used
+
+
 def _glossary(story, s, T, CW, used_terms=None):
     """Define the terms the report actually used.
 
@@ -612,10 +634,8 @@ def _glossary(story, s, T, CW, used_terms=None):
     concepts the reader never encountered is padding, and padding is how a
     document loses the reader's trust in the parts that matter.
     """
-    entries = list(GLOSSARY)
-    if used_terms:
-        lowered = {t.lower() for t in used_terms}
-        entries = [e for e in entries if e[0].lower() in lowered] or entries
+    lowered = {t.lower() for t in (used_terms or ())}
+    entries = [e for e in GLOSSARY if e[0].lower() in lowered]
     if not entries:
         return
     story.append(Paragraph("Glossary", s["h3"]))
@@ -637,6 +657,7 @@ def _domain_deep_page(story, s, T, df, config, CW, domain, profile=None):
         logger.warning("deep-page lookup failed for domain %r", domain,
                        exc_info=True)
         return False
+    so_far = len(story)
     try:
         if page_fn is not None:
             page_fn(story, s, T, df, config, CW, profile=profile)
@@ -647,6 +668,8 @@ def _domain_deep_page(story, s, T, df, config, CW, domain, profile=None):
                                      profile=profile, domain=domain)
         return True
     except Exception:
+        # All of it, and not a heading with whatever came before the fault.
+        del story[so_far:]
         logger.warning("%s deep page failed — section omitted", domain,
                        exc_info=True)
         return False

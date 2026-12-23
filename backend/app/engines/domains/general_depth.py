@@ -33,6 +33,8 @@ import pandas as pd
 from scipy import stats as scipy_stats
 
 from app.engines.domains.base import build_insight, is_id_column
+from app.engines.present import num as _N, signed
+from app.engines.statistics import far_out, format_p
 from app.services.dtypes import text_columns
 from app.services.stat_guards import MIN_N
 
@@ -92,9 +94,9 @@ def trend_over_time(df: pd.DataFrame, insights: List, findings: List,
         if fit.pvalue >= 0.05 or r2 < MIN_TREND_R2:
             findings.append(
                 "'{}' shows no trend over the period that is distinguishable "
-                "from ordinary variation (R²={:.2f}, p={:.2g}, n={:,}). The "
+                "from ordinary variation (R²={:.2f}, {}, n={:,}). The "
                 "level, not the direction, is what this data supports.".format(
-                    target, r2, fit.pvalue, len(work)))
+                    target, r2, format_p(fit.pvalue), len(work)))
             return
 
         span_days = max((work[time_col].max() - work[time_col].min()).days, 1)
@@ -102,38 +104,46 @@ def trend_over_time(df: pd.DataFrame, insights: List, findings: List,
         change = per_day * span_days
         start_level = float(y[:max(len(y) // 10, 1)].mean())
         pct = (change / start_level * 100) if start_level else 0.0
-        direction = "rising" if change > 0 else "falling"
+        up = change > 0
+        moved, side = ("rose", "above") if up else ("fell", "below")
 
+        # Each row counts once, so this is what one record holds and not
+        # what they come to: more orders of the same size are no trend.
         findings.append(
-            "'{}' is {} over the {:,}-day period covered: {:+,.1f} in total "
-            "({:+.1f}% against the opening level), R²={:.2f}, p={:.2g}, "
-            "n={:,}.".format(target, direction, span_days, change, pct, r2,
-                             fit.pvalue, len(work)))
+            "'{}' is {} over the {:,}-day period covered: by about {} per "
+            "record, {:.1f}% {} the opening level (R²={:.2f}, {}, "
+            "n={:,}).".format(target, "rising" if up else "falling",
+                              span_days, _N(abs(change)), abs(pct), side, r2,
+                              format_p(fit.pvalue), len(work)))
 
         if abs(pct) >= 10:
             severity = ("high" if change < 0 and abs(pct) >= 20
                         else "warning" if change < 0 else "positive")
             insights.append(build_insight(
-                title="'{}' {} {:.0f}% across the period".format(
-                    target, direction, abs(pct)),
-                problem="'{}' moved {:+,.1f} over {:,} days, {:+.1f}% against "
-                        "where it started.".format(
-                            target, change, span_days, pct),
+                title="'{}' per record {} {:.0f}% across the period".format(
+                    target, moved, abs(pct)),
+                problem="'{}' per record {} by about {} over {:,} days, "
+                        "to {:.1f}% {} where it started.".format(
+                            target, moved, _N(abs(change)), span_days,
+                            abs(pct), side),
                 cause="What is driving the movement is not identifiable from "
                       "this data — a trend line establishes that the level "
                       "changed, not why. Splitting the same series by segment "
                       "is the next step.",
-                evidence="Least-squares fit over {:,} observations: R²={:.2f} "
-                         "(the line explains {:.0f}% of the variation), "
-                         "p={:.2g}, slope {:+,.4g} per day.".format(
-                             len(work), r2, r2 * 100, fit.pvalue, per_day),
+                evidence="A straight line fitted to {:,} records: R²={:.2f} "
+                         "(it explains {:.0f}% of the variation), {}, {} a "
+                         "day.".format(
+                             len(work), r2, r2 * 100, format_p(fit.pvalue),
+                             signed(per_day, write=_N)),
                 action="1. Split '{}' by your main segment column and refit  "
                        "2. Check whether the change is a step or a drift  "
                        "3. Compare against the same period last year if you "
                        "have it".format(target),
                 impact="Continuing at the fitted rate, the same period again "
-                       "would move '{}' by about {:+,.1f} — a straight-line "
-                       "projection, not a forecast.".format(target, change),
+                       "would {} '{}' by about {} per record — a "
+                       "straight-line projection, not a forecast.".format(
+                           "raise" if up else "lower", target,
+                           _N(abs(change))),
                 severity=severity, category="trend",
             ))
         if change > 0 and pct >= 10:
@@ -174,12 +184,7 @@ def outlier_concentration(df: pd.DataFrame, insights: List, findings: List,
         if len(work) < MIN_N:
             return
 
-        q1, q3 = work[target].quantile(0.25), work[target].quantile(0.75)
-        iqr = q3 - q1
-        if iqr <= 0:
-            return
-        lo, hi = q1 - 3.0 * iqr, q3 + 3.0 * iqr
-        work = work.assign(_outlier=(work[target] < lo) | (work[target] > hi))
+        work = work.assign(_outlier=far_out(work[target], reach=3.0))
         n_out = int(work["_outlier"].sum())
         if n_out < 5:
             return
@@ -216,11 +221,13 @@ def outlier_concentration(df: pd.DataFrame, insights: List, findings: List,
             return
         if p >= 0.05:
             return
+        usual = work.loc[~work["_outlier"], target]
 
         findings.append(
             "Extreme values in '{}' concentrate in '{}': {:.1f}% of its {:,} "
-            "records against {:.1f}% overall (Fisher exact p={:.3g}).".format(
-                target, str(worst), worst_rate * 100, worst_n, overall * 100, p))
+            "records against {:.1f}% overall (Fisher's exact test, "
+            "{}).".format(target, str(worst), worst_rate * 100, worst_n,
+                          overall * 100, format_p(p)))
         insights.append(build_insight(
             title="{:.0f}% of '{}' records are extreme values, against "
                   "{:.0f}% overall".format(worst_rate * 100, str(worst),
@@ -233,9 +240,12 @@ def outlier_concentration(df: pd.DataFrame, insights: List, findings: List,
                   "a different unit of measure, or a data-entry route that "
                   "differs for that group. Which of the three applies is not "
                   "in this data.",
-            evidence="Outliers defined as beyond 3×IQR ({:.4g} to {:.4g}). "
-                     "Fisher exact test of '{}' against the rest: "
-                     "p={:.3g}.".format(lo, hi, str(worst), p),
+            evidence="Extreme means further than three times the middle "
+                     "half's own width beyond it; every other record lies "
+                     "between {} and {}. Fisher's exact test of "
+                     "'{}' against the rest: {}.".format(
+                         _N(usual.min()), _N(usual.max()), str(worst),
+                         format_p(p)),
             action="1. Pull ten of the extreme '{}' records and read them  "
                    "2. Confirm the unit and the collection route match the "
                    "other groups  3. Exclude and re-run to see what the "

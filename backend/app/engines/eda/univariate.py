@@ -27,7 +27,7 @@ from app.engines.plain_language import (entropy_plain, kurtosis_plain,
                                         normality_plain,
                                         outliers_plain, skew_plain)
 from app.engines.eda.results import UnivariateResult
-from app.engines.statistics import assess_normality, clamp_p
+from app.engines.statistics import assess_normality, clamp_p, far_out
 
 
 #  UNIVARIATE ANALYSIS
@@ -395,7 +395,7 @@ def analyze_univariate(series: pd.Series) -> UnivariateResult:
         hi = result.q3 + 1.5 * result.iqr
         result.iqr_lower       = round(lo, 4)
         result.iqr_upper       = round(hi, 4)
-        result.outliers_iqr    = int(((s < lo) | (s > hi)).sum())
+        result.outliers_iqr    = int(far_out(s).sum())
 
     if result.std and result.std > 0:
         z = np.abs((s - result.mean) / result.std)

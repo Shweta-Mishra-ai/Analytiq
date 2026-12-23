@@ -6,28 +6,55 @@ three unrelated jobs: how a chart looks, how it is drawn, and which
 charts are worth drawing at all. Every change to any of them touched the
 same file.
 
-This half is the one that decides presentation: the palettes, the axis
-labels, the reference lines, and — the part that is not really styling —
-which aggregate a metric deserves. Summing a satisfaction score is
-meaningless and averaging revenue hides the total, so `_agg_for_metric`
-lives here with the naming rules it depends on.
+This half is the one that decides presentation: the surface, the axis
+labels, the reference lines, how a number is written, and — the part that
+is not really styling — which aggregate a metric deserves. Summing a
+satisfaction score is meaningless and averaging revenue hides the total,
+so `_agg_for_metric` lives here with the naming rules it depends on.
+figures.py works out what a chart shows; plots.py draws it.
 """
 from __future__ import annotations
 
+import functools
+import io
 import logging
+import math
+import os
+import re
+from contextvars import ContextVar
 
 import matplotlib
 matplotlib.use("Agg")                      # no display; PNG bytes only
-import matplotlib.pyplot as plt            # noqa: E402
-import matplotlib.ticker as _mticker       # noqa: E402
+from matplotlib import font_manager        # noqa: E402
+from matplotlib.backends.backend_agg import FigureCanvasAgg  # noqa: E402
+from matplotlib.figure import Figure       # noqa: E402
 
-from app.engines import present as _present  # noqa: E402
+from app.engines.palette import (          # noqa: E402
+    PRINT, SCREEN, SINGLE_DARK, SINGLE_LIGHT)
+# A column is called the same thing in the chart as in the text around it.
+from app.engines.present import label as _pretty  # noqa: E402
+from app.engines.present import words_in as _words_in  # noqa: E402
 
 logger = logging.getLogger(__name__)
 
-import io
-import re
 
+# ── The report's own typeface ─────────────────────────────
+# A figure set in DejaVu on a page set in Carlito reads as pasted in from
+# somewhere else. Registered once, for every figure this process draws.
+_FONTS = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                      "..", "..", "..", "assets", "fonts")
+_FACE = "DejaVu Sans"
+for _name in ("Carlito-Regular.ttf", "Carlito-Bold.ttf"):
+    try:
+        font_manager.fontManager.addfont(os.path.join(_FONTS, _name))
+        _FACE = "Carlito"
+    except Exception:
+        logger.warning("chart typeface %s is not here; figures fall back",
+                       _name)
+matplotlib.rcParams["font.family"] = [_FACE, "DejaVu Sans"]
+# A price band of "$0 - $50" is a name. Read as mathematics it came out in
+# italics without its dollar signs.
+matplotlib.rcParams["text.parse_math"] = False
 
 
 def _is_grouping_column(df, col, max_unique=25) -> bool:
@@ -62,33 +89,6 @@ def _is_grouping_column(df, col, max_unique=25) -> bool:
 
 
 
-def _pretty(name: str) -> str:
-    """Human label for a column: split camelCase and snake_case, title-case
-    each word but keep acronym runs. 'EnvironmentSatisfaction' -> 'Environment
-    Satisfaction' (not the mangled 'Environmentsatisfaction' from .title())."""
-    s = re.sub(r'(?<=[a-z0-9])(?=[A-Z])', ' ', str(name))
-    s = re.sub(r'(?<=[A-Z])(?=[A-Z][a-z])', ' ', s).replace("_", " ")
-    return " ".join(w if w.isupper() else w.capitalize() for w in s.split())
-
-
-# The chart palettes are the product palette, not a set of their own.
-# These three lists used to be picked here in isolation, so a chart's
-# blue (#1565C0) was a different blue from the heading above it
-# (#1B4FD8) and from the app's accent (#5b8def) — three blues in one
-# deliverable, none of them wrong on its own. engines/palette.py holds
-# the checked steppings; this module only chooses which one applies.
-from app.engines.palette import (CATEGORICAL_DARK, CATEGORICAL_LIGHT,
-                                 PRINT, SCREEN,
-                                 SINGLE_DARK, SINGLE_LIGHT)
-
-LIGHT_COLORS = list(CATEGORICAL_LIGHT)
-DARK_COLORS  = list(CATEGORICAL_DARK)
-# "Executive Green" used to be a fourth, unrelated set that recoloured
-# every chart green. A theme is a surface, not a different identity:
-# green charts in a blue report were the loudest half of the mismatch.
-GREEN_COLORS = list(CATEGORICAL_LIGHT)
-
-# Must be defined at module level before any function references it
 _SCORE_KEYWORDS = {"satisfaction", "rating", "score", "evaluation", "performance",
                    "sentiment", "nps", "csat", "quality", "health", "level", "index"}
 
@@ -99,9 +99,28 @@ _SCORE_KEYWORDS = {"satisfaction", "rating", "score", "evaluation", "performance
 # distance, num-of-Y) where a group SUM is meaningless — e.g. 'Total Years
 # Since Last Promotion: 1,320' or 'Total Num Companies Worked: 887' say
 # nothing interpretable, whereas 'Total Revenue' or 'Total Units Sold' do.
-_SUM_KEYWORDS = {"revenue", "sales", "amount", "spend", "cost", "price", "quantity",
-                  "units", "transactions", "orders", "volume", "headcount", "count",
-                  "profit", "expense", "expenditure", "budget", "qty"}
+_SUM_KEYWORDS = ("revenue", "sales", "amount", "spend", "quantity",
+                 "transaction", "volume", "headcount", "profit", "expense",
+                 "expenditure", "budget", "turnover", "total")
+# Short enough to turn up inside another word: "discount" is not a count
+# and "accountability" is not a cost, so these must be a word of their own.
+_SUM_WORDS = {"units", "orders", "count", "counts", "qty", "cost", "costs",
+              "cogs", "opex"}
+# An amount that is already per something, or a proportion of something.
+# "Total Unit Price: 48,220" is the sum of a price list.
+_PER_KEYWORDS = ("price", "margin", "percent", "pct", "average", "growth")
+_PER_WORDS = {"unit", "per", "avg", "mean", "median", "rate", "ratio",
+              "share", "days", "years", "hours", "age"}
+
+
+def _is_share(series) -> bool:
+    """A column of yes and no, kept as 1 and 0. Its average is the share
+    of records that said yes, which is how a reader should be told it."""
+    try:
+        found = set(series.dropna().unique().tolist())
+    except Exception:
+        return False
+    return len(found) == 2 and found <= {0, 1}
 
 
 def _tick_budget(n_ticks: int, base: int = 14) -> int:
@@ -147,7 +166,7 @@ def _reference_line(df, y_col: str, agg, agg_func: str):
         return float(agg[y_col].mean()), "Average"
 
 
-def _agg_for_metric(y_col: str):
+def _agg_for_metric(y_col: str, series=None):
     """Single source of truth for how a metric is aggregated across a category.
 
     Score/rating metrics (0-1 or 1-5 scales) are averaged — a *total* of a
@@ -158,142 +177,158 @@ def _agg_for_metric(y_col: str):
     across a group produces a number with no interpretable meaning. BOTH the
     chart renderer AND the pair-selection logic call this, so the category a
     chart highlights can never disagree with the aggregation the narrative
-    describes. Returns (agg_func, is_score).
+    describes. Given the column as well as its name, a yes/no flag is read
+    as a rate whatever it is called. Returns (agg_func, is_score).
     """
-    y_lower = y_col.lower()
-    is_score = any(kw in y_lower for kw in _SCORE_KEYWORDS)
-    if is_score:
+    name, words = str(y_col).lower(), _words_in(y_col)
+    # "Rating Count" is how many there were, not how good they were.
+    if words and words[-1] in ("count", "counts", "qty"):
+        return "sum", False
+    if any(kw in name for kw in _SCORE_KEYWORDS):
         return "mean", True
-    is_volume = any(kw in y_lower for kw in _SUM_KEYWORDS)
-    return ("sum" if is_volume else "mean"), False
+    if series is not None and _is_share(series):
+        return "mean", False
+    if _PER_WORDS.intersection(words) or any(
+            kw in name for kw in _PER_KEYWORDS):
+        return "mean", False
+    added_up = bool(_SUM_WORDS.intersection(words)) or any(
+        kw in name for kw in _SUM_KEYWORDS)
+    return ("sum" if added_up else "mean"), False
 
 
-def _get_style(theme_name: str) -> dict:
-    """The matplotlib surface for a theme, read from the same palette
-    the printed page uses.
+def _look(theme_name: str) -> dict:
+    """The surface and inks of a theme, from the palette the page uses.
 
-    These nine hexes used to be written out here, a second set beside
-    the report theme's. They had already drifted: the dark figure was
-    painted #0e0f1a and pasted onto a card painted #1A212A, so the
-    chart read as a rectangle stuck onto the page rather than part of
-    it. Deriving both from one palette is what stops that happening
-    again the next time a colour changes.
+    Deriving both from one place is what stops a figure being painted
+    #0e0f1a and pasted onto a page painted #0B0F14, where it reads as a
+    rectangle stuck on rather than part of the report.
     """
-    surface = SCREEN if theme_name == "Dark Tech" else PRINT
+    dark = theme_name == "Dark Tech"
+    surface = SCREEN if dark else PRINT
     return {
-        "figure.facecolor": surface["surface"],
-        "axes.facecolor":   surface["surface_alt"],
-        "axes.edgecolor":   surface["rule"],
-        "axes.labelcolor":  surface["ink"],
-        "xtick.color":      surface["ink_soft"],
-        "ytick.color":      surface["ink_soft"],
-        "text.color":       surface["ink"],
-        "grid.color":       surface["rule"],
-        "grid.alpha":       0.8 if theme_name == "Dark Tech" else 0.5,
+        "paper": surface["surface"], "ink": surface["ink"],
+        "soft": surface["ink_soft"], "rule": surface["rule"],
+        "quiet": surface["surface_alt"],
+        # One measure is one series, and one series wears one colour.
+        "mark": SINGLE_DARK if dark else SINGLE_LIGHT,
+        "dark": dark,
     }
 
 
-# Grouped digits on every value axis, matching present.num() in the
-# tables and the narrative.
-def _thousands_fmt(x, _pos=None) -> str:
-    if abs(x) >= 1000 and float(x).is_integer():
-        return "{:,.0f}".format(x)
-    if abs(x) >= 1000:
-        return "{:,.0f}".format(x)
-    if float(x).is_integer():
-        return "{:,.0f}".format(x)
-    return "{:,.4g}".format(x)
+# The width of the printed column, in inches. A figure drawn at the size
+# it is printed keeps its type at the size it was set: drawn at ten inches
+# and squeezed into seven, an 8-point label arrived as five and a half.
+WIDE = 6.85
 
 
-_thousands = _mticker.FuncFormatter(_thousands_fmt)
+class Drawing(bytes):
+    """A chart as a PNG that can be drawn again at another height.
 
-
-def _get_colors(theme_name: str) -> list:
-    """The categorical slots for a theme, in fixed order.
-
-    Callers index this by series, never by chart: giving chart 3 the
-    third hue makes the reader hunt for what the colour means across
-    charts, where it means nothing. For a single series use
-    `_single_color` instead.
+    A page with a little less room than a chart wants could only scale
+    the picture down, and its type went with it. Drawn again, the bars are
+    thinner and the words the size they were.
     """
-    if theme_name == "Dark Tech":
-        return DARK_COLORS
-    return LIGHT_COLORS
+
+    least = 0.0             # the shortest it can be drawn, in inches
+    _draw = None
+    _made: dict = {}
+
+    def at(self, height: float):
+        """The same chart at about this many inches, or None."""
+        if self._draw is None:
+            return None
+        # Steps of a twentieth of an inch: a report is laid out twice, and
+        # the second time asks for what the first one did.
+        step = max(self.least, math.floor(height * 20 + 1e-6) / 20)
+        if step not in self._made:
+            asked = _HEIGHT.set(step)
+            try:
+                self._made[step] = self._draw()
+            except Exception:
+                logger.warning("could not draw a chart at %.2f in", step,
+                               exc_info=True)
+                self._made[step] = None
+            finally:
+                _HEIGHT.reset(asked)
+        return self._made[step]
 
 
-def _single_color(theme_name: str) -> str:
-    """The one colour a single-series chart wears."""
-    return SINGLE_DARK if theme_name == "Dark Tech" else SINGLE_LIGHT
+# The height a chart is being drawn again at; 0 for the one it likes.
+_HEIGHT: ContextVar = ContextVar("chart_height", default=0.0)
 
 
-def _apply_style(ax, style: dict):
-    ax.set_facecolor(style["axes.facecolor"])
-    ax.tick_params(colors=style["xtick.color"])
-    # Axis ticks printed "14000" beside a data label reading "13,691" —
-    # the same quantity written two ways on one chart. Matplotlib's
-    # default formatter also reaches for scientific notation on large
-    # values, which has no place on a client chart.
-    # A FuncFormatter already forces plain notation, and asking
-    # ticklabel_format() on top of it raises "This method only works
-    # with the ScalarFormatter" — which the chart layer swallowed, so
-    # the exhibit silently vanished from the report.
-    ax.yaxis.set_major_formatter(_thousands)
-    # Value-axis gridlines only — a full grid competes with the data.
-    ax.grid(True, axis="y", color=style["grid.color"],
-            alpha=style["grid.alpha"] * 0.7, linewidth=0.5)
+def redrawable(make):
+    """For a function that draws a chart: what it returns can be drawn
+    again, from the same data, at another height."""
+    @functools.wraps(make)
+    def draw(*args, **kw):
+        png = make(*args, **kw)
+        if isinstance(png, Drawing) and png._draw is None:
+            png._draw = lambda: make(*args, **kw)
+            png._made = {}
+        return png
+    return draw
+
+
+def _canvas(look: dict, height: float, width: float = WIDE,
+            fixed: float = 0.62, least: float = 0.62):
+    """A figure and its axes, made without pyplot: that keeps a list of
+    open figures for the whole process, and reports are built in threads.
+
+    `fixed` is the part of the height its words take, and `least` how much
+    of the rest it can do with.
+    """
+    shortest = fixed + least * max(height - fixed, 0)
+    if _HEIGHT.get():
+        height = min(height, max(_HEIGHT.get(), shortest))
+    fig = Figure(figsize=(width, height), layout="constrained")
+    fig.shortest = shortest
+    FigureCanvasAgg(fig)
+    fig.get_layout_engine().set(w_pad=0.03, h_pad=0.03)
+    fig.patch.set_facecolor(look["paper"])
+    ax = fig.add_subplot()
+    ax.set_facecolor(look["paper"])
+    for side in ax.spines.values():
+        side.set_visible(False)
+    ax.tick_params(length=0, labelsize=8, colors=look["soft"], pad=4)
     ax.set_axisbelow(True)
-    ax.spines["top"].set_visible(False)
-    ax.spines["right"].set_visible(False)
-    ax.spines["left"].set_color(style["axes.edgecolor"])
-    ax.spines["bottom"].set_color(style["axes.edgecolor"])
+    return fig, ax
 
 
-def _footnote(fig, n: int, style: dict, note: str = ""):
-    """Sample-size + source annotation — every client-grade chart states
-    what it was computed from."""
-    txt = "n = {:,} records | Source: client dataset".format(n)
-    if note:
-        txt += " | " + note
-    fig.text(0.99, 0.005, txt, ha="right", va="bottom",
-             fontsize=7, color=style.get("footnote.color", "#7A8798"))
+def reader(values, share: bool = False):
+    """One way of writing these numbers, used for all of them.
+
+    "980,000" beside "1.20m" and "9.50" beside "10.2" make the reader do
+    the conversion the chart was meant to save.
+    """
+    if share:
+        return lambda v: "{:.1f}%".format(float(v) * 100 + 0.0)
+    known = [float(v) for v in values if v == v]
+    top = max((abs(v) for v in known), default=0.0)
+    for size, short in ((1e9, "bn"), (1e6, "m")):
+        if top >= size:
+            return lambda v, size=size, short=short: "{:,.2f}{}".format(
+                float(v) / size + 0.0, short)
+    if top >= 100 or all(v.is_integer() for v in known):
+        places = 0
+    elif top >= 1:
+        places = 1 if top >= 10 else 2
+    else:
+        places = min(6, max(3, 2 - int(math.floor(math.log10(top)))))
+    return lambda v: "{:,.{}f}".format(round(float(v), places) + 0.0, places)
 
 
-def _gap_headline(agg_sorted, x_col, y_col, fmt) -> str:
-    """Chart headline that states the finding, not the axes.
-    'Sales leads at 0.63 — HR trails at 0.55' beats 'Score by Department'."""
-    try:
-        # 22 rather than 16, and cut on a word boundary: at 16 the
-        # headline read "'Research & Deve...' highest at 8,872".
-        top_name = _present.truncate(_present.value(agg_sorted.iloc[0, 0]), 22)
-        top_v = float(agg_sorted.iloc[0][y_col])
-        bot_name = _present.truncate(_present.value(agg_sorted.iloc[-1, 0]), 22)
-        bot_v = float(agg_sorted.iloc[-1][y_col])
-        # Relative spread vs the top (bounded) — avoids 'inf× gap' when the
-        # lowest group is ~0.
-        rel_spread = abs(top_v - bot_v) / max(abs(top_v), 1e-9)
-        if rel_spread < 0.03:
-            return "Consistent across {}: {} to {}".format(
-                _present.label(x_col), fmt.format(bot_v), fmt.format(top_v))
-        gap = ""
-        if bot_v != 0 and abs(top_v / bot_v) >= 1.15:
-            gap = " ({:.1f}× gap)".format(abs(top_v / bot_v))
-        elif bot_v == 0:
-            gap = " (lowest ≈ 0)"
-        # Unquoted: these are the client's own segment names, not string
-        # literals from a program.
-        return "{} highest at {} — {} lowest at {}{}".format(
-            top_name, fmt.format(top_v), bot_name, fmt.format(bot_v), gap)
-    except Exception:
-        logger.warning("chart headline computation failed", exc_info=True)
-        return ""
+def fig_to_bytes(fig, dpi: int = 200, said: str = "") -> bytes:
+    """The figure as a PNG, carrying the sentence that goes with it.
 
-
-def fig_to_bytes(fig: plt.Figure, dpi: int = 150) -> bytes:
+    What a chart shows is text on the page, where it can be read aloud,
+    searched and copied. It used to be drawn into the picture as well as
+    printed above it. It travels in the file so that whatever places the
+    picture, a report or a slide, prints the same words.
+    """
     buf = io.BytesIO()
     fig.savefig(buf, format="png", dpi=dpi,
-                bbox_inches="tight", pad_inches=0.1)
-    buf.seek(0)
-    data = buf.read()
-    plt.close(fig)
-    return data
-
+                metadata={"Title": said} if said else None)
+    png = Drawing(buf.getvalue())
+    png.least = float(getattr(fig, "shortest", 0.0))
+    return png

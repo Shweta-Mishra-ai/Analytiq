@@ -8,7 +8,8 @@ logger = logging.getLogger(__name__)
 
 from app.engines.domains.base import is_id_column
 from app.engines.present import label as _L
-from app.engines.statistics import (assess_normality, correlation_with_ci, format_p)
+from app.engines.statistics import (assess_normality, correlation_with_ci,
+                                    far_out, format_p, near_normal)
 
 
 from app.services.dtypes import text_columns
@@ -84,6 +85,12 @@ class CorrelationInsight:
     ci_high: Optional[float] = None
     n: Optional[int] = None
     method: str = "pearson"
+
+    @property
+    def r(self) -> float:
+        """The one that suits these two columns, and the one the strength,
+        the interval and the p-value belong to."""
+        return self.pearson_r if self.method == "pearson" else self.spearman_r
 
 
 @dataclass
@@ -254,9 +261,7 @@ def _numeric_stats(s: pd.Series, name: str) -> ColumnStats:
 
     # ── Outliers — IQR (1.5x) ─────────────────────────────
     if cs.iqr and cs.iqr > 0:
-        lo_iqr = cs.q1 - 1.5 * cs.iqr
-        hi_iqr = cs.q3 + 1.5 * cs.iqr
-        cs.outlier_count_iqr = int(((clean < lo_iqr) | (clean > hi_iqr)).sum())
+        cs.outlier_count_iqr = int(far_out(clean).sum())
 
     # ── Outliers — Z-score (|z| > 3) ──────────────────────
     if cs.std and cs.std > 0:
@@ -303,6 +308,7 @@ def _correlation_analysis(
 ) -> List[CorrelationInsight]:
     insights = []
     cols = num_cols[:12]  # max 12 columns
+    plain = {c: near_normal(df[c]) for c in cols}
 
     for i in range(len(cols)):
         for j in range(i+1, len(cols)):
@@ -321,9 +327,7 @@ def _correlation_analysis(
             # rather than assumed. A rank correlation on two well-behaved
             # columns throws away information; a Pearson on a skewed pair
             # reports a relationship the data does not have.
-            va, vb = assess_normality(x), assess_normality(y)
-            parametric = bool(va and vb and va.normal_enough
-                              and vb.normal_enough)
+            parametric = plain[a] and plain[b]
             method = "pearson" if parametric else "spearman"
             est = correlation_with_ci(x, y, method=method)
             if est is None:
@@ -364,7 +368,7 @@ def _correlation_analysis(
             c.is_significant = bool(q < FDR_Q)
             c.p_value = round(float(q), 6)
 
-    return sorted(insights, key=lambda x: abs(x.pearson_r), reverse=True)
+    return sorted(insights, key=lambda x: abs(x.r), reverse=True)
 
 
 def _generate_insights(

@@ -1,11 +1,11 @@
 """
 engines/chart_exporter.py — compatibility shim.
 
-Chart rendering lives in app/engines/charts/ now, split by the three
-jobs this module used to do in 1,217 lines: style.py decides how a chart
-looks and which aggregate a metric deserves, plots.py draws one,
-selection.py decides which charts are worth a page at all. Every change
-to any of the three used to touch the same file.
+Chart rendering lives in app/engines/charts/ now, split by the jobs this
+module used to do in 1,217 lines: figures.py works out what a chart
+shows, style.py decides how it looks and which aggregate a metric
+deserves, plots.py draws it, selection.py decides which charts are worth
+printing at all. Every change to any of them used to touch the same file.
 
 This keeps `from app.engines.chart_exporter import ...` working for the
 API, the deck builder and the test suite. What it forwards is what
@@ -18,9 +18,9 @@ from app.engines.charts.style import (                          # noqa: F401
     _reference_line, _tick_budget,
 )
 from app.engines.charts.plots import (                          # noqa: F401
-    fig_to_bytes, make_bar_chart, make_box_plot, make_bullet_chart,
-    make_correlation_heatmap, make_driver_importance_chart, make_histogram,
-    make_line_chart, make_pie_chart, make_ranked_bar_chart, make_risk_heatmap,
+    fig_to_bytes, make_bar_chart, make_correlation_heatmap,
+    make_driver_importance_chart, make_forecast_chart, make_histogram,
+    make_line_chart, make_ranked_bar_chart, make_risk_heatmap,
 )
 from app.engines.charts.selection import (                      # noqa: F401
     ChartSpec, _best_metric_by_category, _pick_best_metric, _rank_measures,

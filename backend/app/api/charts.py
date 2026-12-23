@@ -209,14 +209,14 @@ def _aggregate(df: pd.DataFrame, req: ChartRequest):
     that actually exists in the frame it gets back.
     """
     x, y, agg = req.x, req.y, req.agg
-    if agg == "auto" and y:
+    if x not in df.columns or y not in df.columns:
+        raise KeyError(x if x not in df.columns else y)
+    if agg == "auto":
         # One rule for how a metric is aggregated, shared with the report
         # generator, so a dashboard tile and the same chart in the PDF
         # never disagree.
         from app.engines.chart_exporter import _agg_for_metric
-        agg, _is_score = _agg_for_metric(str(y))
-    if x not in df.columns or y not in df.columns:
-        raise KeyError(x if x not in df.columns else y)
+        agg, _is_score = _agg_for_metric(str(y), df[y])
     if pd.api.types.is_datetime64_any_dtype(df[x]):
         # resample by sensible period for time axes
         tmp = df[[x, y]].dropna().set_index(x).sort_index()

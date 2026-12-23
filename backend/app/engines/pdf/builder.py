@@ -5,36 +5,30 @@ build_pdf keeps the signature it has always had; callers are unaffected
 by the package split.
 """
 import logging
-import io
 from datetime import datetime
 
 import pandas as pd
 
-from reportlab.lib.pagesizes import A4
-from reportlab.lib.units import mm
-from reportlab.platypus import (
-    BaseDocTemplate, Frame, PageTemplate,
-    PageBreak,
-)
 
 logger = logging.getLogger(__name__)
 
 from app.engines.imprint import named, pdf_info
-from app.engines.present import truncate as _fit
+from app.engines.insight_guard import guard_insights
+from app.engines.present import in_words, label, num, plural
+from app.engines.story_engine import lead_finding, urgent_ones
 
+from app.engines.pdf.cover import build_cover, with_cover
+from app.engines.pdf.document import lay_out
 from app.engines.pdf.theme import (
-    THEMES, _domain_theme, _styles, _ReportCanvas,
-    _build_cover, W, H,
+    THEMES, _domain_theme, _styles, _ReportCanvas, SIDE, W,
 )
-from app.engines.pdf.primitives import (
-    _sec, _toc,
-)
+from app.engines.pdf.primitives import _sec
 from app.engines.pdf.narrative_sections import (
     _exec_summary, _top_insights, _dq_note, _benchmark_section, _attrition_page,
     _has_reference_ranges, _exec_dashboard, _forecast_section,
 )
 from app.engines.pdf.predictive_sections import _predictive_section
-from app.engines.pdf.lineage import _data_prep_section
+from app.engines.pdf.lineage import _data_prep_section, has_preparation
 from app.engines.pdf.data_sections import (
     _dataset_overview, _estimates_block, _stats_section,
     _bi_section, _chart_page, _governance_section,
@@ -50,6 +44,34 @@ from app.engines.report_blueprints import blueprint_for
 # ══════════════════════════════════════════════════════════
 #  MAIN PUBLIC FUNCTION  (identical signature to original)
 # ══════════════════════════════════════════════════════════
+
+def _lead_figure(df, domain, attrition, predictive):
+    """The figure this file is about, for the front page: the rate of what
+    happens in it, or the total of what it measures. None without either."""
+    if attrition is not None and getattr(attrition, "rate", None) is not None:
+        return {"label": "ATTRITION RATE",
+                "value": "{:.1f}%".format(attrition.rate),
+                "sub": "{:,} of {:,} left".format(attrition.n_left,
+                                                  attrition.n_total)}
+    rate = getattr(predictive, "base_rate", None)
+    if rate:
+        target = label(getattr(predictive, "target", "") or "") or "Event rate"
+        return {"label": target.upper(), "value": "{:.1f}%".format(rate),
+                "sub": "of all records"}
+    try:
+        from app.engines.domains.registry import spec_for
+        from app.engines.pdf.performance_page import _primary_measure
+        measure = _primary_measure(df, spec_for(domain))
+        if measure is None:
+            return None
+        values = df[measure].dropna()
+        return {"label": label(measure).upper(),
+                "value": num(float(values.sum())),
+                "sub": "in total"}
+    except Exception:
+        logger.warning("no lead figure for the cover", exc_info=True)
+        return None
+
 
 def _has_predictive_section(predictive) -> bool:
     """Whether the report carries a Predictive Risk section.
@@ -106,7 +128,6 @@ def build_pdf(
     away. `driver_chart` and `risk_heatmap` are optional pre-rendered PNGs
     for that section; it falls back to a table when they are absent.
     """
-    from pypdf import PdfWriter, PdfReader
 
     findings        = findings       or []
     risks           = risks          or []
@@ -114,6 +135,28 @@ def build_pdf(
     recommendations = recommendations or []
     chart_data      = chart_data     or []
     top_insights    = top_insights   or []
+
+    # The engines name a column the way the file does; a report names it
+    # the way its reader would.
+    def named_well(thing):
+        return in_words(thing, df.columns)
+
+    executive_summary, findings, risks, opportunities, recommendations = map(
+        named_well, (executive_summary, findings, risks, opportunities,
+                     recommendations))
+    (top_insights, attrition, bi_report, predictive, top_cluster, forecast,
+     governance) = map(named_well, (top_insights, attrition, bi_report,
+                                    predictive, top_cluster, forecast,
+                                    governance))
+    chart_data = [(entry[0], entry[1], named_well(entry[2]), *entry[3:])
+                  for entry in chart_data]
+
+    # What the evidence does not carry is held back once, for the whole
+    # document. The findings section withheld it, and the cover went on
+    # counting it and the action plan still told the reader what to do
+    # about it. That section gets all of them, to say how many it kept.
+    produced = list(top_insights)
+    top_insights = guard_insights(produced).kept
 
     # ── Theme selection ───────────────────────────────────
     theme_name = config.get("theme_name", "")
@@ -129,52 +172,40 @@ def build_pdf(
     agency_name  = named(config, "agency_name")
     report_date  = datetime.now().strftime("%B %d, %Y")
 
-    # ── KPI preview for cover ─────────────────────────────
+    # ── What the cover says ───────────────────────────────
     n_rows    = len(df)
     miss_pct  = df.isna().mean().mean() * 100
-    n_charts  = len(chart_data)
     qual      = getattr(profile, "overall_quality_score", "—")
 
-    # A cover reports the business, not the file. Three of the four tiles
-    # used to be metadata — a quality score, a missing-data percentage,
-    # and a count of the charts inside — which told a client nothing they
-    # had asked to know. The headline finding leads instead, and the
-    # file-level figures keep one tile between them.
-    n_action = sum(1 for i in (top_insights or [])
-                   if str(getattr(i, "severity", "")).lower()
-                   in ("critical", "high"))
-    headline = None
-    if attrition is not None and getattr(attrition, "rate", None) is not None:
-        headline = {"label": "ATTRITION RATE",
-                    "value": "{:.1f}%".format(attrition.rate),
-                    "sub": "{:,} of {:,} left".format(
-                        attrition.n_left, attrition.n_total),
-                    "color": T["negative"] if attrition.severity in
-                             ("critical", "high") else T["positive"]}
-    elif predictive is not None and getattr(predictive, "base_rate", None):
-        headline = {"label": "EVENT RATE", "sub": "across the period",
-                    "value": "{:.1f}%".format(predictive.base_rate),
-                    "color": T["accent"]}
-
+    # A cover reports the business, not the file. Three of the four figures
+    # used to be metadata — a quality score, a missing-data percentage, and
+    # a count of the charts inside — which told a client nothing they had
+    # asked to know. The figure the file is about leads instead.
+    n_found, n_action = len(top_insights), len(urgent_ones(top_insights))
     # One spelling of this number for the whole document — see
     # present.quality_score.
     from app.engines.present import quality_score as _quality_score
-    qual_txt = _quality_score(qual)
-
-    kpis_cover = [
-        {"label": "RECORDS",      "value": "{:,}".format(n_rows),
-         "sub":   "{} fields".format(df.shape[1]), "color": T["accent"]},
-    ]
-    if headline:
-        kpis_cover.append(headline)
-    kpis_cover.append(
+    figures = [f for f in (_lead_figure(df, domain, attrition, predictive),) if f]
+    figures += [
+        {"label": "RECORDS", "value": "{:,}".format(n_rows),
+         "sub": "{} fields".format(df.shape[1])},
         {"label": "NEED ACTION", "value": str(n_action),
-         "sub": "of {} findings".format(len(top_insights or [])),
-         "color": T["negative"] if n_action else T["positive"]})
-    kpis_cover.append(
-        {"label": "DATA QUALITY", "value": "{} / 100".format(qual_txt),
-         "sub": "{:.1f}% missing".format(miss_pct),
-         "color": T["positive"] if miss_pct < 1 else T["warning"]})
+         "sub": "of {} {}".format(n_found, plural(n_found, "finding"))}
+        if n_found else
+        {"label": "FINDINGS", "value": "None",
+         "sub": "met the evidence standard"},
+        {"label": "DATA QUALITY",
+         "value": "{} / 100".format(_quality_score(qual)),
+         "sub": "{:.1f}% missing".format(miss_pct) if miss_pct else
+         "nothing missing"}]
+    lead = lead_finding(top_insights)
+    finding = (("THE FINDING THAT MATTERS MOST",
+                str(getattr(lead, "title", "")))
+               if lead is not None else
+               ("WHAT WAS EXAMINED",
+                "{:,} records and {} columns. Nothing in them met the "
+                "standard of evidence this report holds a finding to.".format(
+                    n_rows, df.shape[1])))
 
     # ── Cover page ────────────────────────────────────────
     # Off unless a model is assigned to the cover_art task, in which
@@ -190,21 +221,36 @@ def build_pdf(
         logger.warning("cover artwork step failed — using the flat cover",
                        exc_info=True)
 
-    # The cover band names the discipline this report is about. Passed
-    # through config so the cover builder stays free of the registry.
-    try:
-        from app.engines.domains.registry import spec_for
-        cover_config = dict(config)
-        cover_config.setdefault("cover_label", spec_for(domain).cover_label)
-    except Exception:
-        logger.debug("cover label lookup failed", exc_info=True)
-        cover_config = config
-    cover_bytes = _build_cover(T, cover_config, kpis_cover, cover_art=cover_art)
+    # The cover names the discipline this report is about, as the domain
+    # calls it. Taken from the colour theme, which domains share, it headed
+    # an education report WORKFORCE ANALYTICS.
+    band = config.get("cover_label") or ""
+    if not band:
+        try:
+            from app.engines.domains.registry import spec_for
+            band = spec_for(domain).cover_label
+        except Exception:
+            logger.debug("cover label lookup failed", exc_info=True)
+    confidential = bool(config.get("confidential"))
+    prepared_by = named(config, "prepared_by")
+    # The cover previously carried "Powered by Groq Llama 3.3 70B". Naming
+    # the model on the front page of a client deliverable invites the
+    # reader to discount everything behind it, and says nothing about
+    # whether the analysis is sound.
+    cover_bytes = build_cover(
+        T, report_title, band=band or T.get("domain_label", ""),
+        subtitle=named(config, "subtitle"), agency=agency_name,
+        finding=finding, figures=figures,
+        facts=[(k, v) for k, v in (
+            ("PREPARED FOR", client_name), ("PREPARED BY", prepared_by),
+            ("DATE", report_date),
+            ("CLASSIFICATION", "CONFIDENTIAL" if confidential else ""))
+            if v],
+        mark=named(config, "mark"), art=cover_art,
+        logo=config.get("logo_path", ""))
 
     # ── Content pages ─────────────────────────────────────
-    content_buf = io.BytesIO()
-    M   = 18 * mm
-    CW  = W - 2 * M
+    CW  = W - 2 * SIDE
 
     def canvas_maker(fn, **kw):
         return _ReportCanvas(fn, T=T,
@@ -216,59 +262,57 @@ def build_pdf(
                              subtitle=named(config, "subtitle"),
                              mark=named(config, "mark"), **kw)
 
-    class _PageIndexDoc(BaseDocTemplate):
-        """Records the page each section heading came to rest on.
-
-        ReportLab only knows where a flowable landed once it has laid it
-        out, which is why the contents needs two passes: one to find out,
-        one to print it. The pass is cheap next to the analysis itself,
-        and the alternative is a contents page that numbers the sections
-        rather than locating them.
-        """
-
-        def __init__(self, *a, **kw):
-            super().__init__(*a, **kw)
-            self.section_pages: dict = {}
-
-        def afterFlowable(self, flowable):
-            title = getattr(flowable, "_toc_title", None)
-            if title and title not in self.section_pages:
-                self.section_pages[str(title)] = self.page
-
-    doc = _PageIndexDoc(
-        content_buf, pagesize=A4,
-        leftMargin=M, rightMargin=M,
-        topMargin=30*mm, bottomMargin=17*mm,
-    )
-    frame = Frame(M, 17*mm, CW, H - 47*mm,
-                  leftPadding=0, rightPadding=0,
-                  topPadding=0,  bottomPadding=0)
-    tpl   = PageTemplate(id="main", frames=[frame], onPage=lambda c,d: None)
-    doc.addPageTemplates([tpl])
-
     s     = _styles(T)
 
-    # ── Build TOC entries ─────────────────────────────────
-    sec_num = 1
-    toc     = []
-    def _add_toc(title):
-        nonlocal sec_num
-        toc.append((sec_num, title, 0))
-        sec_num += 1
+    def _exhibits(story):
+        _sec(story, s, T, "Exhibits", "Each chart with the reading it supports")
+        for i, entry in enumerate(chart_data, 1):
+            title, img_bytes, narrative = entry[0], entry[1], entry[2]
+            # The spec rides along when the caller has it, so the page can
+            # print the figures the chart was drawn from.
+            spec = entry[3] if len(entry) > 3 else None
+            _chart_page(story, s, T, img_bytes, title, narrative, i, CW,
+                        df=df, spec=spec)
 
-    _add_toc("Report at a Glance")
-    _add_toc("Executive Summary")
-    _add_toc("Data Quality & Transparency Note")
-    if governance is not None:
-        _add_toc("Data Governance")
-    if cleaning_summary:
-        _add_toc("Data Preparation")
-    if _has_reference_ranges(domain, df):
-        _add_toc("Performance Against Published Ranges")
-    _add_toc("{} — Findings".format(
-        blueprint_for(domain).label))
+    # Drawn once, though the story is assembled twice.
+    outlook_chart = None
+    if forecast is not None and getattr(forecast, "usable", False):
+        try:
+            from app.engines.charts.plots import make_forecast_chart
+            outlook_chart = make_forecast_chart(forecast, theme_name)
+        except Exception:
+            logger.warning("the projection could not be drawn; its table "
+                           "stands alone", exc_info=True)
+
+    # ── What the report holds, in reading order ───────────
+    # The contents page and the body are both made from this list, so
+    # neither can name a section the other does not have. What was found
+    # and what to do about it come first; what a reader needs in order to
+    # check it stands behind them. The provenance of the file used to be
+    # pages three to five, ahead of every finding.
+    #
+    # Nothing here starts a page. Each section used to, and so did each
+    # chart, and a section of three lines left the rest of its page blank.
+    # See pdf/layout.py for what keeps a heading with its table and a
+    # chart whole.
+    table_name = config.get("source_table") or "source_table"
+    parts = [
+        ("Report at a Glance", lambda story: _exec_dashboard(
+            story, s, T, df, profile, top_insights, executive_summary, CW,
+            top_cluster=top_cluster, driver_result=predictive,
+            avg_salary_k=avg_salary_k)),
+        ("Executive Summary", lambda story: _exec_summary(
+            story, s, T, executive_summary, findings, risks, opportunities,
+            CW)),
+        ("Data Quality & Transparency Note", lambda story: _dq_note(
+            story, s, T, df, profile, CW, cleaned=cleaning_summary)),
+        ("{} — Findings".format(blueprint_for(domain).label),
+         lambda story: _top_insights(story, s, T, produced, CW,
+                                     domain=domain)),
+    ]
     if attrition:
-        _add_toc("Attrition Deep Dive")
+        parts.append(("Attrition Deep Dive", lambda story: _attrition_page(
+            story, s, T, attrition, CW)))
     if _has_predictive_section(predictive):
         # The heading depends on which way the predicted column points,
         # so the contents entry has to be asked the same question. It
@@ -276,167 +320,51 @@ def build_pdf(
         # listed "Predictive Risk Analysis" in its contents and then
         # printed "Predictive Opportunity Analysis" on the page.
         from app.engines.outcome_direction import direction_for
-        _add_toc(direction_for(getattr(predictive, "target", ""),
-                               domain).section_title)
+        parts.append((
+            direction_for(getattr(predictive, "target", ""),
+                          domain).section_title,
+            lambda story: _predictive_section(
+                story, s, T, predictive, CW, avg_salary_k=avg_salary_k,
+                top_cluster=top_cluster, driver_chart=driver_chart,
+                risk_heatmap=risk_heatmap, domain=domain)))
     if forecast is not None:
-        _add_toc("Outlook")
+        parts.append(("Outlook", lambda story: _forecast_section(
+            story, s, T, forecast, CW, chart=outlook_chart)))
     if has_deep_page(domain):
         from app.engines.pdf.performance_page import deep_page_title
-        _add_toc(deep_page_title(domain))
-    _add_toc("Dataset Overview & Descriptive Statistics")
+        parts.append((deep_page_title(domain), lambda story: _domain_deep_page(
+            story, s, T, df, config, CW, domain, profile=profile)))
+    if _has_reference_ranges(domain, df):
+        parts.append(("Performance Against Published Ranges",
+                      lambda story: _benchmark_section(
+                          story, s, T, domain, CW, df=df)))
+    parts.append(("Dataset Overview & Descriptive Statistics",
+                  lambda story: (
+                      _dataset_overview(story, s, T, df, profile, CW),
+                      _estimates_block(story, s, T, df, CW))))
     if stats_report:
-        _add_toc("Statistical Analysis")
+        parts.append(("Statistical Analysis", lambda story: _stats_section(
+            story, s, T, stats_report, CW)))
     if bi_report:
-        _add_toc("Business Intelligence")
+        parts.append(("Business Intelligence", lambda story: _bi_section(
+            story, s, T, bi_report, CW)))
     if chart_data:
-        # One numbered entry for the exhibits, with the individual charts
-        # indented beneath it. Listed flat, each chart sat in the contents
-        # as a peer of the executive summary.
-        _add_toc("Exhibits")
-        for entry in chart_data:
-            t = entry[0]
-            # Matches the section heading, which is the chart's own title
-            # — a contents line that reads differently from the page it
-            # points at makes the reader check they are in the right place.
-            toc.append((None, _fit(str(t), 46), 1))
-    _add_toc("Recommendations & Action Plan")
-    _add_toc(APPENDIX_TITLE)
+        parts.append(("Exhibits", _exhibits))
+    parts.append(("Recommendations & Action Plan",
+                  lambda story: _recommendations(
+                      story, s, T, recommendations, CW,
+                      insights=top_insights)))
+    if governance is not None:
+        parts.append(("Data Governance", lambda story: _governance_section(
+            story, s, T, governance, CW, integrity=integrity)))
+    if has_preparation(cleaning_summary):
+        parts.append(("Data Preparation", lambda story: _data_prep_section(
+            story, s, T, cleaning_summary, CW, table=table_name)))
+    parts.append((APPENDIX_TITLE, lambda story: _appendix(
+        story, s, T, config, CW, domain=domain, df=df,
+        cleaning_summary=cleaning_summary, source_table=table_name)))
 
-    # ── Assemble story ────────────────────────────────────
-    def _assemble(page_index: dict) -> list:
-        # Exhibit numbers are handed out during assembly and the story is
-        # assembled twice — once to find the page numbers, once for real.
-        # Without this reset the second pass carried on from where the
-        # first left off and the report opened at "Exhibit 7".
-        s["_exhibit"] = {"n": 0}
-        story = []
-        _toc(story, s, T, toc, CW, pages=page_index)
-        story.append(PageBreak())
-        _rest(story)
-        return story
-
-    def _rest(story):
-
-        _exec_dashboard(story, s, T, df, profile, top_insights,
-                        executive_summary, CW, top_cluster=top_cluster,
-                        driver_result=predictive, avg_salary_k=avg_salary_k)
-        story.append(PageBreak())
-
-        _exec_summary(story, s, T, executive_summary,
-                      findings, risks, opportunities, CW)
-        story.append(PageBreak())
-
-        _dq_note(story, s, T, df, profile, CW)
-        story.append(PageBreak())
-
-        if governance is not None:
-            _governance_section(story, s, T, governance, CW,
-                                integrity=integrity)
-            story.append(PageBreak())
-
-        if cleaning_summary:
-            _data_prep_section(story, s, T, cleaning_summary, CW,
-                               table=config.get("source_table") or "source_table")
-            story.append(PageBreak())
-
-        if _has_reference_ranges(domain, df):
-            _benchmark_section(story, s, T, domain, CW, df=df)
-            story.append(PageBreak())
-
-        _top_insights(story, s, T, top_insights, CW, domain=domain)
-        story.append(PageBreak())
-
-        if attrition:
-            _attrition_page(story, s, T, attrition, CW)
-            story.append(PageBreak())
-
-        if _has_predictive_section(predictive):
-            _predictive_section(story, s, T, predictive, CW,
-                                avg_salary_k=avg_salary_k,
-                                top_cluster=top_cluster,
-                                driver_chart=driver_chart,
-                                risk_heatmap=risk_heatmap,
-                                domain=domain)
-            story.append(PageBreak())
-
-        if forecast is not None:
-            _forecast_section(story, s, T, forecast, CW)
-            story.append(PageBreak())
-
-        if has_deep_page(domain):
-            if _domain_deep_page(story, s, T, df, config, CW, domain,
-                                 profile=profile):
-                story.append(PageBreak())
-
-        _dataset_overview(story, s, T, df, profile, CW)
-        _estimates_block(story, s, T, df, CW)
-        story.append(PageBreak())
-
-        if stats_report:
-            _stats_section(story, s, T, stats_report, CW)
-            story.append(PageBreak())
-
-        if bi_report:
-            _bi_section(story, s, T, bi_report, CW)
-            story.append(PageBreak())
-
-        if chart_data:
-            _sec(story, s, T, "Exhibits",
-                 "Each chart with the reading it supports")
-            for i, entry in enumerate(chart_data, 1):
-                title, img_bytes, narrative = entry[0], entry[1], entry[2]
-                # The spec rides along when the caller has it, so the page
-                # can print the figures the chart was drawn from.
-                spec = entry[3] if len(entry) > 3 else None
-                _chart_page(story, s, T, img_bytes, title, narrative, i, CW,
-                            df=df, spec=spec)
-                story.append(PageBreak())
-
-        _recommendations(story, s, T, recommendations, CW,
-                         insights=top_insights)
-        story.append(PageBreak())
-
-        _appendix(story, s, T, config, CW, domain=domain,
-                  cleaning_summary=cleaning_summary,
-                  source_table=config.get("source_table")
-                  or "source_table")
-    # ── Build PDF ─────────────────────────────────────────
-    # First pass discovers where each heading landed; it is thrown away.
-    # Contents rows are a fixed height whether or not they carry a page
-    # number, so the second pass paginates identically to the first and
-    # the numbers it prints are the ones the reader will find.
-    probe = _PageIndexDoc(io.BytesIO(), pagesize=A4,
-                          leftMargin=M, rightMargin=M,
-                          topMargin=30*mm, bottomMargin=17*mm)
-    probe.addPageTemplates([PageTemplate(
-        id="main", frames=[Frame(M, 17*mm, CW, H - 47*mm,
-                                 leftPadding=0, rightPadding=0,
-                                 topPadding=0, bottomPadding=0)],
-        onPage=lambda c, d: None)])
-    try:
-        probe.build(_assemble({}))
-        page_index = probe.section_pages
-    except Exception:
-        # A contents without page numbers still lists the sections; a
-        # failed report does not.
-        logger.warning("could not resolve contents page numbers",
-                       exc_info=True)
-        page_index = {}
-
-    doc.build(_assemble(page_index), canvasmaker=canvas_maker)
-    content_buf.seek(0)
-
-    # ── Merge cover + content ─────────────────────────────
-    writer = PdfWriter()
-    for pg in PdfReader(io.BytesIO(cover_bytes)).pages:
-        writer.add_page(pg)
-    for pg in PdfReader(content_buf).pages:
-        writer.add_page(pg)
-
-    writer.add_metadata(pdf_info(
-        report_title, agency_name or named(config, "prepared_by")))
-
-    out = io.BytesIO()
-    writer.write(out)
-    out.seek(0)
-    return out.read()
+    pages = lay_out(parts, s, T, CW, canvas_maker, under={
+        "Exhibits": [str(entry[0]) for entry in chart_data]})
+    return with_cover(cover_bytes, pages, pdf_info(
+        report_title, agency_name or prepared_by))

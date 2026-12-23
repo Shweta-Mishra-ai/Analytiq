@@ -34,7 +34,7 @@ def test_the_summary_explains_the_relationship_before_naming_it(
     assert "move up and down together" in text or \
            "move in opposite directions" in text, text[:200]
     # the statistic still there, for the reader who wants it
-    assert "Spearman r=" in text
+    assert "Spearman r = " in text
 
 
 def test_the_summary_does_not_lead_with_shared_variance(correlated_frame):

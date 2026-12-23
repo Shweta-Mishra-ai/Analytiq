@@ -9,7 +9,7 @@ import pandas as pd
 
 logger = logging.getLogger(__name__)
 
-from app.engines.present import label as _L, value as _V
+from app.engines.present import join_and, label as _L, num as _N, value as _V
 
 from typing import List, Tuple
 
@@ -28,10 +28,9 @@ def _generate_key_insights(
     for p in report.pareto:
         if p.pareto_holds:
             insights.append(
-                "Pareto holds for '{}' by '{}': top {:.0f}% of groups "
-                "drive {:.0f}% of value. Focus resources on top performers.".format(
-                    p.value_col, p.group_col,
-                    20, p.top_groups_share)
+                "{} is concentrated: the largest fifth of the {} groups "
+                "holds {:.0f}% of it.".format(
+                    _L(p.value_col), _L(p.group_col), p.top_groups_share)
             )
         # No concentration is the absence of a finding, not a finding.
         # Listing "Age is evenly distributed across Department" as a key
@@ -41,10 +40,9 @@ def _generate_key_insights(
     #
     # A driver relationship is symmetric, so running root cause on both
     # revenue and quantity yields the same fact twice, once each way
-    # round: "what separates the low Revenue group most is Quantity"
-    # followed by "what separates the low Quantity group most is
-    # Revenue". Two lines, one finding — and the second reads as a
-    # separate discovery. The pair is emitted once.
+    # round: the records low on Revenue differ in Quantity, and those low
+    # on Quantity differ in Revenue. Two lines, one finding — and the
+    # second reads as a separate discovery. The pair is emitted once.
     seen_pairs = set()
     for rc in report.root_causes:
         if not rc.drivers:
@@ -54,18 +52,19 @@ def _generate_key_insights(
             continue
         seen_pairs.add(pair)
         lead = rc.drivers[0]
-        gap = lead.get("diff_pct") or 0
-        if gap:
-            insights.append(
-                "What separates the low {} group from the high one most is "
-                "{}: {:.0f}% apart.".format(
-                    _L(rc.target_col), _L(rc.top_driver), gap))
+        # "77% apart" left out of what, and named no figure anybody could
+        # look up.
+        if lead.get("dtype") == "numeric":
+            how = "{} on average, against {}".format(
+                _N(lead["low_mean"]), _N(lead["high_mean"]))
         else:
-            # A categorical driver has no percentage gap, and printing a
-            # zero read as "the top driver makes no difference".
-            insights.append(
-                "What separates the low {} group from the high one most is "
-                "{}.".format(_L(rc.target_col), _L(rc.top_driver)))
+            how = "{:.0f}% are {}, against {:.0f}% of the others".format(
+                lead.get("low_pct", 0), _V(lead.get("key_category", "")),
+                lead.get("high_pct", 0))
+        insights.append(
+            "The {:.0f}% of records with the lowest {} differ most from the "
+            "rest in {}: {}.".format(
+                rc.low_pct, _L(rc.target_col), _L(rc.top_driver), how))
 
     # Cohort insights
     # Significant and 1.9% apart is not a segmentation worth naming. On
@@ -89,9 +88,10 @@ def _generate_key_insights(
     #
     # Only where health was actually scored. When no metric had a
     # direction its name settles, every segment holds the placeholder
-    # 50 — and the "within 0 points of each other" branch below then
+    # 50 — and the branch below for segments that are level then
     # reported that as a finding: "none stands out as needing attention
     # before the others". Nothing was compared, so nothing is known.
+    level = False
     scored_segments = [s for s in report.segments if getattr(s, "scored", True)]
     if len(scored_segments) >= 2:
         best = scored_segments[0]
@@ -108,23 +108,42 @@ def _generate_key_insights(
                     _V(best.segment_name), best.health_score,
                     _V(worst.segment_name), worst.health_score, spread))
         else:
-            insights.append(
-                "The {} segments score within {:.0f} points of each other "
-                "on health ({:.0f} to {:.0f}), so none stands out as "
-                "needing attention before the others.".format(
-                    len(scored_segments), spread, worst.health_score,
-                    best.health_score))
+            # No spread is the absence of a finding. In the list it was
+            # one of the "three things" said to stand out.
+            level = True
 
-    # Executive brief
-    brief = "Business Intelligence analysis completed. "
-    if insights:
-        brief += insights[0] + " "
-    if sig_cohorts:
-        brief += "{} significant cohort difference(s) identified. ".format(
-            len(sig_cohorts))
-    if report.root_causes:
-        brief += "Root cause analysis run on {} metric(s).".format(
-            len(report.root_causes))
+    return insights, _brief(report, insights, level)
 
-    return insights, brief
+
+def _brief(report: BIReport, insights: List[str], level: bool = False) -> str:
+    """What was compared, and whether anything came of it.
+
+    It opened "Business Intelligence analysis completed" and closed "Root
+    cause analysis run on 2 metric(s)": what the software did, to a reader
+    who wants to know what it found.
+    """
+    measures = [_L(b.column) for b in report.benchmarks]
+    if not measures:
+        return ""
+    # Not by a band cut from one of them: revenue differs between revenue
+    # bands because that is what they are.
+    bands = {c.cohort_col for c in report.cohorts if c.is_definitional}
+    groupings = [_L(name) for name in dict.fromkeys(
+        [c.cohort_col for c in report.cohorts]
+        + [s.segment_col for s in report.segments[:1]])
+        if name not in bands]
+    text = "{} {} compared{}. ".format(
+        join_and(measures, limit=4), "was" if len(measures) == 1 else "were",
+        " across " + join_and(groupings) if groupings else "")
+    if level and groupings:
+        # Scored on all of them at once, the groups came out level. It read
+        # "the 4 segments are level on health, at 50 of 100".
+        text += "Taken together, no {} does clearly better than another. ".format(
+            _L(report.segments[0].segment_col))
+    if not insights:
+        return text if level else text + "No group stands out from the others."
+    return text + ("One thing stands out." if len(insights) == 1 else
+                   "{} things stand out.".format(
+                       {2: "Two", 3: "Three", 4: "Four", 5: "Five"}.get(
+                           len(insights), len(insights))))
 

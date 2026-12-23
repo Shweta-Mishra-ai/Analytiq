@@ -17,6 +17,8 @@ from __future__ import annotations
 
 import io
 import logging
+import math
+import re
 from datetime import datetime, timezone
 from typing import Dict, Optional, Sequence, Tuple
 
@@ -26,7 +28,10 @@ from pptx.enum.text import MSO_ANCHOR, PP_ALIGN
 from pptx.util import Inches, Pt
 
 from app.engines.imprint import named
-from app.engines.present import printable, truncate as _fit
+from app.engines.present import (
+    gist, in_words, label, num, plain, printable, sentence, steps,
+    truncate as _fit,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -35,6 +40,8 @@ SLIDE_W = Inches(13.333)
 SLIDE_H = Inches(7.5)
 MARGIN = Inches(0.75)
 CONTENT_W = SLIDE_W - 2 * MARGIN
+# Where content ends, above the line that signs the slide.
+FLOOR = SLIDE_H - Inches(0.68)
 
 FONT_HEAD = "Cambria"     # metric-compatible with the report's Caladea
 FONT_BODY = "Calibri"     # metric-compatible with the report's Carlito
@@ -139,7 +146,6 @@ def _card(slide, left, top, width, height, theme: DeckTheme,
 def _slide_title(slide, theme: DeckTheme, title: str, kicker: str = "",
                  on_dark: bool = False):
     ink = theme.light if on_dark else theme.ink
-    muted = theme.light if on_dark else theme.muted
     top = MARGIN
     if kicker:
         _text(slide, MARGIN, top, CONTENT_W, Inches(0.3),
@@ -173,7 +179,7 @@ def _sign(prs, theme: DeckTheme, agency: str, mark: str) -> None:
 #  SLIDES
 # ══════════════════════════════════════════════════════════
 
-def _title_slide(prs, theme, config, domain_label, n_rows, n_cols):
+def _title_slide(prs, theme, config, domain_label, n_rows, n_cols, lead=""):
     title = named(config, "title") or "Data Analysis Report"
     agency = named(config, "agency_name")
     subtitle = named(config, "subtitle")
@@ -183,117 +189,189 @@ def _title_slide(prs, theme, config, domain_label, n_rows, n_cols):
     if agency:
         _text(slide, MARGIN, MARGIN, CONTENT_W, Inches(0.4),
               [(_fit(agency, 90), 16, True, theme.light, FONT_BODY)])
-    _text(slide, MARGIN, Inches(2.0), CONTENT_W, Inches(0.4),
+    _text(slide, MARGIN, Inches(1.6), CONTENT_W, Inches(0.4),
           [(domain_label.upper(), 12, True, theme.light, FONT_BODY)])
     # A slide cannot grow, so a long title is set smaller, not over the
     # line beneath it.
-    _text(slide, MARGIN, Inches(2.5), CONTENT_W, Inches(1.6),
+    _text(slide, MARGIN, Inches(2.05), CONTENT_W, Inches(1.6),
           [(title, 48 if len(title) <= 60 else 36 if len(title) <= 90
             else 30, True, theme.light, FONT_HEAD)])
     if subtitle:
-        _text(slide, MARGIN, Inches(4.1), CONTENT_W, Inches(0.5),
+        _text(slide, MARGIN, Inches(3.65), CONTENT_W, Inches(0.5),
               [(subtitle, 16, False, theme.light, FONT_BODY)])
+    if lead:
+        _text(slide, MARGIN, Inches(4.45), int(CONTENT_W * 0.85), Inches(1.2),
+              [("MAIN FINDING", 11, True, theme.light, FONT_BODY),
+               (gist(lead, 170), 20, False, theme.light, FONT_HEAD)],
+              spacing=Pt(4))
     lines = [("Prepared for {}".format(client), 14, True, theme.light,
               FONT_BODY)] if client else []
     lines.append(("{}  ·  {:,} records × {} fields".format(
         datetime.now().strftime("%d %B %Y"), n_rows, n_cols),
         11, False, theme.light, FONT_BODY))
-    _text(slide, MARGIN, Inches(5.9), CONTENT_W, Inches(1.0), lines,
+    _text(slide, MARGIN, Inches(5.95), CONTENT_W, Inches(0.9), lines,
           spacing=Pt(4))
     slide.notes_slide.notes_text_frame.text = (
         "Every figure in this deck is computed from the submitted dataset.")
     return slide
 
 
-def _kpi_slide(prs, theme, kpis: Sequence, domain_label: str):
-    """Large stat callouts. The numbers a reader of this kind of data looks
-    for first, sized so they read from the back of a room."""
+def _opening_slide(prs, theme, kpis: Sequence, domain_label: str,
+                   summary: str, findings: Sequence[str]):
+    """The numbers a reader looks for first, and the argument under them.
+
+    They were two slides, each with its lower half empty.
+    """
     slide = _blank(prs)
     _fill(slide, theme.light)
-    top = _slide_title(slide, theme, "At a glance", domain_label)
     cards = list(kpis)[:4]
-    if not cards:
-        return slide
-    gap = Inches(0.28)
+    top = _slide_title(slide, theme,
+                       "At a glance" if cards else "Executive summary",
+                       domain_label)
+    if cards:
+        _tiles(slide, theme, top, Inches(1.75), [
+            (k.get("label", ""), _shown(k),
+             k.get("benchmark") or k.get("note") or "") for k in cards])
+        top += Inches(2.05)
+
+    said = [gist(f, 135) for f in list(findings)][:4 if cards else 6]
+    room = FLOOR - top
+    wide = int(CONTENT_W * 0.44) if said else CONTENT_W
+    runs = ([("Executive summary", 20, True, theme.ink, FONT_HEAD)]
+            if cards else [])
+    # The sentence that points at "the sections below" has none here.
+    told = [p for p in _paragraphs(summary) if p] or ["Analysis completed."]
+    size = 15 if cards else 18
+    runs += [(p, size, False, theme.ink, FONT_BODY)
+             for p in _that_fit(told, wide, room - Inches(0.5), size)]
+    _text(slide, MARGIN, top, wide, room, runs, spacing=Pt(7))
+    if said:
+        left = MARGIN + wide + Inches(0.4)
+        width = CONTENT_W - wide - Inches(0.4)
+        _card(slide, left, top, width, room, theme)
+        pad = Inches(0.3)
+        size = 13 if cards else 16
+        inner = width - 2 * pad
+        _text(slide, left + pad, top + Inches(0.22), inner,
+              room - Inches(0.4),
+              [("KEY FINDINGS", 11, True, theme.muted, FONT_BODY)]
+              + [(f, size, False, theme.ink, FONT_BODY) for f in
+                 _that_fit(said, inner, room - Inches(0.75), size)],
+              spacing=Pt(6))
+    return slide
+
+
+def _paragraphs(text: str) -> list:
+    """A summary as sentences for a slide, without the one that points at
+    pages a deck does not have."""
+    return [" ".join(line for line in re.split(r"(?<=[.!?])\s+", p)
+                     if "sections below" not in line)
+            for p in plain(text)]
+
+
+def _lines(text: str, width: int, size: float) -> int:
+    """About how many lines a text takes. Calibri runs at half its size."""
+    return max(1, math.ceil(len(str(text)) * size * 0.5 /
+                            (width / Pt(1)) * 1.06))
+
+
+def _within(text: str, width: int, size: float, lines: int) -> str:
+    """As much of a text as this many lines take."""
+    return gist(text, int(lines * (width / Pt(1)) / (size * 0.53)))
+
+
+def _that_fit(texts, width: int, height: int, size: float) -> list:
+    """The first of these that a box of this size holds, each whole."""
+    kept, room = [], height / Pt(1)
+    for text in texts:
+        need = _lines(text, width, size) * size * 1.22 + 7
+        if need > room:
+            if not kept:
+                kept.append(_within(text, width, size,
+                                    max(1, int(room / (size * 1.22)))))
+            break
+        kept.append(text)
+        room -= need
+    return kept
+
+
+def _shown(k) -> str:
+    value, unit = k.get("value"), k.get("unit") or ""
+    if value is None:
+        return "—"
+    return ("{:,.0f}{}" if abs(value) >= 100 else "{:,.2f}{}").format(
+        value, unit)
+
+
+def _tiles(slide, theme, top, height, cards):
+    """Large figures in a row, sized so they read from the back of a room."""
+    gap, pad = Inches(0.28), Inches(0.28)
     width = int((CONTENT_W - gap * (len(cards) - 1)) / len(cards))
-    for i, k in enumerate(cards):
+    for i, (name, value, note) in enumerate(cards):
         left = MARGIN + i * (width + gap)
-        _card(slide, left, top, width, Inches(2.1), theme)
-        value = k.get("value")
-        unit = k.get("unit") or ""
-        shown = ("—" if value is None
-                 else "{:,.0f}{}".format(value, unit)
-                 if abs(value) >= 100 else "{:,.2f}{}".format(value, unit))
-        pad = Inches(0.28)
-        _text(slide, left + pad, top + Inches(0.3),
-              width - 2 * pad, Inches(0.35),
-              [(str(k.get("label", "")).upper(), 10, True, theme.muted,
-                FONT_BODY)])
-        _text(slide, left + pad, top + Inches(0.72),
-              width - 2 * pad, Inches(0.8),
-              [(shown, 38, True, theme.accent, FONT_HEAD)])
-        note = k.get("benchmark") or k.get("note") or ""
+        _card(slide, left, top, width, height, theme)
+        _text(slide, left + pad, top + Inches(0.2), width - 2 * pad,
+              Inches(0.28),
+              [(str(name).upper(), 11, True, theme.muted, FONT_BODY)])
+        size = 36 if len(str(value)) <= 11 else 28
+        _text(slide, left + pad, top + Inches(0.5), width - 2 * pad,
+              Inches(0.66), [(value, size, True, theme.accent, FONT_HEAD)])
         if note:
-            _text(slide, left + pad, top + Inches(1.5),
-                  width - 2 * pad, Inches(0.5),
-                  [(_fit(note, 90), 8, False, theme.muted, FONT_BODY)])
-    return slide
+            _text(slide, left + pad, top + Inches(1.2), width - 2 * pad,
+                  height - Inches(1.28),
+                  [(gist(note, int(width / Pt(1) / 5 * 2)), 10, False,
+                    theme.muted, FONT_BODY)])
 
 
-def _summary_slide(prs, theme, summary: str, findings: Sequence[str]):
-    slide = _blank(prs)
-    _fill(slide, theme.light)
-    top = _slide_title(slide, theme, "Executive summary")
-    col = int(CONTENT_W * 0.56)
-    _text(slide, MARGIN, top, col, Inches(3.6),
-          [(summary or "Analysis completed.", 15, False, theme.ink,
-            FONT_BODY)], spacing=Pt(8))
-    right_left = MARGIN + col + Inches(0.5)
-    right_w = CONTENT_W - col - Inches(0.5)
-    if findings:
-        _card(slide, right_left, top - Inches(0.15), right_w,
-              Inches(3.9), theme)
-        runs = [("KEY FINDINGS", 10, True, theme.muted, FONT_BODY)]
-        for f in list(findings)[:5]:
-            runs.append((_fit(f, 150), 11, False, theme.ink, FONT_BODY))
-        _text(slide, right_left + Inches(0.3), top + Inches(0.15),
-              right_w - Inches(0.6), Inches(3.5), runs, spacing=Pt(7))
-    return slide
+def _spread(n: int) -> list:
+    """How many findings each slide takes, so that none holds one alone."""
+    return {0: [], 4: [2, 2], 5: [3, 2], 6: [3, 3]}.get(n, [n])
 
 
 def _findings_slides(prs, theme, insights: Sequence):
-    """Two findings per slide, each with its severity, evidence and first
-    action. More than two and nothing on the slide reads from a distance."""
-    made = []
-    items = list(insights)[:6]
-    for chunk_start in range(0, len(items), 2):
-        chunk = items[chunk_start:chunk_start + 2]
+    """Two or three findings to a slide, each with its severity, what was
+    found and what to do. A single one has the slide to itself, in full."""
+    made, items = [], list(insights)[:6]
+    for many in _spread(len(items)):
+        chunk, items = items[:many], items[many:]
         slide = _blank(prs)
         _fill(slide, theme.light)
-        top = _slide_title(
-            slide, theme,
-            "What the data shows" if chunk_start == 0 else "What the data shows (continued)")
+        top = _slide_title(slide, theme, "What the data shows" +
+                           (" (continued)" if made else ""))
+        gap, pad = Inches(0.25), Inches(0.35)
+        high = int((FLOOR - top - gap * (many - 1)) / many)
+        wide = CONTENT_W - 2 * pad
+        size = {1: 18, 2: 16}.get(many, 13)
         for j, ins in enumerate(chunk):
-            block_top = top + j * Inches(2.35)
+            at = top + j * (high + gap)
             sev = str(getattr(ins, "severity", "info"))
-            _card(slide, MARGIN, block_top, CONTENT_W, Inches(2.05), theme)
-            pad = Inches(0.35)
+            _card(slide, MARGIN, at, CONTENT_W, high, theme)
             title = _fit(getattr(ins, "title", ""), 110)
-            _text(slide, MARGIN + pad, block_top + Inches(0.22),
-                  Inches(1.5), Inches(0.3),
-                  [(sev.upper(), 9, True, theme.severity(sev), FONT_BODY)])
-            _text(slide, MARGIN + pad, block_top + Inches(0.55),
-                  CONTENT_W - 2 * pad, Inches(0.5),
-                  [(title, 18 if len(title) <= 80 else 15, True,
-                    theme.ink, FONT_HEAD)])
-            action = str(getattr(ins, "action", "")).split("2.")[0]
-            action = action.lstrip("1.").strip()
-            _text(slide, MARGIN + pad, block_top + Inches(1.12),
-                  CONTENT_W - 2 * pad, Inches(0.8),
-                  [(_fit(getattr(ins, "evidence", ""), 150), 11, False,
-                    theme.muted, FONT_BODY)]
-                  + ([("Do next: " + _fit(action, 120), 11, True, theme.ink,
-                       FONT_BODY)] if action else []), spacing=Pt(4))
+            _text(slide, MARGIN + pad, at + Inches(0.16), Inches(2),
+                  Inches(0.24),
+                  [(sev.upper(), 10, True, theme.severity(sev), FONT_BODY)])
+            _text(slide, MARGIN + pad, at + Inches(0.42), wide, Inches(0.42),
+                  [(title, 20 if len(title) <= 80 else 16, True, theme.ink,
+                    FONT_HEAD)])
+            todo = steps(getattr(ins, "action", ""))
+            told = [str(getattr(ins, k, "") or "") for k in
+                    ("problem", "evidence")]
+            # The evidence is often the finding with its test beside it.
+            told = [t for t in told if t][:2 if many < 3 else 1]
+            if many == 1:
+                acts = ["Do next: " + todo[0]] + todo[1:] if todo else []
+            else:
+                acts = ["Do next: " + todo[0]] if todo else []
+            room = high - Inches(0.98)
+            least = sum(_lines(a, wide, size) * size * 1.22 + 7
+                        for a in acts[:1])
+            kept = _that_fit(told, wide, room - int(Pt(least)), size)
+            used = sum(_lines(k, wide, size) * size * 1.22 + 7 for k in kept)
+            _text(slide, MARGIN + pad, at + Inches(0.9), wide, room,
+                  [(t, size, False, theme.muted, FONT_BODY) for t in kept]
+                  + [(a, size, True, theme.ink, FONT_BODY) for a in
+                     _that_fit(acts, wide, room - int(Pt(used)), size)],
+                  spacing=Pt(5))
         made.append(slide)
     return made
 
@@ -303,13 +381,13 @@ def _decision_slide(prs, theme, bands: Sequence, target: str):
     slide = _blank(prs)
     _fill(slide, theme.light)
     top = _slide_title(slide, theme, "Where to act",
-                       "predicting {}".format(str(target).replace("_", " ")))
+                       "predicting {}".format(label(target)))
     rows = list(bands)[:4]
     if not rows:
         return slide
     headers = ["If you act on", "Records", "Events reached", "Hit rate",
                "Share of events", "vs random"]
-    table_h = Inches(0.45) * (len(rows) + 1)
+    table_h = Inches(0.55) * (len(rows) + 1)
     shape = slide.shapes.add_table(
         len(rows) + 1, len(headers), MARGIN, top, CONTENT_W, table_h)
     table = shape.table
@@ -317,7 +395,7 @@ def _decision_slide(prs, theme, bands: Sequence, target: str):
         cell = table.cell(0, c)
         cell.text_frame.paragraphs[0].add_run().text = head
         run = cell.text_frame.paragraphs[0].runs[0]
-        run.font.size, run.font.bold = Pt(11), True
+        run.font.size, run.font.bold = Pt(13), True
         run.font.color.rgb = theme.light
         run.font.name = FONT_BODY
         cell.fill.solid()
@@ -335,7 +413,7 @@ def _decision_slide(prs, theme, bands: Sequence, target: str):
             cell = table.cell(r, c)
             cell.text_frame.paragraphs[0].add_run().text = value
             run = cell.text_frame.paragraphs[0].runs[0]
-            run.font.size = Pt(12)
+            run.font.size = Pt(15)
             run.font.bold = (c == 5)
             run.font.color.rgb = theme.ink
             run.font.name = FONT_BODY
@@ -348,15 +426,83 @@ def _decision_slide(prs, theme, bands: Sequence, target: str):
             "of those contacted record it — {:.1f} times better than "
             "choosing at random.".format(
                 best.budget_pct, best.n_events_caught, best.total_events,
-                best.precision, best.lift), 14, False, theme.ink, FONT_BODY),
+                best.precision, best.lift), 18, False, theme.ink, FONT_BODY),
            ("Which row to choose is a budget decision, not a modelling one.",
-            12, True, theme.accent, FONT_BODY)], spacing=Pt(6))
+            15, True, theme.ink, FONT_BODY)], spacing=Pt(8))
+    return slide
+
+
+def _drawn(png: bytes, width: int, height: int):
+    """A chart for a box: the picture, and its size on the slide.
+
+    Drawn again to the height of the box where it can be. Scaled to fit
+    instead, a row of four bars took a quarter of the slide it was on.
+    """
+    from PIL import Image as _PILImage
+
+    def shape(data):
+        with _PILImage.open(io.BytesIO(data)) as im:
+            dpi = (im.info.get("dpi") or (0, 0))[0]
+            return im.size, float(dpi or 0), str(im.info.get("Title") or "")
+
+    (px_w, px_h), dpi, said = shape(png)
+    if hasattr(png, "at") and dpi > 80:
+        printed = px_w / dpi
+        again = png.at(height / width * printed)
+        if again:
+            png = again
+            (px_w, px_h), dpi, _ = shape(png)
+    ratio = px_h / px_w if px_w else 0.6
+    wide = min(width, int(height / ratio))
+    return png, wide, int(wide * ratio), said
+
+
+def _chart_slide(prs, theme, kicker: str, png: bytes, narrative: str,
+                 headline: str = "", tiles=()):
+    """One chart across the slide: what it says as the title, and the
+    reading of it underneath. A tall one has the reading beside it."""
+    slide = _blank(prs)
+    _fill(slide, theme.light)
+    told = _paragraphs(narrative)
+    # The title takes the first two lines whatever it says, so the chart
+    # starts at the same height on every slide.
+    top = MARGIN + Inches(1.4)
+    if tiles:
+        _tiles(slide, theme, top, Inches(1.3), tiles)
+        top += Inches(1.5)
+    below = Inches(1.05) if told else 0
+    room = int(FLOOR - top - below)
+    pic, wide, high, said = _drawn(png, int(CONTENT_W), room)
+    beside = wide < CONTENT_W * 0.72 and not tiles
+    if beside:
+        pic, wide, high, said = _drawn(png, int(CONTENT_W * 0.62),
+                                       int(FLOOR - top))
+    title = (headline or said or kicker).rstrip(".")
+    _text(slide, MARGIN, MARGIN, CONTENT_W, Inches(0.3),
+          [(kicker.upper(), 11, True, theme.accent, FONT_BODY)])
+    _text(slide, MARGIN, MARGIN + Inches(0.32), CONTENT_W, Inches(1.0),
+          [(_fit(title, 170), 26 if len(title) <= 85 else 22, True,
+            theme.ink, FONT_HEAD)])
+    slide.shapes.add_picture(io.BytesIO(pic), MARGIN, top, width=wide,
+                             height=high)
+    if not told:
+        return slide
+    if beside:
+        left = MARGIN + int(CONTENT_W * 0.62) + Inches(0.45)
+        width, height, at, size = (SLIDE_W - MARGIN - left, FLOOR - top,
+                                   top, 16)
+    else:
+        left, width, height, at, size = (MARGIN, CONTENT_W, below,
+                                         top + high + Inches(0.12), 14)
+        height = FLOOR - at
+    _text(slide, left, at, width, height,
+          [("WHAT THIS SHOWS", 10, True, theme.muted, FONT_BODY)]
+          + [(p, size, False, theme.ink, FONT_BODY) for p in _that_fit(
+              told, width, height - Inches(0.25), size)], spacing=Pt(4))
     return slide
 
 
 def _chart_slides(prs, theme, chart_data: Sequence[Tuple]):
-    """One chart per slide, with its takeaway beside it rather than under
-    it — a caption below a full-width image gets read last or not at all."""
     made = []
     for entry in list(chart_data)[:6]:
         # Entries may carry a ChartSpec after the narrative;
@@ -364,119 +510,134 @@ def _chart_slides(prs, theme, chart_data: Sequence[Tuple]):
         title, img_bytes, narrative = entry[0], entry[1], entry[2]
         if not img_bytes:
             continue
-        slide = _blank(prs)
-        _fill(slide, theme.light)
-        top = _slide_title(slide, theme, _fit(title, 70), "exhibit")
-        # Fit inside the available box on BOTH axes. Scaling by width
-        # alone pushed a square correlation matrix off the bottom of the
-        # slide — charts here vary from wide bars to square heatmaps.
-        box_w = int(CONTENT_W * 0.62)
-        box_h = int(SLIDE_H - top - MARGIN)
         try:
-            with io.BytesIO(img_bytes) as probe:
-                from PIL import Image as _PILImage
-                with _PILImage.open(probe) as im:
-                    px_w, px_h = im.size
-            ratio = px_h / px_w if px_w else 0.6
-            draw_w = box_w
-            draw_h = int(draw_w * ratio)
-            if draw_h > box_h:
-                draw_h = box_h
-                draw_w = int(draw_h / ratio) if ratio else box_w
-            slide.shapes.add_picture(io.BytesIO(img_bytes), MARGIN, top,
-                                     width=draw_w, height=draw_h)
+            made.append(_chart_slide(prs, theme, str(title), img_bytes,
+                                     narrative))
         except Exception:
             logger.warning("could not place chart %r", title, exc_info=True)
-            continue
-        if narrative:
-            left = MARGIN + box_w + Inches(0.45)
-            _text(slide, left, top, CONTENT_W - box_w - Inches(0.45),
-                  Inches(3.8),
-                  [("WHAT THIS SHOWS", 10, True, theme.muted, FONT_BODY),
-                   (_fit(narrative, 520), 12, False, theme.ink, FONT_BODY)],
-                  spacing=Pt(8))
-        made.append(slide)
     return made
 
 
-def _outlook_slide(prs, theme, fc):
+def _outlook_slide(prs, theme, fc, theme_name: str):
     """Where the measure is heading, or why no projection is shown.
 
     Both are worth a slide. "This is a level with noise around it" stops a
-    room arguing about a trend that is not there.
+    room arguing about a trend that is not there; it is shown over the
+    series it is said about.
     """
-    slide = _blank(prs)
-    _fill(slide, theme.light)
-    measure = str(fc.column).replace("_", " ")
-    top = _slide_title(slide, theme, "Outlook", measure)
-
-    if not fc.usable:
-        _card(slide, MARGIN, top, CONTENT_W, Inches(2.2), theme)
-        _text(slide, MARGIN + Inches(0.35), top + Inches(0.3),
-              CONTENT_W - Inches(0.7), Inches(1.6),
-              [("No forecast shown", 20, True, theme.ink, FONT_HEAD),
-               (_fit(fc.verdict, 340), 13, False, theme.ink, FONT_BODY)],
-              spacing=Pt(8))
+    measure = label(fc.column)
+    if fc.usable:
+        from app.engines.charts.plots import make_forecast_chart
+        png = None
+        try:
+            png = make_forecast_chart(fc, theme_name)
+        except Exception:
+            logger.warning("the projection could not be drawn", exc_info=True)
+        tiles = [(p.period, num(p.value), "{} to {}".format(
+            num(p.lower), num(p.upper))) for p in list(fc.points)[:4]]
+        note = ("The interval widens with distance because uncertainty "
+                "compounds. Plan against the range, not the line.")
+        if png:
+            return _chart_slide(prs, theme, "Outlook: " + measure, png, note,
+                                headline=gist(fc.verdict, 165), tiles=tiles)
+        slide = _blank(prs)
+        _fill(slide, theme.light)
+        top = _slide_title(slide, theme, "Outlook", measure)
+        _tiles(slide, theme, top, Inches(1.75), tiles)
+        _text(slide, MARGIN, top + Inches(2.1), CONTENT_W,
+              FLOOR - top - Inches(2.1),
+              [(fc.verdict, 18, False, theme.ink, FONT_BODY),
+               (note, 16, True, theme.ink, FONT_BODY)], spacing=Pt(10))
         return slide
 
-    points = list(fc.points)[:4]
-    gap = Inches(0.28)
-    width = int((CONTENT_W - gap * (len(points) - 1)) / max(len(points), 1))
-    for i, p in enumerate(points):
-        left = MARGIN + i * (width + gap)
-        _card(slide, left, top, width, Inches(1.9), theme)
-        pad = Inches(0.25)
-        _text(slide, left + pad, top + Inches(0.25), width - 2 * pad,
-              Inches(0.3), [(p.period, 10, True, theme.muted, FONT_BODY)])
-        _text(slide, left + pad, top + Inches(0.62), width - 2 * pad,
-              Inches(0.6),
-              [("{:,.0f}".format(p.value), 30, True, theme.accent,
-                FONT_HEAD)])
-        _text(slide, left + pad, top + Inches(1.3), width - 2 * pad,
-              Inches(0.4),
-              [("{:,.0f} – {:,.0f}".format(p.lower, p.upper), 10, False,
-                theme.muted, FONT_BODY)])
-
-    _text(slide, MARGIN, top + Inches(2.3), CONTENT_W, Inches(1.6),
-          [(_fit(fc.verdict, 320), 14, False, theme.ink, FONT_BODY),
-           ("The interval widens with distance because uncertainty "
-            "compounds. Plan against the range, not the line.",
-            12, True, theme.accent, FONT_BODY)], spacing=Pt(8))
+    history = [(str(n), float(v)) for n, v in fc.history[-36:]]
+    slide = _blank(prs)
+    _fill(slide, theme.light)
+    top = _slide_title(slide, theme, "Outlook: no forecast shown", measure)
+    text_at = top
+    if len(history) >= 3:
+        text_at = FLOOR - Inches(1.45)
+        _line(slide, theme, measure, history, top, text_at - top
+              - Inches(0.15))
+    size = 16 if text_at > top else 20
+    _text(slide, MARGIN, text_at, CONTENT_W, FLOOR - text_at,
+          [(p, size, False, theme.ink, FONT_BODY) for p in _that_fit(
+              plain(fc.verdict), CONTENT_W, FLOOR - text_at, size)],
+          spacing=Pt(8))
     return slide
 
 
-def _actions_slide(prs, theme, actions: Sequence[str]):
+def _line(slide, theme, name: str, points, top, height):
+    """One series over time, as a chart PowerPoint can edit."""
+    from pptx.chart.data import CategoryChartData
+    from pptx.enum.chart import XL_CHART_TYPE, XL_TICK_LABEL_POSITION
+    data = CategoryChartData()
+    data.categories = [n for n, _ in points]
+    data.add_series(name, [v for _, v in points])
+    chart = slide.shapes.add_chart(XL_CHART_TYPE.LINE, MARGIN, top,
+                                   CONTENT_W, int(height), data).chart
+    chart.has_legend = chart.has_title = False
+    chart.font.size, chart.font.name = Pt(12), FONT_BODY
+    chart.font.color.rgb = theme.muted
+    line = chart.plots[0].series[0]
+    line.smooth = False
+    line.format.line.width = Pt(2.25)
+    line.format.line.color.rgb = theme.accent
+    up, along = chart.value_axis, chart.category_axis
+    up.major_gridlines.format.line.color.rgb = theme.border
+    up.format.line.fill.background()
+    up.tick_labels.number_format = "#,##0" if max(
+        abs(v) for _, v in points) >= 10 else "#,##0.00"
+    up.tick_labels.number_format_is_linked = False
+    along.format.line.color.rgb = theme.border
+    along.tick_label_position = XL_TICK_LABEL_POSITION.LOW
+
+
+def _actions_slide(prs, theme, actions: Sequence[str], insights: Sequence):
+    """The report's own plan: what to do, and the finding it answers."""
+    from app.engines.pdf.data_sections import plan_of_action
+    plan, practice = plan_of_action(list(actions or []), list(insights or []))
+    rows = (plan + [("GOOD PRACTICE", text, why)
+                    for _, text, why in practice])[:5]
     slide = _blank(prs)
     _fill(slide, theme.light)
     top = _slide_title(slide, theme, "Recommended actions")
-    items = list(actions)[:5]
-    if not items:
-        _text(slide, MARGIN, top, CONTENT_W, Inches(1.0),
-              [("No action met the evidence threshold for inclusion.", 14,
-                False, theme.muted, FONT_BODY)])
+    if not rows:
+        _text(slide, MARGIN, top, CONTENT_W, Inches(1.6),
+              [("No action met the evidence threshold for inclusion. The "
+                "analysis ran, and found nothing it could recommend on this "
+                "data alone.", 20, False, theme.ink, FONT_BODY)])
         return slide
-    for i, action in enumerate(items):
-        row_top = top + i * Inches(0.95)
-        _card(slide, MARGIN, row_top, CONTENT_W, Inches(0.8), theme)
-        _text(slide, MARGIN + Inches(0.3), row_top + Inches(0.2),
-              Inches(0.5), Inches(0.4),
-              [(str(i + 1), 20, True, theme.accent, FONT_HEAD)])
-        _text(slide, MARGIN + Inches(0.95), row_top + Inches(0.22),
-              CONTENT_W - Inches(1.4), Inches(0.5),
-              [(_fit(action, 170), 13, False, theme.ink, FONT_BODY)])
+    gap = Inches(0.17)
+    high = min(Inches(1.45),
+               int((FLOOR - top - gap * (len(rows) - 1)) / len(rows)))
+    size = 18 if len(rows) <= 3 else 16
+    tones = {"CRITICAL": theme.negative, "SHORT TERM": theme.warning}
+    for i, (when, action, why) in enumerate(rows):
+        at = top + i * (high + gap)
+        _card(slide, MARGIN, at, CONTENT_W, high, theme)
+        _text(slide, MARGIN + Inches(0.3), at, Inches(1.7), high,
+              [(when, 11, True, tones.get(when, theme.muted), FONT_BODY)],
+              anchor=MSO_ANCHOR.MIDDLE)
+        wide = CONTENT_W - Inches(2.4)
+        _text(slide, MARGIN + Inches(2.1), at, wide, high,
+              [(sentence(_within(action, wide, size, 1 if why else 2)),
+                size, True, theme.ink, FONT_BODY)]
+              + ([("Because: " + _within(why, wide - Inches(0.8), size - 3,
+                                         1), size - 3, False,
+                   theme.muted, FONT_BODY)] if why else []),
+              anchor=MSO_ANCHOR.MIDDLE, spacing=Pt(2))
     return slide
 
 
 def _method_slide(prs, theme, limitations: Sequence[str]):
     slide = _blank(prs)
     _fill(slide, theme.dark)
-    _text(slide, MARGIN, Inches(1.4), CONTENT_W, Inches(0.9),
+    _text(slide, MARGIN, Inches(1.0), CONTENT_W, Inches(0.9),
           [("How to read this", 34, True, theme.light, FONT_HEAD)])
-    runs = []
-    for line in limitations:
-        runs.append((str(line), 13, False, theme.light, FONT_BODY))
-    _text(slide, MARGIN, Inches(2.6), int(CONTENT_W * 0.8), Inches(3.6),
-          runs, spacing=Pt(10))
+    _text(slide, MARGIN, Inches(2.1), int(CONTENT_W * 0.88), Inches(4.5),
+          [(str(line), 18, False, theme.light, FONT_BODY)
+           for line in limitations], spacing=Pt(14))
     return slide
 
 
@@ -518,10 +679,21 @@ def build_deck(
     n_rows = len(df) if df is not None else 0
     n_cols = len(df.columns) if df is not None else 0
 
-    _title_slide(prs, theme, config, domain_label, n_rows, n_cols)
-    if kpis:
-        _kpi_slide(prs, theme, kpis, domain_label)
-    _summary_slide(prs, theme, executive_summary, findings)
+    def words(thing):
+        return in_words(thing, df.columns) if df is not None else thing
+
+    from app.engines.story_engine import lead_finding
+    executive_summary = words(executive_summary)
+    findings, recommendations = (words(list(findings or [])),
+                                 words(list(recommendations or [])))
+    top_insights = words(list(top_insights or []))
+    lead = lead_finding(top_insights)
+    lead = (getattr(lead, "problem", "") or getattr(lead, "title", "")
+            if lead is not None else "")
+
+    _title_slide(prs, theme, config, domain_label, n_rows, n_cols, lead)
+    _opening_slide(prs, theme, kpis, domain_label, executive_summary,
+                   findings)
     if top_insights:
         _findings_slides(prs, theme, top_insights)
 
@@ -530,12 +702,14 @@ def build_deck(
         _decision_slide(prs, theme, bands, getattr(predictive, "target", ""))
 
     if forecast is not None:
-        _outlook_slide(prs, theme, forecast)
+        _outlook_slide(prs, theme, forecast, theme_name)
 
     if chart_data:
-        _chart_slides(prs, theme, chart_data)
+        _chart_slides(prs, theme, [
+            (words(entry[0]), entry[1], words(entry[2]))
+            for entry in chart_data])
 
-    _actions_slide(prs, theme, recommendations)
+    _actions_slide(prs, theme, recommendations, top_insights)
 
     limits = [
         "Every figure is computed from the submitted dataset. Nothing is "

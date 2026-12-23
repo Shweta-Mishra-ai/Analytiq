@@ -357,6 +357,9 @@ def is_determined_by(df, cat: str, num: str) -> bool:
 # to fix quantity. Revenue is downstream of quantity; that is the arrow
 # pointing backwards.
 COMPOSITION_R = 0.999
+# How much of a value's own spread, in ratios, may be left once the product
+# is taken out of it.
+PRODUCT_LEFT_OVER = 0.2
 # Composition is structural, like restatement, so it needs a slice of
 # the rows rather than all of them — and it is O(columns) per candidate
 # on top of the O(candidates) loop that calls it, so on a 50,000-row,
@@ -366,13 +369,78 @@ COMPOSITION_SAMPLE = 4_000
 COMPOSITION_MAX_OTHERS = 12
 
 
+def _product_but_for_a_rate(whole, product) -> bool:
+    """Whether `whole` is `product` times a factor that hardly moves.
+
+    Order values net of a discount follow quantity x price at r = 0.98,
+    short of COMPOSITION_R, and "what separates small orders from large
+    ones is Revenue" was printed as a finding. Ratios are what tell it
+    from a relationship: here the one left over varies by a few percent
+    while the values themselves run over a factor of ten or more.
+    """
+    import numpy as np
+
+    kept = (whole > 0) & (product > 0)
+    if kept.mean() < 0.95 or kept.sum() < 30:
+        return False
+    left = np.log(whole[kept]) - np.log(product[kept])
+    own = float(np.log(whole[kept]).std())
+    return own > 0 and float(left.std()) <= PRODUCT_LEFT_OVER * own
+
+
+# How exact an identity between columns has to be, as the share of a
+# column's spread that the others leave over. Rounding to the cent leaves
+# some.
+IDENTITY_LEFT_OVER = 1e-3
+
+
+def holds_by_arithmetic(df, a: str, b: str, r: float = 1.0) -> bool:
+    """Whether two columns go together because one is worked out from the
+    other: revenue and units, revenue and net profit.
+
+    `is_composed_of` knows a product and a sum of two. A profit is what is
+    left of a revenue after three or four costs, so the last test is for
+    any exact identity: one column rebuilt from the others, with the
+    second in it and pulling the way the two were seen to move. Costs and
+    profit are both parts of a revenue, and that they grow together is
+    news about the business and not about the sum.
+    """
+    if is_composed_of(df, a, b) or is_composed_of(df, b, a):
+        return True
+    try:
+        numeric = df.select_dtypes(include="number")
+        if a not in numeric.columns or b not in numeric.columns:
+            return False
+        varied = [c for c in numeric.columns if numeric[c].nunique() > 1]
+        others = [c for c in varied if c not in (a, b)]
+        rows = numeric[[a, b] + others[:COMPOSITION_MAX_OTHERS]].dropna()
+        if len(rows) > COMPOSITION_SAMPLE:
+            rows = rows.iloc[::(len(rows) // COMPOSITION_SAMPLE)]
+        # With few rows to a column anything can be rebuilt from anything.
+        if len(rows) < 10 * rows.shape[1]:
+            return False
+        spread = rows.std()
+        if (spread <= 0).any():
+            return False
+        z = ((rows - rows.mean()) / spread).to_numpy(dtype=float)
+        weight, *_ = np.linalg.lstsq(z[:, 1:], z[:, 0], rcond=None)
+        left = float(np.std(z[:, 0] - z[:, 1:] @ weight))
+        return (left <= IDENTITY_LEFT_OVER
+                and abs(float(weight[0])) > 0.05
+                and float(weight[0]) * r > 0)
+    except Exception:
+        logger.debug("no identity test for %s and %s", a, b, exc_info=True)
+        return False
+
+
 def is_composed_of(df, candidate: str, target: str) -> bool:
     """True when `candidate` is the target combined with another column.
 
     Tests the two ways a business metric is normally built — a product
     (revenue = units x price) and a sum (total = base + tax) — against
-    every other numeric column. Exact by design: a near-miss is a real
-    relationship and belongs in the report.
+    every other numeric column. A near miss is a real relationship and
+    belongs in the report, except one: a product that is only a discount
+    or a tax away from exact is still that product.
     """
     import pandas as pd
 
@@ -392,6 +460,10 @@ def is_composed_of(df, candidate: str, target: str) -> bool:
             x = numeric[other]
             if x.nunique() < 2:
                 continue
+            if _product_but_for_a_rate(c, t * x):
+                logger.info("'%s' is '%s' times '%s', give or take a rate",
+                            candidate, target, other)
+                return True
             for combined in (t * x, t + x):
                 try:
                     r = c.corr(combined)

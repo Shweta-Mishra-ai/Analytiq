@@ -19,6 +19,7 @@ import numpy as np
 import pandas as pd
 
 from app.engines.domains.base import is_id_column
+from app.engines.statistics import format_p
 
 logger = logging.getLogger(__name__)
 
@@ -558,11 +559,11 @@ def rate_insights(df: pd.DataFrame, outcome_col: str, outcome_noun: str,
             cause="Something about that group differs — the data shows "
                   "where, not why, and the difference is worth naming "
                   "before it is modelled",
-            evidence="{} — Fisher's exact test, p = {:.2g} after "
+            evidence="{} — Fisher's exact test, {} after "
                      "correcting for the {} groups the comparison was "
                      "chosen from".format(
-                         describe_gap(gap, outcome_noun), gap.p_value,
-                         gap.n_groups),
+                         describe_gap(gap, outcome_noun),
+                         format_p(gap.p_value), gap.n_groups),
             action="1. Pull the {:,} records in {} and read a sample "
                    "against {}  2. Name the difference in process, not in "
                    "the data  3. Change it for that group only  "

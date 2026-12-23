@@ -131,8 +131,10 @@ def _describe_col(df, p):
 
 
 def _correlation(df, p):
-    r         = df[[p["col_a"], p["col_b"]]].dropna().corr().iloc[0, 1]
-    strength  = "strong" if abs(r) > 0.7 else "moderate" if abs(r) > 0.4 else "weak"
+    from app.engines.statistics import correlation_strength, correlation_table
+    both      = df[[p["col_a"], p["col_b"]]].dropna()
+    r         = correlation_table(both, both.columns).iloc[0, 1]
+    strength  = correlation_strength(r)
     direction = "positive" if r > 0 else "negative"
     return ToolResult(
         success=True,

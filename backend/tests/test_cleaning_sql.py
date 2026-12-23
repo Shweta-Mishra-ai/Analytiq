@@ -256,7 +256,7 @@ def test_boolean_conversion_does_not_drop_the_source_column(messy_df):
     """Dropping the original in the same breath as the conversion leaves
     no way back if the mapping was wrong. The drop stays commented."""
     _cleaned, report = auto_clean(messy_df)
-    conv = [a for a in report.actions if "converted to bool" in a.action]
+    conv = [a for a in report.actions if "read as yes or no" in a.action]
     assert conv, "boolean-like column was not converted"
     for line in conv[0].sql.splitlines():
         if "DROP COLUMN" in line.upper():

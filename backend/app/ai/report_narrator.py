@@ -1,29 +1,26 @@
 """
-ai/report_narrator.py — Analytiq FINAL v9
-KEY FIX: prompt_builder imports moved INSIDE functions (lazy imports).
-If prompt_builder unavailable → rule-based fallbacks kick in automatically.
-Charts will NEVER show "Chart generated from dataset analysis." again.
+ai/report_narrator.py — the paragraph under a chart, and the wording of the
+executive summary.
 
-Uses prompt_builder.py domain prompts when available:
-  HR   → HR_EXECUTIVE_PROMPT + HR_INSIGHT_PROMPT
-  Sales → SALES_EXECUTIVE_PROMPT + SALES_INSIGHT_PROMPT
-  Ecom  → ECOMMERCE_EXECUTIVE_PROMPT + ECOMMERCE_INSIGHT_PROMPT
-  Finance → FINANCE_EXECUTIVE_PROMPT
-
-Anti-hallucination:
-  Python computes stats → LLM narrates → validated → fallback if bad
+The figures come from engines/charts/figures.py, which is also what draws
+the chart, so the words and the picture cannot disagree. A model, where one
+is assigned, words the paragraph; it is given the figures and may not state
+one that it was not given. Without a model, or when its reply breaks that
+rule, the sentences written here are used.
 """
 
 from __future__ import annotations
 import re
 import logging
-import numpy as np
 import pandas as pd
 from typing import Optional
 
 logger = logging.getLogger(__name__)
 
 from app.engines import present as _present
+from app.engines.charts import figures
+from app.engines.charts.style import reader as _reader
+from app.engines.statistics import far_out
 
 # ── Hallucination phrases ─────────────────────────────────
 FAKE_PHRASES = [
@@ -112,245 +109,194 @@ def _clean_output(text: str) -> str:
 
 
 # ══════════════════════════════════════════════════════════
-#  STAT COMPUTERS  (always work, no external deps)
+#  THE FIGURES, AND THE SENTENCES MADE FROM THEM
+#
+#  The line above a chart already names the highest and the lowest, so the
+#  paragraph below it says what that line does not: whether the difference
+#  is real, where it comes from, and what to do about it.
 # ══════════════════════════════════════════════════════════
 
 def _bar_stats(df: pd.DataFrame, x: str, y: str) -> dict:
-    try:
-        grp = df.groupby(x)[y].mean().sort_values(ascending=False)
-        avg = float(df[y].mean())
-        return {
-            "ok": True, "chart": "bar",
-            "x_col": x, "y_col": y,
-            "metric_label":    clean_col(y),
-            "dimension_label": clean_col(x),
-            "top":     str(grp.index[0]),
-            "top_val": round(float(grp.iloc[0]), 3),
-            "worst":     str(grp.index[-1]),
-            "worst_val": round(float(grp.iloc[-1]), 3),
-            "gap_pct": round(abs(float(grp.iloc[0]) - float(grp.iloc[-1])) /
-                             max(abs(float(grp.iloc[-1])), 0.001) * 100, 1),
-            "org_avg":   round(avg, 3),
-            "above_avg": int((grp > avg).sum()),
-            "n_groups":  len(grp),
-            "all_values": {str(k): round(float(v), 3) for k, v in grp.items()},
-        }
-    except Exception as e:
-        return {"ok": False, "metric_label": clean_col(y),
-                "dimension_label": clean_col(x), "error": str(e)}
+    shown = figures.by_group(df, x, y)
+    if shown is None or len(shown.values) < 2:
+        return {"ok": False, "metric_label": _present.label(y),
+                "dimension_label": _present.label(x)}
+    ends = shown.ends() or (shown.values.index[0], shown.values.index[-1])
+    high, low = (float(shown.values[name]) for name in ends)
+    stats = {
+        "ok": True, "x_col": x, "y_col": y,
+        "metric_label": shown.measure, "dimension_label": _present.label(x),
+        "top": str(ends[0]), "top_val": high,
+        "worst": str(ends[1]), "worst_val": low,
+        "gap_pct": abs(high - low) / max(abs(low), 1e-9) * 100,
+        "org_avg": shown.reference, "reference": shown.reference_label,
+        "above_avg": int((shown.values > shown.reference).sum()),
+        "n_groups": len(shown.values),
+        "beyond_chance": shown.beyond_chance(),
+        "write": _reader(shown.values, shown.share),
+        "values": shown.values, "how": shown.how, "share": shown.share,
+    }
+    total = float(shown.values.sum())
+    if shown.how == "sum" and total > 0 and float(shown.values.min()) >= 0:
+        stats["of_total"] = high / total * 100
+        stats["of_records"] = float(shown.counts[ends[0]]) / shown.records * 100
+    return stats
 
-
-def _hist_stats(df: pd.DataFrame, col: str) -> dict:
-    try:
-        s    = pd.to_numeric(df[col], errors="coerce").dropna()
-        s    = s[np.isfinite(s)]
-        skew = float(s.skew())
-        return {
-            "ok": True, "chart": "histogram",
-            "col": col, "metric_label": clean_col(col),
-            "mean":   round(float(s.mean()),   3),
-            "median": round(float(s.median()), 3),
-            "std":    round(float(s.std()),    3),
-            "min":    round(float(s.min()),    3),
-            "max":    round(float(s.max()),    3),
-            "q1":     round(float(s.quantile(0.25)), 3),
-            "q3":     round(float(s.quantile(0.75)), 3),
-            "skew":   round(skew, 2),
-            "shape":  ("right-skewed" if skew > 0.5
-                       else "left-skewed" if skew < -0.5
-                       else "symmetric"),
-            "use_stat": "median" if abs(skew) > 0.5 else "mean",
-            "use_val":  round(float(s.median()) if abs(skew) > 0.5
-                              else float(s.mean()), 3),
-        }
-    except Exception as e:
-        return {"ok": False, "metric_label": clean_col(col), "error": str(e)}
-
-
-def _pie_stats(df: pd.DataFrame, x: str, y: str) -> dict:
-    try:
-        grp   = df.groupby(x)[y].mean().sort_values(ascending=False)
-        total = grp.sum()
-        return {
-            "ok": True, "chart": "pie",
-            "x_col": x, "y_col": y,
-            "metric_label":    clean_col(y),
-            "dimension_label": clean_col(x),
-            "n_segments": len(grp),
-            "top_seg":  str(grp.index[0]),
-            "top_pct":  round(grp.max() / total * 100, 1),
-            "top2_pct": round(grp.nlargest(2).sum() / total * 100, 1),
-            "shares":   {str(k): round(v / total * 100, 1) for k, v in grp.items()},
-            "balanced": bool(grp.max() / total * 100 < 40),
-        }
-    except Exception as e:
-        return {"ok": False, "error": str(e)}
-
-
-def _trend_stats(df: pd.DataFrame, col: str) -> dict:
-    try:
-        s   = pd.to_numeric(df[col], errors="coerce").dropna()
-        s   = s[np.isfinite(s)]
-        cv  = s.std() / abs(s.mean()) * 100 if s.mean() != 0 else 0
-        mid = len(s) // 2
-        f   = float(s.iloc[:mid].mean())
-        sc  = float(s.iloc[mid:].mean())
-        pct = (sc - f) / max(abs(f), 0.001) * 100
-        return {
-            "ok": True, "chart": "trend",
-            "col": col, "metric_label": clean_col(col),
-            "mean":      round(float(s.mean()), 3),
-            "min":       round(float(s.min()), 3),
-            "max":       round(float(s.max()), 3),
-            "cv":        round(cv, 1),
-            "first_half": round(f, 3),
-            "sec_half":   round(sc, 3),
-            "trend_pct":  round(pct, 1),
-            "trend_dir":  ("improved" if pct > 2
-                           else "declined" if pct < -2
-                           else "stable"),
-        }
-    except Exception as e:
-        return {"ok": False, "metric_label": clean_col(col), "error": str(e)}
-
-
-def _corr_stats(df: pd.DataFrame) -> list:
-    try:
-        num  = df.select_dtypes(include="number").columns.tolist()[:8]
-        corr = df[num].corr(method="spearman")
-        pairs = []
-        for i in range(len(num)):
-            for j in range(i + 1, len(num)):
-                a, b = num[i], num[j]
-                r    = float(corr.loc[a, b])
-                if abs(r) >= 0.15:
-                    pairs.append((a, b, r))
-        pairs.sort(key=lambda x: abs(x[2]), reverse=True)
-        return pairs
-    except Exception:
-        return []
-
-
-# ══════════════════════════════════════════════════════════
-#  RULE-BASED FALLBACKS  (guaranteed output, no LLM needed)
-# ══════════════════════════════════════════════════════════
 
 def _fb_bar(s: dict) -> str:
     if not s.get("ok"):
-        return f"Analysis of {s.get('metric_label','metric')} by group reveals performance patterns."
+        return ""
+    top, worst = _present.value(s["top"]), _present.value(s["worst"])
+    groups = "{} {} groups".format(s["n_groups"], s["dimension_label"])
+
+    # Totals mostly follow how many records a group has. Whether a group
+    # is larger or better is the first thing a reader should be told.
+    if "of_total" in s:
+        ratio = s["of_total"] / max(s["of_records"], 1e-9)
+        lead = "{} holds {:.0f}% of the total across {}, from {:.0f}% of " \
+               "the records".format(top, s["of_total"], groups,
+                                    s["of_records"])
+        if not s["beyond_chance"] or 0.9 <= ratio <= 1.1:
+            return lead + ": it leads because it has more records, not " \
+                "because each one is worth more. {}".format(
+                    "To grow the others, look at their volume first.")
+        if ratio > 1.1:
+            return lead + ", so each of its records is also worth more than " \
+                "in the other groups. Find what it does differently, and " \
+                "test it in {}.".format(worst)
+        return lead + ": it leads on volume, and each of its records is " \
+            "worth less than in the other groups. Look at its pricing and " \
+            "mix before its volume."
+
     gap = float(s["gap_pct"])
-    # Not every spread is a problem. A 6% difference between the best and
-    # worst of seven groups is what seven groups look like; calling it
-    # "requiring attention" spends the reader's attention on nothing.
-    gap_txt = "{:.0f}%".format(gap)
+    write = s.get("write", _present.num)
+    where = "{} of {} {} above the {} of {}.".format(
+        s["above_avg"], groups, _present.plural(s["above_avg"], "is", "are"),
+        str(s.get("reference", "Overall average")).lower(),
+        write(s["org_avg"]))
+    if not s.get("beyond_chance", True):
+        return where + " Groups this size differ by about this much by " \
+            "chance alone, so the order shown here may not hold in the next " \
+            "batch of data."
     if gap >= 25:
-        weight = ("{} {} spread — wide enough to be worth explaining"
-                  .format(_present.article(gap_txt), gap_txt))
-        closing = (
-            " The gap is large enough to act on: find what {} does "
-            "differently, and test it in {}.".format(
-                _present.value(s["top"]), _present.value(s["worst"])))
-    elif gap >= 10:
-        weight = "{} {} spread".format(_present.article(gap_txt),
-                                       gap_txt)
-        closing = (
-            " Worth checking whether the gap survives once group size and "
-            "mix are accounted for.")
-    else:
-        weight = "{} {} spread, which is narrow".format(
-            _present.article(gap_txt), gap_txt)
-        closing = (" No group stands out; the differences here are the "
-                   "ordinary variation between groups this size.")
-    return (
-        "{} across {} {} groups: {} is highest at {}, {} lowest at {} — {}. "
-        "{} of {} groups {} above the overall average of {}.{}".format(
-            s["metric_label"], s["n_groups"], s["dimension_label"],
-            _present.value(s["top"]), _present.num(s["top_val"]),
-            _present.value(s["worst"]), _present.num(s["worst_val"]),
-            weight, s["above_avg"], s["n_groups"],
-            _present.plural(s["above_avg"], "sits", "sit"),
-            _present.num(s["org_avg"]), closing)
-    )
+        return where + " The difference is large enough to act on: find " \
+            "what {} does differently, and test it in {}.".format(top, worst)
+    if gap >= 10:
+        return where + " The highest is {:.0f}% above the lowest. Check " \
+            "whether that survives once group size and mix are accounted " \
+            "for.".format(gap)
+    return where + " The spread is narrow, {:.0f}% from lowest to highest, " \
+        "and no group stands out.".format(gap)
+
+
+def _hist_stats(df: pd.DataFrame, col: str) -> dict:
+    shown = figures.spread(df, col)
+    if shown is None:
+        return {"ok": False, "metric_label": _present.label(col)}
+    v = shown.values
+    q1, median, q3 = (float(v.quantile(q)) for q in (0.25, 0.5, 0.75))
+    reach, far = 1.5 * (q3 - q1), far_out(v)
+    return {
+        "ok": True, "col": col, "metric_label": _present.label(col),
+        "mean": float(v.mean()), "median": median, "q1": q1, "q3": q3,
+        "min": float(v.min()), "max": float(v.max()),
+        "skew": float(v.skew()), "records": len(v),
+        "above": int((far & (v > median)).sum()),
+        "below": int((far & (v < median)).sum()),
+        "high": q3 + reach, "low": q1 - reach,
+        "write": _reader([q1, median, q3, float(v.mean())]),
+    }
 
 
 def _fb_hist(s: dict) -> str:
     if not s.get("ok"):
-        return f"Distribution of {s.get('metric_label','metric')} reveals key patterns."
-    shape = (
-        "The distribution is skewed, so the {} ({}) is the fair summary "
-        "rather than the mean.".format(s["use_stat"],
-                                       _present.num(s["use_val"]))
-        if s["shape"] != "symmetric" else
-        "The distribution is symmetric, so the mean is a reliable summary.")
-    return (
-        "{} centres on {}, ranging from {} to {}. {} A quarter of records "
-        "sit below {}, which is the group to look at first when the low "
-        "end is the one that matters.".format(
-            s["metric_label"], _present.num(s["use_val"]),
-            _present.num(s["min"]), _present.num(s["max"]), shape,
-            _present.num(s["q1"]))
-    )
+        return ""
+    write = s["write"]
+    text = "The middle half of the records lies between {} and {}. ".format(
+        write(s["q1"]), write(s["q3"]))
+    if abs(s["skew"]) > 0.5 and write(s["mean"]) != write(s["median"]):
+        side = "high" if s["mean"] > s["median"] else "low"
+        text += "A tail of {} values pulls the mean to {}, away from the " \
+                "median of {}, so the median describes a typical record " \
+                "better.".format(side, write(s["mean"]), write(s["median"]))
+    else:
+        text += "The mean ({}) and the median ({}) are close, so either " \
+                "describes a typical record.".format(write(s["mean"]),
+                                                     write(s["median"]))
+    far = max((("above", s["above"], s["high"]),
+               ("below", s["below"], s["low"])), key=lambda t: t[1])
+    if far[1]:
+        text += " {} {} {} {}, outside the usual range: check that {} " \
+                "real before averaging.".format(
+                    _present.count(far[1]),
+                    _present.plural(far[1], "record lies", "records lie"),
+                    far[0], write(far[2]),
+                    _present.plural(far[1], "it is", "they are"))
+    return text
 
 
-def _fb_pie(s: dict) -> str:
-    if not s.get("ok"):
-        return "Composition chart reveals segment distribution patterns."
-    return (
-        f"{s['metric_label']} composition across {s['n_segments']} "
-        f"{s['dimension_label']} segments: "
-        f"'{s['top_seg']}' holds {s['top_pct']}%, "
-        f"top 2 combined: {s['top2_pct']}%. "
-        f"{'Concentration risk — business is over-reliant on a dominant segment.' if not s['balanced'] else 'Well-balanced distribution — no single segment dominates.'} "
-        f"Strategic Action: "
-        f"{'Diversify activity away from the dominant segment to reduce concentration risk.' if not s['balanced'] else 'Maintain this balance and monitor quarterly for emerging concentration.'}"
-    )
+def _trend_stats(df: pd.DataFrame, col: str, dates: str) -> dict:
+    shown = figures.over_time(df, dates, col)
+    if shown is None:
+        return {"ok": False, "metric_label": _present.label(col)}
+    v = shown.values
+    first, second = shown.halves
+    return {
+        "ok": True, "col": col, "metric_label": shown.measure,
+        "grain": shown.grain, "n": len(v), "values": v,
+        "best": v.idxmax(), "best_val": float(v.max()),
+        "worst": v.idxmin(), "worst_val": float(v.min()),
+        "first_half": first, "second_half": second, "step": shown.step,
+        "moved": shown.moved, "write": _reader(v, shown.share),
+    }
 
 
 def _fb_trend(s: dict) -> str:
     if not s.get("ok"):
-        return f"Trend analysis of {s.get('metric_label','metric')} shows performance over time."
-    return (
-        f"{s['metric_label']} trend: overall average {s['mean']} "
-        f"(range {s['min']}–{s['max']}). "
-        f"Values have {s['trend_dir']} by {abs(s['trend_pct']):.1f}% "
-        f"from the first to second half of the data — "
-        f"{'a positive signal worth sustaining.' if s['trend_dir'] == 'improved' else 'a declining trend requiring immediate investigation.' if s['trend_dir'] == 'declined' else 'a consistently stable pattern.'} "
-        f"Variability across the range is {s['cv']}% "
-        f"({'high — inconsistent performance' if s['cv'] > 30 else 'moderate' if s['cv'] > 15 else 'stable'}). "
-        f"Strategic Action: "
-        f"{'Identify and address the root causes of the decline before the next review cycle.' if s['trend_dir'] == 'declined' else 'Continue current practices and monitor monthly for early warning signals.'}"
-    )
+        return ""
+    write, grain, v = s["write"], s["grain"], s["values"]
+    text = "The highest {} was {}, at {}, and the lowest {}, at {}.".format(
+        grain, s["best"], write(s["best_val"]), s["worst"],
+        write(s["worst_val"]))
+    if s["n"] < 6 or not s["step"] > 0:
+        return text
+    if s["moved"]:
+        text += " The latest, {}, stands at {}.".format(v.index[-1],
+                                                        write(v.iloc[-1]))
+    else:
+        text += " Plan on the average rather than on the latest figure, " \
+                "which is {}.".format(write(v.iloc[-1]))
+    return text + " One {} usually differs from the next by about {}, so a " \
+        "smaller change than that is not yet news.".format(
+            grain, write(s["step"]))
 
 
-def _fb_corr(pairs: list, df: pd.DataFrame) -> str:
-    if not pairs:
-        return (
-            "The correlation matrix shows no meaningful relationships between "
-            "variables (all |r| < 0.15). Each variable operates independently — "
-            "single-variable interventions are unlikely to create cross-metric spillover. "
-            "Strategic Action: Design targeted interventions per metric rather than "
-            "expecting compound effects."
-        )
-    a, b, r = pairs[0]
-    direction = "positive" if r > 0 else "negative"
-    meaning   = (f"higher {clean_col(a)} tends to occur alongside higher {clean_col(b)}"
-                 if r > 0 else
-                 f"as {clean_col(a)} increases, {clean_col(b)} tends to decrease")
-    second = ""
-    if len(pairs) > 1:
-        a2, b2, r2 = pairs[1]
-        second = (f" Second strongest: {clean_col(a2)} and {clean_col(b2)} "
-                  f"(r={r2:.2f}, r²={r2**2:.2f}).")
-    return (
-        f"The correlation matrix reveals {len(pairs)} meaningful relationships "
-        f"across the dataset. "
-        f"Strongest: {clean_col(a)} and {clean_col(b)} (r={r:.2f}, {direction}) — "
-        f"{meaning}. "
-        f"r²={r**2:.2f} means only {r**2*100:.0f}% of variance is shared — "
-        f"this is association, not causation.{second} "
-        f"Strategic Action: Test the {clean_col(a)}–{clean_col(b)} relationship "
-        f"through a controlled analysis before committing to a causal explanation."
-    )
+def _fb_corr(df: pd.DataFrame) -> str:
+    # The pairs the picture's own sentence names, the ones that hold by
+    # arithmetic included: a paragraph about "one" and "the other" that
+    # silently skipped to the next pair described cells nobody had named.
+    matrix = figures.correlated(df)
+    found = figures.pairs(matrix, least=figures.CLOSE, obvious=True)
+    if not found:
+        return "No pair reaches {} in either direction. Changing one of " \
+               "these measures is unlikely to move another with it.".format(
+                   figures.CLOSE)
+    a, b, r = found[0]
+    text = "Differences in {} account for about {:.0f}% of the differences " \
+           "in {}. ".format(_present.label(a), r * r * 100,
+                            _present.label(b))
+    telling = figures.pairs(matrix, least=figures.CLOSE)
+    if not telling:
+        return text + "One is worked out from the other, so this says how " \
+            "the file is built and not how the business behaves."
+    if telling[0] != found[0]:
+        c, d, q = telling[0]
+        text += "One is worked out from the other, so the closest link that " \
+                "says something is between {} and {} (r = {}). ".format(
+                    _present.label(c), _present.label(d),
+                    _present.signed(q, 2))
+    return text + "This says they move together, not that one causes the " \
+        "other: test it on a small group before planning around it."
 
 
 # ══════════════════════════════════════════════════════════
@@ -358,143 +304,66 @@ def _fb_corr(pairs: list, df: pd.DataFrame) -> str:
 # ══════════════════════════════════════════════════════════
 
 def _build_chart_prompt(ctype: str, stats: dict, domain: str) -> str:
-    """
-    Build chart prompt using prompt_builder if available.
-    Returns "" if prompt_builder unavailable — caller uses fallback.
-    """
-    domain_lbl = _domain_label(domain)
-    # Direct import — see _build_exec_prompt on why there is no
-    # ImportError guard here any more.
+    """The request for a worded paragraph, holding every figure it may use."""
     from app.ai.prompt_builder import (
-        BAR_CHART_PROMPT, PIE_CHART_PROMPT,
-        LINE_CHART_PROMPT, DISTRIBUTION_CHART_PROMPT,
-    )
+        BAR_CHART_PROMPT, DISTRIBUTION_CHART_PROMPT, LINE_CHART_PROMPT)
 
+    if not stats.get("ok"):
+        return ""
+    write, label = stats["write"], _domain_label(domain)
     try:
         if ctype == "bar":
-            chart_data = (
-                f"Top: '{stats['top']}' = {stats['top_val']} | "
-                f"Worst: '{stats['worst']}' = {stats['worst_val']} | "
-                f"Avg: {stats['org_avg']} | Gap: {stats['gap_pct']:.0f}% | "
-                f"Above avg: {stats['above_avg']}/{stats['n_groups']} | "
-                f"All: {stats['all_values']}"
-            )
+            facts = "Highest: '{}' = {} | Lowest: '{}' = {} | {}: {} | " \
+                    "Highest is {:.0f}% above lowest | Above average: {} of " \
+                    "{} groups | {}".format(
+                        stats["top"], write(stats["top_val"]),
+                        stats["worst"], write(stats["worst_val"]),
+                        stats["reference"], write(stats["org_avg"]),
+                        stats["gap_pct"], stats["above_avg"],
+                        stats["n_groups"],
+                        "The difference is larger than chance explains"
+                        if stats["beyond_chance"] else
+                        "The difference is within what chance alone produces: "
+                        "say so, and recommend no action on it")
+            if "of_total" in stats:
+                facts += " | '{}' holds {:.0f}% of the total and {:.0f}% of " \
+                         "the records".format(stats["top"], stats["of_total"],
+                                              stats["of_records"])
+            facts += " | All: " + ", ".join(
+                "{} = {}".format(k, write(v))
+                for k, v in stats["values"].head(15).items())
             return BAR_CHART_PROMPT.format(
-                domain=domain_lbl,
-                metric_label=stats["metric_label"],
+                domain=label, metric_label=stats["metric_label"],
                 dimension_label=stats["dimension_label"],
-                raw_metric=stats["y_col"],
-                raw_dimension=stats["x_col"],
-                chart_data=chart_data,
-            )
-        elif ctype == "pie":
-            chart_data = (
-                f"Shares: {stats['shares']} | "
-                f"Largest: '{stats['top_seg']}' at {stats['top_pct']}% | "
-                f"Top 2: {stats['top2_pct']}% | "
-                f"{'CONCENTRATED' if not stats['balanced'] else 'BALANCED'}"
-            )
-            return PIE_CHART_PROMPT.format(
-                domain=domain_lbl,
-                metric_label=stats["metric_label"],
-                dimension_label=stats["dimension_label"],
-                raw_metric=stats["y_col"],
-                raw_dimension=stats["x_col"],
-                chart_data=chart_data,
-            )
-        elif ctype == "trend":
-            chart_data = (
-                f"Mean: {stats['mean']} | Range: {stats['min']}–{stats['max']} | "
-                f"First half: {stats['first_half']} | Second half: {stats['sec_half']} | "
-                f"Change: {stats['trend_pct']:+.1f}% ({stats['trend_dir']}) | "
-                f"CV: {stats['cv']}%"
-            )
+                raw_metric=stats["y_col"], raw_dimension=stats["x_col"],
+                chart_data=facts)
+        if ctype == "trend":
+            facts = "By {} | First half average: {} | Second half average: " \
+                    "{} | Highest: {} = {} | Lowest: {} = {} | Usual change " \
+                    "from one {} to the next: {} | First: {} = {} | Last: " \
+                    "{} = {} | {}".format(
+                        stats["grain"], write(stats["first_half"]),
+                        write(stats["second_half"]), stats["best"],
+                        write(stats["best_val"]), stats["worst"],
+                        write(stats["worst_val"]), stats["grain"],
+                        write(stats["step"]), stats["values"].index[0],
+                        write(stats["values"].iloc[0]),
+                        stats["values"].index[-1],
+                        write(stats["values"].iloc[-1]),
+                        "The change between the halves is real"
+                        if stats["moved"] else
+                        "The change between the halves is within the usual "
+                        "wobble: say that there is no lasting rise or fall")
             return LINE_CHART_PROMPT.format(
-                domain=domain_lbl,
-                metric_label=stats["metric_label"],
-                raw_metric=stats.get("col", "metric"),
-                chart_data=chart_data,
-            )
-        elif ctype == "hist":
-            return DISTRIBUTION_CHART_PROMPT.format(
-                domain=domain_lbl,
-                metric_label=stats["metric_label"],
-                mean_val=stats["mean"],
-                median_val=stats["median"],
-                min_val=stats["min"],
-                max_val=stats["max"],
-            )
-    except Exception as e:
-        logger.warning(f"Prompt format error [{ctype}]: {e}")
-
-    return ""
-
-def _build_raw_summary(df: pd.DataFrame, domain: str) -> str:
-    """Rich pre-computed stats for executive prompt injection."""
-    num_cols = df.select_dtypes(include="number").columns.tolist()
-    cat_cols = text_columns(df)
-    lines    = [
-        f"Dataset: {len(df):,} rows, {len(df.columns)} columns — {domain.upper()} domain",
-        "",
-        "KEY METRICS:",
-    ]
-    for col in num_cols[:7]:
-        try:
-            s    = pd.to_numeric(df[col], errors="coerce").dropna()
-            s    = s[np.isfinite(s)]
-            skew = float(s.skew())
-            lbl  = clean_col(col)
-            use  = "Median" if abs(skew) > 0.5 else "Mean"
-            val  = round(float(s.median()) if abs(skew) > 0.5 else float(s.mean()), 3)
-            lines.append(
-                f"• {lbl}: {use}={val} | "
-                f"Range={round(float(s.min()),2)}–{round(float(s.max()),2)}"
-                + (" [SKEWED — use median]" if abs(skew) > 0.5 else "")
-            )
-        except Exception:
-            logger.debug("_build_raw_summary: suppressed exception", exc_info=True)
-            continue
-
-    lines.append("")
-    lines.append("CATEGORICAL BREAKDOWN:")
-    for col in cat_cols[:4]:
-        try:
-            vc = df[col].value_counts(normalize=True).head(5)
-            lines.append(
-                f"• {clean_col(col)}: " +
-                " | ".join([f"{k}: {v*100:.0f}%" for k, v in vc.items()])
-            )
-        except Exception:
-            logger.debug("_build_raw_summary: suppressed exception", exc_info=True)
-            continue
-
-    # HR-specific attrition
-    atr_col = next((c for c in df.columns
-                    if c.lower() in ("left","attrition","churned","exited")), None)
-    if atr_col:
-        rate   = float(df[atr_col].mean()) * 100
-        n_left = int(df[atr_col].sum())
-        lines.extend(["", "ATTRITION:",
-            f"• Rate: {rate:.1f}% ({n_left:,} left of {len(df):,})",
-            f"• Benchmark: 10–15%. Gap: {max(0,rate-15):.1f}pp above",
-        ])
-        dept_col = next((c for c in cat_cols
-                         if c.lower() in ("department","dept")), None)
-        if dept_col:
-            atr_d = df.groupby(dept_col)[atr_col].mean() * 100
-            lines.append(
-                f"• By department: "
-                + " | ".join([f"{k}: {v:.0f}%" for k,v in
-                               atr_d.sort_values(ascending=False).items()])
-            )
-        sal_col = next((c for c in cat_cols if c.lower() == "salary"), None)
-        if sal_col:
-            atr_s = df.groupby(sal_col)[atr_col].mean() * 100
-            lines.append(
-                "• By salary band: " +
-                " | ".join([f"{k}: {v:.0f}%" for k,v in atr_s.items()])
-            )
-    return "\n".join(lines)
+                domain=label, metric_label=stats["metric_label"],
+                raw_metric=stats["col"], chart_data=facts)
+        return DISTRIBUTION_CHART_PROMPT.format(
+            domain=label, metric_label=stats["metric_label"],
+            mean_val=write(stats["mean"]), median_val=write(stats["median"]),
+            min_val=write(stats["min"]), max_val=write(stats["max"]))
+    except Exception:
+        logger.warning("could not write the %s request", ctype, exc_info=True)
+        return ""
 
 
 # ══════════════════════════════════════════════════════════
@@ -527,48 +396,70 @@ def _llm_call(prompt: str, groq_api_key: str = "",
 #  MAIN PUBLIC FUNCTIONS
 # ══════════════════════════════════════════════════════════
 
-def _narrative_for_spec(df: pd.DataFrame, spec, groq_api_key: str,
-                        domain: str) -> str:
-    """Narrative for a chart whose columns are known, or "" to fall back."""
-    try:
-        metric, dimension = spec.metric, spec.dimension
-        if spec.kind == "correlation":
-            return _fb_corr(_corr_stats(df), df)
+def _worded(ctype: str, stats: dict, domain: str, groq_api_key: str,
+            df: pd.DataFrame) -> str:
+    """The model's paragraph, or "" where there is none that can be used."""
+    prompt = _build_chart_prompt(ctype, stats, domain)
+    raw = _llm_call(prompt, groq_api_key, "chart_analysis", 280)
+    if not raw:
+        return ""
+    text = _clean_output(raw)
+    if len(text) <= 50 or _is_hallucinated(text, df):
+        return ""
+    # It was asked to use the figures it was given. "Up 340%" beside a
+    # chart that shows nothing of the kind is the one mistake a reader
+    # cannot forgive, and asking is not a check.
+    invented = {n for n in _figures_in(text)
+                if n not in _figures_in(prompt)}
+    if invented:
+        logger.warning("chart paragraph states figures it was not given %s: "
+                       "using the engine's wording", sorted(invented)[:4])
+        return ""
+    return text
 
-        if spec.kind == "hist" and metric in df.columns:
-            stats = _hist_stats(df, metric)
-            raw = _llm_call(_build_chart_prompt("hist", stats, domain),
-                            groq_api_key, "chart_analysis", 280)
-            if raw:
-                cleaned = _clean_output(raw)
-                if not _is_hallucinated(cleaned, df) and len(cleaned) > 50:
-                    return cleaned
-            return _fb_hist(stats)
 
-        if spec.kind == "trend" and metric in df.columns:
-            stats = _trend_stats(df, metric)
-            raw = _llm_call(_build_chart_prompt("trend", stats, domain),
-                            groq_api_key, "chart_analysis", 280)
-            if raw:
-                cleaned = _clean_output(raw)
-                if not _is_hallucinated(cleaned, df) and len(cleaned) > 50:
-                    return cleaned
-            return _fb_trend(stats)
+def _figures_in(text: str) -> set:
+    """Numbers as values, so "1,200" and "1200.0" are the same one. Counting
+    words up to ten are how prose is written, not figures."""
+    found = set()
+    for n in _numbers_in(text):
+        try:
+            value = float(n.replace(",", ""))
+        except ValueError:
+            continue
+        if not (value.is_integer() and value <= 10):
+            found.add(round(value, 6))
+    return found
 
-        if spec.kind == "bar" and metric in df.columns and \
-                dimension in df.columns:
-            stats = _bar_stats(df, dimension, metric)
-            raw = _llm_call(_build_chart_prompt("bar", stats, domain),
-                            groq_api_key, "chart_analysis", 280)
-            if raw:
-                cleaned = _clean_output(raw)
-                if not _is_hallucinated(cleaned, df) and len(cleaned) > 50:
-                    return cleaned
-            return _fb_bar(stats)
-    except Exception:
-        logger.warning("spec-driven narrative failed for %r", spec,
-                       exc_info=True)
-    return ""
+
+def _spec_from_title(df: pd.DataFrame, title: str):
+    """Which columns a chart was drawn from, for a caller that kept only its
+    title. Compared without spaces or punctuation: "JobRole" is not part of
+    "Job Role by Department", and falling through to the first text column
+    captioned a chart of seven job roles with three departments."""
+    from app.engines.charts import ChartSpec
+
+    def flat(text) -> str:
+        return re.sub(r"[^a-z0-9]", "", str(text).lower())
+
+    said = flat(title)
+    if "correlation" in said:
+        return ChartSpec("correlation", None, None)
+    numeric = df.select_dtypes(include="number").columns
+    names = sorted((c for c in numeric if flat(c) and flat(c) in said),
+                   key=lambda c: -len(flat(c)))
+    if not names:
+        return None
+    if "overtime" in said and " over time" in title.lower() or "trend" in said:
+        dates = df.select_dtypes(include=["datetime", "datetimetz"]).columns
+        return ChartSpec("trend", names[0], dates[0]) if len(dates) else None
+    after = flat(title.lower().split(" by ", 1)[1]) \
+        if " by " in title.lower() else ""
+    by = sorted((c for c in text_columns(df) if flat(c) and flat(c) in after),
+                key=lambda c: -len(flat(c)))
+    if by:
+        return ChartSpec("bar", names[0], by[0])
+    return ChartSpec("hist", names[0], None)
 
 
 def generate_chart_narrative(
@@ -578,131 +469,30 @@ def generate_chart_narrative(
     domain:       str = "general",
     spec=None,
 ) -> str:
-    """
-    Generate chart narrative — GUARANTEED non-empty output.
-    Flow: compute stats → try LLM with domain prompt → validate → fallback.
-    Never throws — all exceptions handled internally.
-    """
+    """The paragraph that goes with a chart, or "" when there is nothing to
+    say about it. Never raises: a report without one paragraph is a report,
+    and one that failed because of it is not."""
     try:
-        title = chart_title.lower()
-        num   = df.select_dtypes(include="number").columns.tolist()
-        cat   = text_columns(df)
-
-        # When the caller says which columns the chart was drawn from,
-        # believe it. Recovering them from the title is what captioned a
-        # chart of seven job roles with a paragraph about three
-        # departments: "JobRole" is not a substring of "job role".
-        if spec is not None and spec.kind:
-            resolved = _narrative_for_spec(df, spec, groq_api_key, domain)
-            if resolved:
-                return resolved
-
-        # ── Correlation ───────────────────────────────────
-        if "correlation" in title or "heatmap" in title:
-            pairs = _corr_stats(df)
-            return _fb_corr(pairs, df)   # always rule-based for correlation
-
-        # ── Histogram / Distribution ──────────────────────
-        elif "distribution" in title or "histogram" in title:
-            col = next((c for c in num if c.lower() in title),
-                       num[0] if num else None)
-            if not col:
-                return f"Distribution analysis of {title}."
-            s       = _hist_stats(df, col)
-            prompt  = _build_chart_prompt("hist", s, domain)
-            raw     = _llm_call(prompt, groq_api_key, "chart_analysis", 280)
-            if raw:
-                cleaned = _clean_output(raw)
-                if not _is_hallucinated(cleaned, df) and len(cleaned) > 50:
-                    return cleaned
-            return _fb_hist(s)
-
-        # ── Pie / Share ───────────────────────────────────
-        elif "pie" in title or "share" in title:
-            parts = title.split(" by ")
-            x = next((c for c in cat
-                       if c.lower() in (parts[1] if len(parts) > 1 else "")),
-                      cat[0] if cat else None)
-            y = next((c for c in num if c.lower() in parts[0]),
-                      num[0] if num else None)
-            if not x or not y:
-                return "Pie chart composition analysis."
-            s       = _pie_stats(df, x, y)
-            prompt  = _build_chart_prompt("pie", s, domain)
-            raw     = _llm_call(prompt, groq_api_key, "chart_analysis", 280)
-            if raw:
-                cleaned = _clean_output(raw)
-                if not _is_hallucinated(cleaned, df) and len(cleaned) > 50:
-                    return cleaned
-            return _fb_pie(s)
-
-        # ── Trend / Line ──────────────────────────────────
-        elif "trend" in title or "line" in title:
-            col = next((c for c in num
-                         if c.lower().replace("_","") in
-                         title.replace("_","").replace(" ","")),
-                        num[0] if num else None)
-            if not col:
-                return "Trend analysis chart."
-            s       = _trend_stats(df, col)
-            prompt  = _build_chart_prompt("trend", s, domain)
-            raw     = _llm_call(prompt, groq_api_key, "chart_analysis", 280)
-            if raw:
-                cleaned = _clean_output(raw)
-                if not _is_hallucinated(cleaned, df) and len(cleaned) > 50:
-                    return cleaned
-            return _fb_trend(s)
-
-        # ── Bar (X by Y) ──────────────────────────────────
-        elif " by " in title:
-            parts = title.replace("avg ","").replace("total ","").split(" by ")
-            y = next((c for c in num
-                       if c.lower().replace("_","") in parts[0].replace(" ","")),
-                      num[0] if num else None)
-            x = next((c for c in cat
-                       if c.lower() in (parts[1] if len(parts) > 1 else "")),
-                      cat[0] if cat else None)
-            if not y or not x:
-                return "Bar chart analysis."
-            s       = _bar_stats(df, x, y)
-            prompt  = _build_chart_prompt("bar", s, domain)
-            raw     = _llm_call(prompt, groq_api_key, "chart_analysis", 280)
-            if raw:
-                cleaned = _clean_output(raw)
-                if not _is_hallucinated(cleaned, df) and len(cleaned) > 50:
-                    return cleaned
-            return _fb_bar(s)
-
-        # ── Generic ───────────────────────────────────────
+        spec = spec or _spec_from_title(df, chart_title)
+        if spec is None:
+            return ""
+        if spec.kind == "correlation":
+            return _fb_corr(df)
+        if spec.kind == "bar":
+            stats, own = _bar_stats(df, spec.dimension, spec.metric), _fb_bar
+        elif spec.kind == "trend":
+            stats = _trend_stats(df, spec.metric, spec.dimension)
+            own = _fb_trend
         else:
-            if cat and num:
-                s = _bar_stats(df, cat[0], num[0])
-                return _fb_bar(s)
-            elif num:
-                s = _hist_stats(df, num[0])
-                return _fb_hist(s)
-            else:
-                return "Chart analysis from dataset."
-
-    except Exception as e:
-        logger.error(f"generate_chart_narrative failed for '{chart_title}': {e}")
-        # Last resort — never return generic text
-        try:
-            num = df.select_dtypes(include="number").columns.tolist()
-            cat = text_columns(df)
-            if cat and num:
-                s = _bar_stats(df, cat[0], num[0])
-                return _fb_bar(s)
-            elif num:
-                s = _hist_stats(df, num[0])
-                return _fb_hist(s)
-        except Exception:
-            logger.debug("generate_chart_narrative: suppressed exception", exc_info=True)
-        return (f"Analysis of {chart_title}: "
-                f"dataset contains {len(df):,} records across "
-                f"{len(df.columns)} variables.")
-
-
+            stats, own = _hist_stats(df, spec.metric), _fb_hist
+        if not stats.get("ok"):
+            return ""
+        return _worded(spec.kind, stats, domain, groq_api_key, df) \
+            or own(stats)
+    except Exception:
+        logger.warning("no paragraph for the chart %r", chart_title,
+                       exc_info=True)
+        return ""
 
 
 # ══════════════════════════════════════════════════════════

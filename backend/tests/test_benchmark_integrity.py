@@ -176,16 +176,16 @@ def finance_df():
 def test_an_hr_report_shows_hr_ranges_only(hr_df):
     text = _pdf_text(hr_df, "hr")
     assert "Performance Against Published Ranges" in text
-    assert "attrition_rate" in text
-    for foreign in ("gross_margin", "opex_ratio", "cart_abandonment",
-                    "on_time_delivery"):
+    assert "Attrition Rate" in text
+    for foreign in ("Gross Margin", "Opex Ratio", "Cart Abandonment",
+                    "On Time Delivery"):
         assert foreign not in text, foreign
 
 
 def test_a_finance_report_shows_finance_ranges_only(finance_df):
     text = _pdf_text(finance_df, "finance")
-    assert "gross_margin" in text
-    for foreign in ("attrition", "satisfaction_score", "SHRM", "Gallup"):
+    assert "Gross Margin" in text
+    for foreign in ("Attrition", "Satisfaction Score", "SHRM", "Gallup"):
         assert foreign not in text, foreign
 
 

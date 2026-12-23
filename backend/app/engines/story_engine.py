@@ -28,6 +28,8 @@ from app.engines.domains.registry import (
     run_insights,
     spec_for,
 )
+from app.engines.insight_guard import guard_insights
+from app.engines.present import label as _L, plural, signed, words_in
 
 logger = logging.getLogger(__name__)
 
@@ -93,12 +95,8 @@ def _first_step(action: str) -> str:
     one imperative per line, with the rest of the procedure staying on
     the finding it belongs to.
     """
-    text = " ".join(str(action or "").split())
-    if not text:
-        return ""
-    match = re.match(r"1\.\s*(.+?)(?:\s+2\.|$)", text)
-    step = (match.group(1) if match else text).strip(" .;")
-    return step
+    from app.engines.present import first_step
+    return " ".join(first_step(action).split()).strip(" .;")
 
 
 def _plan_from(engine_actions: List[str], insights: List) -> List[str]:
@@ -169,14 +167,20 @@ def _is_tautological_pair(a: str, b: str) -> bool:
     other (years~years), prices move together (price~mrp). Leading a report
     with 'JobLevel and MonthlyIncome correlate' reads as AI padding.
     """
-    a, b = a.lower(), b.lower()
     tenure = ("year", "tenure", "month", "duration", "since", "age", "experience")
     level  = ("level", "grade", "band", "seniority", "rank")
     pay    = ("income", "salary", "pay", "wage", "compensation", "rate", "ctc")
     price  = ("price", "mrp", "cost", "amount", "value", "revenue")
+    # Long enough to be nothing else inside a longer word: "unitprice".
+    inside = {"tenure", "duration", "experience", "seniority", "income",
+              "salary", "compensation", "price", "amount", "revenue"}
 
-    def has(s, kws):
-        return any(k in s for k in kws)
+    def has(name, kws):
+        # Whole words: "age" is in "percentage" and "month" in "monthly
+        # income", and a real relationship was dropped as an obvious one.
+        words = words_in(name)
+        return any(k in words or k + "s" in words
+                   or (k in inside and k in name.lower()) for k in kws)
 
     # Both tenure/duration-like
     if has(a, tenure) and has(b, tenure):
@@ -188,6 +192,7 @@ def _is_tautological_pair(a: str, b: str) -> bool:
     if has(a, price) and has(b, price):
         return True
     # Both are counts of the same thing
+    a, b = a.lower(), b.lower()
     if ("count" in a and "count" in b) or ("total" in a and "total" in b):
         return True
     return False
@@ -210,9 +215,46 @@ def _first_meaningful_corr(corrs: List[Dict]) -> Optional[Dict]:
                          "almost certainly a duplicated column",
                          c.get("col_a"), c.get("col_b"), float(r))
             continue
-        if c.get("strength") == "strong" and not _is_tautological_pair(c["col_a"], c["col_b"]):
+        if r is not None and abs(float(r)) >= 0.7 and \
+                not c.get("arithmetic") and \
+                not _is_tautological_pair(c["col_a"], c["col_b"]):
             return c
     return None
+
+
+# The domain engines use a longer ladder than critical, warning, info and
+# positive. One missing from here sorts last: a "high" finding would go
+# below an "info" one and off the end of the list.
+_URGENCY = {"critical": 0, "high": 1, "warning": 2, "medium": 2,
+            "info": 3, "low": 3, "positive": 4}
+_ABOUT_THE_FILE = ("correlation", "data_quality", "quality")
+
+
+def by_urgency(insights: List) -> List:
+    return sorted(insights, key=lambda i: _URGENCY.get(
+        str(getattr(i, "severity", "")).lower(), 99))
+
+
+def urgent_ones(insights: List) -> List:
+    """What cannot wait. The cover counted "high" findings with the critical
+    ones and the page behind it did not, under two different names."""
+    return [i for i in insights or []
+            if str(getattr(i, "severity", "")).lower() in ("critical", "high")]
+
+
+def lead_finding(insights: List):
+    """The finding to open with, or None: what cannot wait, whatever it is
+    about, and after that the business before the file it is kept in.
+
+    The cover asked for the first on the list and the summary behind it
+    looked for its own, so one said that revenue had risen by 30% and the
+    other that revenue and budget move together.
+    """
+    ranked = by_urgency(list(insights or []))
+    urgent = urgent_ones(ranked)
+    business = [i for i in ranked
+                if getattr(i, "category", "") not in _ABOUT_THE_FILE]
+    return next(iter(urgent or business or ranked), None)
 
 
 def _build_narrative_summary(
@@ -238,7 +280,8 @@ def _build_narrative_summary(
         cohort_note = ""
         if attrition.top_drivers:
             d = attrition.top_drivers[0]
-            cohort_note = f", concentrated among {d.get('label', 'a specific cohort')}"
+            if d.get("label"):
+                cohort_note = f", concentrated among {d['label']}"
         headline = (
             f"The {attrition.rate:.1f}% attrition rate ({attrition.n_left:,} of "
             f"{attrition.n_total:,} employees){cohort_note} is the dominant signal "
@@ -253,27 +296,30 @@ def _build_narrative_summary(
                 f"issue{'s' if n_crit > 1 else ''} total."
             )
 
-    # A real business finding (even 'warning' severity) leads over a correlation.
+    # A real business finding leads over a correlation, a rise in revenue as
+    # much as a fall in it.
     if headline is None:
-        top_business = next(
-            (i for i in deduped
-             if i.severity in ("high", "warning")
-             and i.category not in ("correlation", "data_quality")),
-            None,
-        )
+        lead = lead_finding(deduped)
+        if lead is not None and lead.category in _ABOUT_THE_FILE:
+            lead = None
         if attrition is not None and attrition.rate > 0:
             headline = (
                 f"Attrition stands at {attrition.rate:.1f}% ({attrition.n_left:,} of "
                 f"{attrition.n_total:,}), the headline signal in this dataset; "
                 f"the sections below break it down by segment and driver."
             )
-        elif top_business is not None:
+        elif lead is not None and lead.severity in ("high", "warning"):
+            n_warn -= lead.severity == "warning"
             headline = (
-                f"{top_business.problem} This is the most material finding in the "
-                f"dataset and is detailed, with evidence, in the sections below."
+                f"{_stop(lead.problem)} This is the most material "
+                f"finding in the dataset and is detailed, with evidence, in "
+                f"the sections below."
             )
+        elif lead is not None:
+            headline = _stop(lead.problem)
 
     # Only fall back to a correlation if it is NOT a mechanical tautology.
+    link_told = False
     if headline is None:
         mc = _first_meaningful_corr(corrs)
         if mc is not None:
@@ -285,11 +331,14 @@ def _build_narrative_summary(
             # sentence first, the statistic in brackets after it.
             move = ("move up and down together" if mc["direction"] == "positive"
                     else "move in opposite directions")
+            link_told = True
             headline = (
-                f"'{mc['col_a']}' and '{mc['col_b']}' {move} closely: knowing "
+                f"{_L(mc['col_a'])} and {_L(mc['col_b'])} {move} "
+                f"closely: knowing "
                 f"one tells you most of what you would know about the other "
                 f"({mc['r']**2*100:.0f}% of their variation is shared, "
-                f"Spearman r={mc['r']:+.2f}). It is the strongest relationship "
+                f"{mc.get('method', 'Spearman')} r = {signed(mc['r'], 2)}). It is the "
+                f"strongest relationship "
                 f"in this data that is not simply one column restating "
                 f"another. It does not show that either one causes the other."
             )
@@ -301,16 +350,14 @@ def _build_narrative_summary(
             f"any downstream analysis or modelling."
         )
     if headline is None:
-        # Only claim a domain when detection is confident. Printing
-        # "HR domain (detection confidence: 7%)" in a client PDF both
-        # mislabels the data and advertises the uncertainty.
-        domain_phrase = (
-            f"in the {domain.upper()} domain " if confidence >= 0.4 else ""
-        )
+        # What kind of data it was taken for is on the cover; here it
+        # printed "in the REALESTATE domain".
+        looked = (f"{n_rows:,} {plural(n_rows, 'record')} and "
+                  f"{len(df.columns)} {plural(len(df.columns), 'column')}")
         headline = (
-            f"Analysis of {n_rows:,} records across {len(df.columns)} variables "
-            f"{domain_phrase}did not surface a single dominant risk — findings "
-            f"below are of comparable priority."
+            f"No single risk dominates these {looked}: the findings below "
+            f"are of similar weight." if deduped else
+            f"Nothing in these {looked} was strong enough to act on."
         )
 
     # ── SUPPORTING sentences — connect to headline, don't repeat it ────────
@@ -325,9 +372,9 @@ def _build_narrative_summary(
 
     if n_warn > 0:
         support.append(
-            f"{n_warn} additional warning{'s' if n_warn > 1 else ''} "
-            f"{'requires' if n_warn == 1 else 'require'} review but "
-            f"{'is' if n_warn == 1 else 'are'} not urgent."
+            f"{'One' if n_warn == 1 else n_warn} other "
+            f"{plural(n_warn, 'finding needs', 'findings need')} "
+            f"review but {plural(n_warn, 'is', 'are')} not urgent."
         )
 
     if miss > 0 and miss <= 15:
@@ -335,7 +382,7 @@ def _build_narrative_summary(
     elif miss == 0:
         support.append("Data is fully complete with no missing values.")
 
-    if "Spearman r=" not in (headline or ""):
+    if not link_told:
         # First correlation that is real (not NaN from a constant column) and
         # not a mechanical tautology — otherwise the summary prints
         # "'Age' vs 'EmployeeCount' (r=+nan)" which looks broken.
@@ -349,22 +396,22 @@ def _build_narrative_summary(
             (c for c in corrs
              if c.get("r") is not None and not math.isnan(c["r"])
              and abs(float(c["r"])) < 0.99
+             # "Notable" and "could be chance" cannot both be said of it.
+             and c.get("significant", True)
+             and not c.get("arithmetic")
              and not _is_tautological_pair(c["col_a"], c["col_b"])),
             None,
         )
-        if top is not None and abs(top["r"]) >= 0.25:
+        if top is not None and abs(top["r"]) >= 0.3:
             support.append(
-                f"Notable relationship: '{top['col_a']}' vs '{top['col_b']}' "
-                f"(r={top['r']:+.2f}, {top['strength']})."
+                f"{_L(top['col_a'])} and {_L(top['col_b'])} "
+                f"{'move together' if top['r'] > 0 else 'move in opposite directions'} "
+                f"(r = {signed(top['r'], 2)}, {top['strength']})."
             )
 
-    n_actions = len(raw.get("actions", []))
-    if n_actions:
-        support.append(
-            f"{n_actions} recommendation{'s' if n_actions > 1 else ''} "
-            f"{'follows' if n_actions == 1 else 'follow'} below."
-        )
-
+    # How many recommendations follow is not said here: these are the
+    # engine's, before the ones that repeat each other or rest on a
+    # finding held back are taken out, and the count did not match the plan.
     return headline + (" " + " ".join(support) if support else "")
 
 
@@ -448,20 +495,16 @@ def generate_story(df: pd.DataFrame) -> StoryReport:
             uniq.append(item)
         raw[key] = uniq
 
-    insights = raw.get("insights",[])
-    # The domain engines emit a richer severity ladder than this module
-    # originally knew about ("high"/"medium"/"low"). Any severity missing
-    # from this map sorts to 99 — i.e. HIGH-severity insights would have
-    # been pushed below "info" ones and dropped off the top-6 list.
-    sev_order = {"critical":0,"high":1,"warning":2,"medium":2,
-                 "info":3,"low":3,"positive":4}
-    insights  = sorted(insights, key=lambda x: sev_order.get(x.severity,99))
+    insights = by_urgency(raw.get("insights", []))
 
     # Deduplicate
     seen, deduped = set(), []
     for ins in insights:
-        if ins.title not in seen:
-            seen.add(ins.title)
+        # "Highest returns: …" and "Highest returned: …", with the same
+        # figures, are one finding under two names for one column.
+        mark = re.sub(r"(?<=[a-z]{4})(?:ed|s)\b", "", str(ins.title).lower())
+        if mark not in seen:
+            seen.add(mark)
             deduped.append(ins)
 
     # "critical" for headline/critical_issues purposes includes the
@@ -511,11 +554,12 @@ def generate_story(df: pd.DataFrame) -> StoryReport:
     # old template ("This N-row X dataset analysis identified N critical
     # issue(s) and N risk(s)…") said nothing a reader couldn't see from the
     # section headings, and reads as filler at the top of a paid report.
-    n_crit = len(critical)
     try:
         exec_s = _build_narrative_summary(
             df=df, domain=domain, confidence=confidence,
-            deduped=deduped, corrs=corrs, attrition=attrition, raw=raw)
+            # Not one the report itself is going to hold back.
+            deduped=guard_insights(deduped).kept, corrs=corrs,
+            attrition=attrition, raw=raw)
     except Exception:
         logger.warning("narrative summary failed — falling back to a factual "
                        "summary line", exc_info=True)

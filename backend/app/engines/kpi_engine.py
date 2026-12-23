@@ -184,7 +184,7 @@ def _fallback_kpis(df: pd.DataFrame, limit: int) -> List[KpiCard]:
         from app.engines.chart_exporter import _agg_for_metric, _rank_measures
         numeric = df.select_dtypes(include="number").columns.tolist()
         for col in _rank_measures(df, numeric)[:limit]:
-            agg, is_score = _agg_for_metric(col)
+            agg, is_score = _agg_for_metric(col, df[col])
             series = pd.to_numeric(df[col], errors="coerce").dropna()
             if series.empty:
                 continue

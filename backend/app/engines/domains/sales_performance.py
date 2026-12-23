@@ -31,6 +31,8 @@ import pandas as pd
 from scipy import stats as scipy_stats
 
 from app.engines.domains.base import build_insight, is_id_column
+from app.engines.present import signed
+from app.engines.statistics import format_p
 from app.services.dtypes import is_text_dtype
 from app.services.stat_guards import bh_adjust
 
@@ -255,8 +257,9 @@ def cycle_by_outcome(df: pd.DataFrame, insights: List, findings: List,
 
         findings.append(
             "Won deals close in a median {:.0f} days against {:.0f} for lost deals "
-            "(n={:,} won, {:,} lost; Mann-Whitney p={:.3g}, rank-biserial "
-            "{:+.2f}).".format(med_won, med_lost, len(won), len(lost), p, rbc))
+            "({:,} won, {:,} lost; Mann-Whitney test, {}, rank-biserial "
+            "{}).".format(med_won, med_lost, len(won), len(lost),
+                          format_p(p), signed(rbc, 2)))
 
         # Significance without an effect worth acting on is noise dressed up.
         if p >= 0.05 or abs(rbc) < 0.15:
@@ -281,10 +284,11 @@ def cycle_by_outcome(df: pd.DataFrame, insights: List, findings: List,
             "Longer cycles on won deals normally indicate larger or more complex "
             "purchases rather than a process problem. Deal size would settle it and "
             "is not tested here.",
-            evidence="Mann-Whitney U={:.0f}, p={:.3g}, rank-biserial {:+.2f} over "
+            evidence="Mann-Whitney U={:.0f}, {}, rank-biserial {} over "
                      "{:,} won and {:,} lost deals. Medians {:.0f} vs {:.0f} days; "
                      "means {:.0f} vs {:.0f}.".format(
-                         u, p, rbc, len(won), len(lost), med_won, med_lost,
+                         u, format_p(p), signed(rbc, 2), len(won), len(lost),
+                         med_won, med_lost,
                          float(won.mean()), float(lost.mean())),
             action="1. Set a stall threshold at the won-deal 75th percentile "
                    "({:.0f} days)  2. Review anything past it for qualification  "

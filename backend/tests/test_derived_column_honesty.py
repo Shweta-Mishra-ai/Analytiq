@@ -386,7 +386,7 @@ def test_a_symmetric_driver_pair_is_reported_once():
         "quantity": qty,
         "region":   rng.choice(list("ABCD"), n),
     })
-    lines = [k for k in run_bi(df).key_insights if k.startswith("What separates")]
+    lines = [k for k in run_bi(df).key_insights if "differ most from" in k]
     assert len(lines) == 1, lines
 
 
@@ -471,6 +471,17 @@ def test_a_sum_containing_the_target_is_recognised():
     df = pd.DataFrame({"base": base.round(2), "tax": tax.round(2),
                        "total": (base + tax).round(2)})
     assert is_composed_of(df, "total", "base") is True
+
+
+def test_a_product_less_a_discount_is_still_that_product(composed):
+    """Revenue net of a discount follows quantity x price at r = 0.98, and
+    the report explained small orders by their small revenue."""
+    rng = np.random.default_rng(11)
+    df = composed.copy()
+    df["revenue"] = (df["revenue"] * rng.uniform(0.7, 1.0, len(df))).round(2)
+    assert is_composed_of(df, "revenue", "quantity") is True
+    assert is_composed_of(df, "quantity", "revenue") is False
+    assert is_composed_of(df, "promo_spend", "quantity") is False
 
 
 def test_an_unrelated_column_is_not_composed(composed):

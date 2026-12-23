@@ -9,7 +9,7 @@ import pandas as pd
 
 logger = logging.getLogger(__name__)
 
-from app.engines.domains.base import is_id_column
+from app.engines.domains.base import is_clock, is_id_column
 
 
 from app.services.dtypes import text_columns
@@ -33,7 +33,7 @@ from app.engines.bi.insights import _generate_key_insights
 # where low is worse — not for an age, a headcount or a postcode.
 _PERFORMANCE_TOKENS = {
     "revenue", "sales", "profit", "margin", "income", "salary", "pay",
-    "value", "spend", "cost", "price", "amount", "units", "volume",
+    "value", "amount", "units", "volume",
     "quantity", "orders", "conversion", "rate", "score", "rating",
     "satisfaction", "engagement", "performance", "productivity",
     "efficiency", "utilisation", "utilization", "throughput", "output",
@@ -41,11 +41,15 @@ _PERFORMANCE_TOKENS = {
     "quality", "yield", "uptime", "accuracy",
 }
 
-# Facts about a row rather than a result it produced.
-_DEMOGRAPHIC_TOKENS = {
+# Facts about a row rather than a result it produced, and what somebody
+# sets or would rather have less of: "low Unit Price" is a cheap product
+# and "low Cost" is good news, not underperformance.
+_NOT_A_RESULT_TOKENS = {
     "age", "gender", "sex", "birth", "dob", "tenure", "years", "year",
     "month", "day", "date", "distance", "count", "number", "id", "code",
     "zip", "postcode", "level", "band", "grade",
+    "price", "cost", "costs", "spend", "expense", "expenses", "budget",
+    "discount", "tax", "fee", "fees",
 }
 
 
@@ -56,7 +60,7 @@ def _is_performance_metric(col) -> bool:
     tokens = {t for t in _re.split(r"[^a-z0-9]+", spaced) if t}
     if tokens & _PERFORMANCE_TOKENS:
         return True
-    return not (tokens & _DEMOGRAPHIC_TOKENS)
+    return not (tokens & _NOT_A_RESULT_TOKENS)
 
 
 # How many distinct numeric columns the analyses below can consume.
@@ -76,7 +80,8 @@ def run_bi(df: pd.DataFrame, max_rows: int = 50_000) -> BIReport:
     # low EmployeeNumber: 368 low performers (25.0%)", which analyses a
     # row number as underperformance, and listed it as an insight.
     all_numeric = df.select_dtypes(include="number").columns.tolist()
-    num_cols = [c for c in all_numeric if not is_id_column(c, df[c])]
+    num_cols = [c for c in all_numeric
+                if not is_id_column(c, df[c]) and not is_clock(c)]
     if len(num_cols) < len(all_numeric):
         logger.info("BI: excluded identifier column(s) %s",
                     ", ".join(c for c in all_numeric if c not in num_cols))
@@ -112,8 +117,9 @@ def run_bi(df: pd.DataFrame, max_rows: int = 50_000) -> BIReport:
 
     report = BIReport()
 
-    # 1. Benchmarks — top 4 numeric cols
-    for col in num_cols[:4]:
+    # 1. Benchmarks — top 4 numeric cols. The best tenth of a column of
+    #    yes and no is "yes", which is not a level anybody can aim for.
+    for col in [c for c in num_cols if df[c].nunique(dropna=True) > 2][:4]:
         try:
             report.benchmarks.append(analyze_benchmark(df, col))
         except Exception:

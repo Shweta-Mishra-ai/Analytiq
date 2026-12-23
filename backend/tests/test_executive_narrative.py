@@ -208,21 +208,22 @@ def test_cover_carries_no_running_header_or_page_number(finance_df):
 
 def test_contents_lists_only_sections_actually_present(finance_df):
     pages = _pdf_pages_text(_build(finance_df))
-    toc = pages[1]
-    body = "\n".join(pages[2:])
+    # The report goes on under its contents, so an entry is there twice:
+    # once in the list and once over its section.
+    text = "\n".join(pages[1:])
     for entry in ("Data Health Overview", "Executive Summary",
                   "Descriptive Statistics", "Recommended Actions"):
-        assert entry in toc, f"'{entry}' missing from contents"
-        assert entry in body, f"contents lists '{entry}' but no such section exists"
+        assert entry in pages[1], f"'{entry}' missing from contents"
+        assert text.count(entry) >= 2, \
+            f"contents lists '{entry}' but no such section exists"
 
 
-def test_section_numbers_match_the_contents_order(finance_df):
-    """The heading number is derived from the contents list, so the two
-    can't drift apart."""
-    pages = _pdf_pages_text(_build(finance_df))
-    body = "\n".join(pages[2:])
-    assert "01" in body and "Data Health Overview" in body
-    assert "02" in body and "Executive Summary" in body
+def test_the_sections_come_in_the_order_the_contents_gives(finance_df):
+    text = "\n".join(_pdf_pages_text(_build(finance_df))[1:])
+    last = [text.rindex(name) for name in (
+        "Data Health Overview", "Descriptive Statistics",
+        "Recommended Actions", "How This Was Measured")]
+    assert last == sorted(last)
 
 
 def test_agency_name_brands_the_cover(finance_df):

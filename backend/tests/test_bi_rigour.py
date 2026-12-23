@@ -106,12 +106,26 @@ class TestWording:
         """A "healthiest" segment scoring 50 and a "needs most attention"
         scoring 48 is a ranking artefact, not a finding."""
         report = run_bi(workforce)
-        health = [i for i in report.key_insights if "health" in i.lower()]
-        for line in health:
-            if "healthiest" in line.lower():
+        for line in report.key_insights:
+            if "health" in line.lower():
                 assert "spread" in line
-            else:
-                assert "none stands out" in line
+
+    def test_segments_that_are_level_are_not_something_that_stands_out(self):
+        """"Three things stand out" counted a line that said none did."""
+        rng = np.random.default_rng(8)
+        n = 1200
+        report = run_bi(pd.DataFrame({
+            "region": rng.choice(["North", "South", "East", "West"], n),
+            "revenue": rng.gamma(4, 200, n),
+        }))
+        assert report.key_insights == []
+        assert "no Region does clearly better" in report.executive_brief
+        assert "stand out" not in report.executive_brief
+
+    def test_a_price_or_a_cost_is_not_something_that_underperforms(self):
+        for col in ("unit_price", "Cost", "marketing_spend", "Budget",
+                    "discount_pct"):
+            assert not _is_performance_metric(col), col
 
 
 # ══════════════════════════════════════════════════════════

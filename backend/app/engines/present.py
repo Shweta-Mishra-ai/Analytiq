@@ -13,6 +13,8 @@ Everything user-facing goes through here.
 """
 from __future__ import annotations
 
+import copy
+import functools
 import logging
 import math
 import re
@@ -82,6 +84,82 @@ def label(name: Any) -> str:
     return " ".join(words)
 
 
+def words_in(name: Any) -> list:
+    """The words a column's name is made of, in lower case."""
+    return [w.lower() for w in re.findall(
+        r"[A-Z]?[a-z]+|[A-Z]+(?![a-z])", str(name))]
+
+
+@functools.lru_cache(maxsize=32)
+def _spellings(columns: tuple):
+    """How to find these column names in a text, and what to call each."""
+    known = {c: label(c) or c for c in columns}
+
+    def any_of(names):
+        return "|".join(re.escape(c) for c in sorted(names, key=len,
+                                                     reverse=True))
+
+    coded = [c for c, said in known.items()
+             if said != c and re.search(r"[a-z0-9][A-Z]|\w_\w", c)]
+    return (known,
+            re.compile(r"(?<![\w'\u2019])['\"\u2018\u201c`]({})"
+                       r"['\"\u2019\u201d`](?!\w)".format(any_of(known)))
+            if known else None,
+            re.compile(r"(?<![\w.])({})(?!\w)".format(any_of(coded)))
+            if coded else None)
+
+
+def labelled(text: Any, columns) -> str:
+    """`text` with the file's column names written as a person would.
+
+    The engines name columns the way the file does, so a finding read
+    "Attrition runs at 34.3% in JobSatisfaction '1'". A name in quotes is
+    a name whatever it looks like; one without them is changed only where
+    it cannot be an ordinary word, or "the returned items" would become
+    "the Returned items".
+    """
+    text = str(text or "")
+    known, quoted, coded = _spellings(tuple(str(c) for c in columns
+                                            if str(c).strip()))
+    for pattern in (quoted, coded):
+        if pattern is not None:
+            text = pattern.sub(lambda m: known[m.group(1)], text)
+    return text
+
+
+# What a finding, a verdict or an analysis says, as against the names and
+# figures it holds: those are looked up in the file by their own spelling.
+_SAID = ("title", "problem", "cause", "evidence", "action", "impact",
+         "interpretation", "cost_estimate", "opportunity", "detail",
+         "reason", "issue", "consequence", "fix", "summary",
+         "recommendations", "key_insights", "executive_brief",
+         "obligations", "lineage", "high_risk_profile", "description",
+         # and what holds more of the same
+         "verdict", "leakage", "blockers", "warnings", "cohorts", "segments",
+         "root_causes", "pareto", "top_drivers", "drivers")
+
+
+def in_words(thing: Any, columns) -> Any:
+    """A text, or anything made of texts, with every one `labelled`.
+    What was passed in is left as it was."""
+    if thing is None or isinstance(thing, (bool, int, float)):
+        return thing
+    if isinstance(thing, str):
+        return labelled(thing, columns)
+    if isinstance(thing, (list, tuple)):
+        return [in_words(t, columns) for t in thing]
+    if isinstance(thing, dict):
+        return {k: in_words(v, columns) if k in _SAID else v
+                for k, v in thing.items()}
+    if not hasattr(thing, "__dict__"):
+        return thing
+    said = copy.copy(thing)
+    for name in _SAID:
+        if name in vars(said):
+            setattr(said, name, in_words(getattr(said, name), columns))
+    return said
+
+
 def value(val: Any) -> str:
     """A data value as it appears to the person who entered it.
 
@@ -104,8 +182,14 @@ def value(val: Any) -> str:
         if stripped.lower() in ("true", "false"):
             return "Yes" if stripped.lower() == "true" else "No"
         return stripped
-    if isinstance(val, (int, float)):
-        return num(val)
+    # Here a number is a name: job level 2, store 1041, the year 2024. A
+    # column with one gap in it is read as decimals, and the report spoke
+    # of "Job Level 2.00" and of the year "2,024".
+    if isinstance(val, (int, float, np.integer, np.floating)):
+        x = float(val)
+        if not math.isfinite(x):
+            return "—"
+        return f"{x:.6f}".rstrip("0").rstrip(".")
     return str(val)
 
 
@@ -150,6 +234,26 @@ def num(val: Any, unit: str = "", decimals: int | None = None) -> str:
     if body.startswith("-0") and float(body.replace(",", "")) == 0:
         body = body[1:]                 # no "-0"
     return f"{body}{unit}"
+
+
+def signed(val: Any, decimals: int = 1, unit: str = "", write=None) -> str:
+    """A difference, written with its sign, by `write` where the figures
+    beside it were.
+
+    One that rounds to nothing has no direction: "-0.0 pp" was printed as
+    one. The minus is the character of that name, as wide as the plus
+    above it in a column.
+    """
+    try:
+        x = float(val)
+    except (TypeError, ValueError):
+        return "—"
+    if not math.isfinite(x):
+        return "—"
+    body = write(abs(x)) if write else f"{abs(x):,.{decimals}f}"
+    if not re.search("[1-9]", body):
+        return body + unit
+    return ("+" if x > 0 else "\u2212") + body + unit
 
 
 def count(val: Any) -> str:
@@ -293,3 +397,102 @@ def quality_score(value) -> str:
     rounded = round(number, 1)
     return "{:.0f}".format(rounded) if rounded == int(rounded) \
         else "{:.1f}".format(rounded)
+
+
+# ── Text a model wrote, or an engine numbered ─────────────
+_MD_RULE = re.compile(r"^[\s|:*_=-]{3,}$")
+_MD_LEAD = re.compile(r"^(?:#{1,6}\s+|>\s?|(?:[-*+\u2022]|\d{1,2}[.)])\s+)+")
+_MD_LINK = re.compile(r"!?\[([^\]]*)\]\([^)\s]*\)")
+_MD_STRONG = re.compile(r"\*\*|__|`+")
+_MD_SOFT = re.compile(r"(?<![\w*])([*_])(?=\S)(.+?)(?<=\S)\1(?![\w*])")
+
+
+def plain(text: Any) -> list:
+    """What a model wrote, as paragraphs of prose.
+
+    Asked for a paragraph, a model very often returns headings, bullets, a
+    small table and some asterisks, and a page or a slide prints all of
+    them as they were typed. The words are kept; what was only there to be
+    rendered goes.
+    """
+    paragraphs, current, headings = [], [], []
+
+    def close():
+        if current:
+            paragraphs.append(" ".join(current))
+            current.clear()
+
+    for raw in printable(text or "").replace("\u2028", "\n").split("\n"):
+        line = raw.strip()
+        if not line or _MD_RULE.match(line):
+            if "|" in line and current:
+                current.pop()               # the names of the columns
+            close()
+            continue
+        heading = line.startswith("#")
+        item = bool(_MD_LEAD.match(line)) or line.startswith("|")
+        if line.startswith("|"):
+            cells = [c.strip() for c in line.strip("|").split("|")]
+            line = ": ".join(part for part in (
+                cells[0], ", ".join(c for c in cells[1:] if c)) if part)
+        line = _MD_LEAD.sub("", line)
+        line = _MD_LINK.sub(r"\1", line)
+        line = _MD_SOFT.sub(r"\2", _MD_STRONG.sub("", line)).strip()
+        if not line:
+            continue
+        if heading:
+            close()
+            headings.append(line)
+        else:
+            current.append(sentence(line) if item else line)
+    close()
+    return paragraphs or headings
+
+
+_STEP = re.compile(r"(?:(?<=^)|(?<=[.\s]))(?=\d{1,2}\.\s+[A-Z])")
+
+
+def steps(action: Any) -> list:
+    """An engine's numbered instructions, one to an entry and without
+    their numbers, or the whole text if it is not a numbered list."""
+    text = str(action or "").strip()
+    if not text:
+        return []
+    parts = [p.strip() for p in _STEP.split(text) if p.strip()]
+    return [re.sub(r"^\d{1,2}\.\s+", "", p) for p in parts]
+
+
+def first_step(action: Any) -> str:
+    """The first of them, without its number.
+
+    It was cut at the first "2." in the text, so "cut the 2.5% that
+    leaves" ended at "cut the", and its leading ones were taken off along
+    with the "1.", so "11 stores" became " stores".
+    """
+    return (steps(action) or [""])[0]
+
+
+def gist(text: Any, limit: int) -> str:
+    """As much of a text as fits, ending where a thought does.
+
+    Cut at the last word that fitted, a table of first actions said
+    "Compare the settings of the two teams with the…". What stands before
+    a dash or a semicolon says something by itself.
+    """
+    said = " ".join(str(text or "").split())
+    if len(said) <= limit:
+        return said
+    ends = [m.start() for m in re.finditer(
+        r"(?:(?<=[.!?])\s| \u2014 | \u2013 |; |: )", said[:limit + 1])]
+    kept = [e for e in ends if e >= limit * 0.4]
+    if kept:
+        return said[:kept[-1]].rstrip(" .;:")
+    return truncate(said, limit)
+
+
+_SENTENCE = re.compile(r"(?<=[.!?])\s+(?=[\"\u201c\u2018'(]?[A-Z0-9])")
+
+
+def opening(text: Any, sentences: int = 2) -> str:
+    """The first sentences of a longer text, whole."""
+    return " ".join(_SENTENCE.split(" ".join(plain(text)))[:sentences]).strip()

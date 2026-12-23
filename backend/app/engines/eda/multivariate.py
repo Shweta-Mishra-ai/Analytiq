@@ -17,6 +17,7 @@ logger = logging.getLogger(__name__)
 from typing import List, Tuple
 
 from app.engines.plain_language import trend_plain, vif_plain
+from app.engines.statistics import format_p
 from app.engines.eda.results import MulticollinearityResult, TimeSeriesResult
 from app.services.dtypes import MONTH_END
 
@@ -147,11 +148,12 @@ def analyze_time_series(
             result.trend = "Downward trend"
 
         stat_note = (
-            "Stationary (ADF p={:.4f}) — mean and variance are stable over time.".format(
-                result.adf_p)
+            "Stationary (ADF test, {}) — mean and variance are stable over time.".format(
+                format_p(result.adf_p))
             if result.is_stationary
-            else "Non-stationary (ADF p={:.4f}) — trend or seasonality present. "
-                 "Differencing required before ARIMA modeling.".format(result.adf_p)
+            else "Non-stationary (ADF test, {}) — trend or seasonality present. "
+                 "Differencing required before ARIMA modeling.".format(
+                     format_p(result.adf_p))
         )
 
         result.interpretation = "{} | {}".format(result.trend, stat_note)

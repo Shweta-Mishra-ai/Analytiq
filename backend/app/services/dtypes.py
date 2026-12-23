@@ -75,6 +75,45 @@ def categorical_columns(df) -> list:
     return [c for c in df.columns if is_categorical_like(df[c])]
 
 
+_YES_NO = ({"yes", "no"}, {"y", "n"}, {"true", "false"})
+
+
+def is_yes_no(series) -> bool:
+    """A column of yes and no, in words, as True and False or as 1 and 0.
+
+    Its average is the share of records that said yes, which is how a
+    reader should be told it.
+    """
+    try:
+        if pd.api.types.is_bool_dtype(series):
+            return True
+        found = series.dropna().unique().tolist()
+        if len(found) != 2:
+            return False
+        if is_text_dtype(series):
+            return {str(v).strip().lower() for v in found} in _YES_NO
+        return set(found) <= {0, 1}
+    except Exception:
+        logger.debug("is_yes_no: could not read a column", exc_info=True)
+        return False
+
+
+def fields_by_kind(df) -> dict:
+    """The columns of a frame by what they hold, each of them once.
+
+    The reports counted numbers and text separately and left out what is
+    neither: "9 numeric, 3 text" under "14 columns".
+    """
+    kinds = {"numeric": [], "text": [], "yes or no": [], "date": []}
+    for col in df.columns:
+        series = df[col]
+        kinds["yes or no" if is_yes_no(series)
+              else "date" if pd.api.types.is_datetime64_any_dtype(series)
+              else "numeric" if pd.api.types.is_numeric_dtype(series)
+              else "text"].append(col)
+    return kinds
+
+
 def month_end_rule() -> str:
     """The resample alias for month-end, valid on this pandas version.
 

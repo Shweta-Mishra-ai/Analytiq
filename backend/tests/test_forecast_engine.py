@@ -122,14 +122,43 @@ def test_an_irregular_event_log_becomes_a_regular_series():
     assert s.index.is_monotonic_increasing
 
 
-def test_the_grain_is_chosen_from_the_gap_between_observations():
-    """A year of daily data and a decade of monthly data have similar row
-    counts and want completely different treatment."""
-    daily = pd.DataFrame({
-        "d": pd.date_range("2024-01-01", periods=400, freq="D"),
-        "v": np.linspace(1, 100, 400)})
-    s = build_series(daily, "d", "v")
-    assert s.attrs["freq"] == "D"
+def _daily(days, start="2024-01-01", each=1):
+    return pd.DataFrame({
+        "d": np.repeat(pd.date_range(start, periods=days, freq="D"), each),
+        "v": np.linspace(1, 100, days * each)})
+
+
+@pytest.mark.parametrize("days,grain", [
+    (400, "month"), (120, "week"), (40, "day")])
+def test_a_file_is_projected_by_the_period_a_business_plans_in(days, grain):
+    """It went by the gap between records, so any file with a sale a day
+    was projected three days ahead, two years of history or not."""
+    assert build_series(_daily(days), "d", "v").attrs["grain"] == grain
+    assert build_series(_daily(days, each=7), "d", "v"
+                        ).attrs["grain"] == grain
+
+
+def test_a_month_the_file_ends_in_is_not_a_collapse():
+    """Thirteen whole months and twelve days of a fourteenth."""
+    frame = _daily(400, start="2023-12-10")          # ends 12 January 2025
+    frame["v"] = 10.0
+    s = build_series(frame, "d", "v")
+    assert s.attrs["left_out"] == ["Dec 2023", "Jan 2025"]
+    assert s.min() >= 280, "part of a month was read as a whole one"
+
+
+def test_one_figure_a_month_is_a_whole_month_each():
+    s = build_series(_monthly(np.arange(1.0, 25.0)), "month", "revenue")
+    assert s.attrs["left_out"] == [] and len(s) == 24
+
+
+def test_a_projection_of_sales_does_not_go_below_nothing():
+    r = np.random.default_rng(1)
+    shrinking = np.linspace(90, 6, 30) + r.normal(0, 1.5, 30)
+    result = run_forecast(_monthly(shrinking), horizon=6)
+    assert result.usable
+    assert min(p.lower for p in result.points) == 0
+    assert all(p.lower <= p.value <= p.upper for p in result.points)
 
 
 def test_measures_are_ranked_before_one_is_projected():
@@ -182,6 +211,7 @@ def test_the_report_carries_the_outlook(trending):
                 "prepared_by": "", "source_table": "src"})
     text = "\n".join((p.extract_text() or "")
                      for p in PdfReader(io.BytesIO(pdf)).pages)
+    text = " ".join(text.split())
     assert "Outlook" in text
     assert "BEATS NAIVE BY" in text
     assert "Plan against the range" in text

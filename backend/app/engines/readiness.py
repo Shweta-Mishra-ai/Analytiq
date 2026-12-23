@@ -34,6 +34,7 @@ from typing import List
 import pandas as pd
 
 from app.engines.domains.base import is_id_column
+from app.engines.present import join_and, plural
 from app.services.dtypes import is_text_dtype, text_columns
 
 logger = logging.getLogger(__name__)
@@ -47,6 +48,12 @@ DATE_TEXT_SHARE = 0.80
 # observed ones.
 HEAVY_MISSING_PCT = 40.0
 MIN_ROWS_FOR_ANALYSIS = 30
+# An identifier that is this close to one value per row was meant to have
+# exactly one.
+NEARLY_A_KEY = 0.90
+# What an issue is about when it is not about one column.
+WHOLE_FILE = "Whole file"
+ALL_COLUMNS = "All columns"
 
 
 @dataclass
@@ -81,66 +88,17 @@ class ReadinessReport:
 #  Personal data
 # ══════════════════════════════════════════════════════════
 
-_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[a-z]{2,}$", re.I)
-# Deliberately strict. A looser pattern matched "2024-01-01": a date
-# stored as text is digits, dashes and the right length, and flagging
-# every date column as a phone number would bury the disclosure that
-# matters under noise nobody reads.
-_PHONE_RE = re.compile(r"^\+?\d[\d\s()-]{7,17}$")
-_DATEISH_RE = re.compile(r"^\d{4}-\d{2}-\d{2}|^\d{1,2}[/-]\d{1,2}[/-]\d{2,4}")
-
-
-def _looks_like_phone(sample: pd.Series) -> bool:
-    """Phone numbers as they are actually written.
-
-    Bare digit runs are deliberately not enough. "2024000012" is a
-    ten-digit order number and a plausible phone number, and there is
-    nothing in the value to separate them — so detection requires the
-    formatting real contact data carries (+, spaces, dashes, parens).
-    A phone column stored as bare digits is caught by its header
-    instead, which is where that information actually lives.
-    """
-    candidates = sample[~sample.str.match(_DATEISH_RE, na=False)]
-    if candidates.empty:
-        return False
-    matches = candidates.str.match(_PHONE_RE, na=False)
-    # 8-15 digits is the international range for a subscriber number.
-    digits = candidates.str.count(r"\d")
-    formatted = candidates.str.contains(r"[+\s()-]", regex=True, na=False)
-    plausible = matches & digits.between(8, 15) & formatted
-    return float(plausible.mean()) > 0.5
-_PII_NAME_HINTS = ("email", "e_mail", "mail", "phone", "mobile", "contact",
-                   "address", "postcode", "zip", "passport", "aadhaar",
-                   "aadhar", "ssn", "national_id", "nino", "pan_number",
-                   "dob", "date_of_birth", "first_name", "last_name",
-                   "full_name", "customer_name", "employee_name")
-
-
 def find_personal_data(df: pd.DataFrame) -> List[str]:
-    """Columns that look like they identify a person.
+    """Columns that say who somebody is, by name or by what is in them.
 
-    Named by content where possible, not only by header — an "identifier"
-    column full of email addresses is personal data whatever it is
-    called. This drives a disclosure, not a block: it is the client's
-    data and their decision, but a report that leaves the building with
-    3,000 email addresses in an appendix is the kind of thing that ends
-    an engagement.
+    Classified by the engine that writes the governance page, so that the
+    two cannot disagree in one report. This drives a disclosure, not a
+    block: it is the client's data and their decision, but a report that
+    leaves the building with 3,000 email addresses in an appendix is the
+    kind of thing that ends an engagement.
     """
-    found: List[str] = []
-    for col in df.columns:
-        name = re.sub(r"[^a-z0-9]+", "_", str(col).lower())
-        if any(h in name for h in _PII_NAME_HINTS):
-            found.append(str(col))
-            continue
-        if not is_text_dtype(df[col]):
-            continue
-        sample = df[col].dropna().astype(str).head(200)
-        if sample.empty:
-            continue
-        if (float(sample.str.match(_EMAIL_RE, na=False).mean()) > 0.5
-                or _looks_like_phone(sample)):
-            found.append(str(col))
-    return found
+    from app.engines.governance import says_who
+    return says_who(df)
 
 
 # ══════════════════════════════════════════════════════════
@@ -227,8 +185,9 @@ def _check_duplicates(df: pd.DataFrame, issues: List[ReadinessIssue]) -> None:
     exact = int(df.duplicated().sum())
     if exact:
         issues.append(ReadinessIssue(
-            column="(all columns)",
-            issue=f"{exact:,} duplicate rows ({exact / max(len(df), 1) * 100:.1f}%)",
+            column=ALL_COLUMNS,
+            issue="{:,} duplicate {} ({:.1f}%)".format(
+                exact, plural(exact, "row"), exact / max(len(df), 1) * 100),
             consequence=(
                 "Every count, sum and average is inflated by the repeated "
                 "rows, and a segment that happens to be duplicated looks "
@@ -236,36 +195,65 @@ def _check_duplicates(df: pd.DataFrame, issues: List[ReadinessIssue]) -> None:
             fix="Remove exact duplicates (auto-clean does this).",
             blocking=True))
 
+    for col, repeats in _broken_keys(df):
+        issues.append(ReadinessIssue(
+            column=str(col),
+            issue="identifier repeats for {:,} {}".format(
+                repeats, plural(repeats, "row")),
+            consequence=(
+                "One entity appears more than once, so it is counted "
+                "more than once in every total. Exact-duplicate "
+                "removal does not catch this because the other "
+                "columns differ."),
+            fix=("Confirm whether these are genuine repeat events or "
+                 "an unresolved join, and aggregate to one row per "
+                 "entity if they are not."),
+            blocking=True))
+
+
+def _broken_keys(df: pd.DataFrame) -> list:
+    """The identifiers that should have named each row once and do not.
+
+    A customer has many orders, so a customer's number repeating in a list
+    of orders is what the list is for. Every file of sales was told it was
+    "not ready to analyse" on account of it.
+    """
+    shares, repeats = {}, {}
     for col in df.columns:
         try:
             if not is_id_column(col, df[col]):
                 continue
-            non_null = df[col].dropna()
-            if len(non_null) < 10:
+            known = df[col].dropna()
+            if len(known) < 10:
                 continue
-            repeats = int(non_null.duplicated().sum())
-            if repeats:
-                issues.append(ReadinessIssue(
-                    column=str(col),
-                    issue=f"identifier repeats for {repeats:,} row(s)",
-                    consequence=(
-                        "One entity appears more than once, so it is counted "
-                        "more than once in every total. Exact-duplicate "
-                        "removal does not catch this because the other "
-                        "columns differ."),
-                    fix=("Confirm whether these are genuine repeat events or "
-                         "an unresolved join, and aggregate to one row per "
-                         "entity if they are not."),
-                    blocking=True))
+            repeats[col] = int(known.duplicated().sum())
+            shares[col] = 1 - repeats[col] / len(known)
         except Exception:
             logger.debug("duplicate-key check failed for %s", col, exc_info=True)
+    if not shares or max(shares.values()) == 1:
+        # The rows have a name of their own. What repeats refers to
+        # something else: a customer, a shop, a manager.
+        return []
+    broken = [col for col, share in shares.items() if share >= NEARLY_A_KEY]
+    if not broken and not _has_dates(df):
+        # Without a date the rows are not events, and the same customer
+        # listed twice is a customer counted twice.
+        broken = [col for col, share in shares.items() if share >= 0.5]
+    return [(col, repeats[col]) for col in broken]
+
+
+def _has_dates(df: pd.DataFrame) -> bool:
+    return any(pd.api.types.is_datetime64_any_dtype(df[c])
+               or (is_text_dtype(df[c])
+                   and _date_share(df[c]) >= DATE_TEXT_SHARE)
+               for c in df.columns)
 
 
 def _check_shape(df: pd.DataFrame, issues: List[ReadinessIssue]) -> None:
     if len(df) < MIN_ROWS_FOR_ANALYSIS:
         issues.append(ReadinessIssue(
-            column="(dataset)",
-            issue=f"only {len(df)} rows",
+            column=WHOLE_FILE,
+            issue="only {} {}".format(len(df), plural(len(df), "row")),
             consequence=(
                 f"Below about {MIN_ROWS_FOR_ANALYSIS} rows, a difference "
                 "between groups cannot be distinguished from chance, so any "
@@ -282,18 +270,20 @@ def _check_shape(df: pd.DataFrame, issues: List[ReadinessIssue]) -> None:
     if constant:
         issues.append(ReadinessIssue(
             column=", ".join(constant[:6]),
-            issue=f"{len(constant)} column(s) hold a single value",
+            issue=("holds a single value" if len(constant) == 1 else
+                   f"{len(constant)} columns that hold a single value"),
             consequence=(
-                "They cannot explain any difference and will appear in "
-                "tables as though they might."),
-            fix="Drop them, or confirm the extract was filtered as intended.",
+                "A value that never changes cannot explain any difference, "
+                "and it will appear in tables as though it might."),
+            fix=("Drop {}, or confirm the extract was filtered as "
+                 "intended.".format("it" if len(constant) == 1 else "them")),
             blocking=False))
 
     numeric = df.select_dtypes(include="number").columns
     measures = [c for c in numeric if not is_id_column(c, df[c])]
     if not measures:
         issues.append(ReadinessIssue(
-            column="(dataset)",
+            column=WHOLE_FILE,
             issue="no measurable quantity",
             consequence=(
                 "There is nothing to average, trend or compare — only "
@@ -333,7 +323,7 @@ def assess_readiness(df: pd.DataFrame) -> ReadinessReport:
     if df.empty:
         report.ready = False
         report.issues.append(ReadinessIssue(
-            column="(dataset)", issue="no rows",
+            column=WHOLE_FILE, issue="no rows",
             consequence="There is nothing to analyse.",
             fix="Upload a file with data in it.", blocking=True))
         report.summary = "This dataset is empty."
@@ -364,21 +354,30 @@ def _summarise(report: ReadinessReport) -> str:
             "This dataset is ready to analyse: {:,} rows across {} columns, "
             "{:.1f}% of cells populated.".format(
                 report.rows, report.columns, report.observed_pct))
-        if report.advisories:
-            base += (" {} point(s) are worth tidying but do not affect the "
-                     "validity of the analysis.".format(len(report.advisories)))
+        tidying = len(report.advisories)
+        if tidying:
+            base += (" {} {} worth tidying but {} not affect the validity "
+                     "of the analysis.".format(
+                         tidying, plural(tidying, "point is", "points are"),
+                         plural(tidying, "does", "do")))
     else:
         first = report.blockers[0]
+        where = {WHOLE_FILE: "the whole file",
+                 ALL_COLUMNS: "all columns"}.get(
+                     first.column, "'{}'".format(first.column))
         base = (
-            "This dataset is not ready to analyse. {} issue(s) would make the "
-            "output wrong rather than merely untidy — starting with '{}': {}"
-            .format(n_block, first.column, first.issue))
-    if report.personal_data_columns:
-        base += (" It contains personal data in {}: {}. Confirm the client "
-                 "has agreed to it being processed and remove it from "
-                 "anything shared.".format(
-                     "{} column(s)".format(len(report.personal_data_columns)),
-                     ", ".join(report.personal_data_columns[:5])))
+            "This dataset is not ready to analyse. {} {} would make the "
+            "output wrong rather than merely untidy. {} {}: {}.".format(
+                n_block, plural(n_block, "issue"),
+                "It is in" if n_block == 1 else "The first is in", where,
+                first.issue))
+    personal = report.personal_data_columns
+    if personal:
+        base += (" It contains personal data in {} {}: {}. Confirm the "
+                 "client has agreed to it being processed and remove it "
+                 "from anything shared.".format(
+                     len(personal), plural(len(personal), "column"),
+                     join_and(personal, limit=5)))
     return base
 
 
