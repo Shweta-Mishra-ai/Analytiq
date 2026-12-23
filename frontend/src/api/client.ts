@@ -196,6 +196,9 @@ export interface DatasetMeta {
   rows: number
   cols: number
   warnings: string[]
+  /** Date columns nothing in the file settles, and the part being read as
+   *  the first. */
+  date_order?: Record<string, 'day' | 'month'>
   /** When it is deleted by itself, in seconds. 0 is never. */
   removed_at?: number
 }

@@ -273,6 +273,24 @@ describe('warnings about the data', () => {
   })
 })
 
+describe('dates that could be read either way', () => {
+  it('lets the owner say it is the other one', async () => {
+    vi.spyOn(client, 'apiUpload').mockResolvedValue({
+      meta: meta({ date_order: { order_date: 'day' } }),
+      preview,
+    })
+    const post = vi.spyOn(client, 'apiPost').mockResolvedValue({
+      meta: meta({ date_order: { order_date: 'month' } }),
+      preview,
+    })
+    render(<UploadPage />)
+    await userEvent.upload(inputFor('.csv'), csv())
+    await userEvent.click(await screen.findByRole('button', { name: 'They are month first' }))
+    expect(post).toHaveBeenCalledWith('/api/datasets/ds1/dates', { order: 'month' })
+    expect(await screen.findByText(/order_date are read month first/)).toBeInTheDocument()
+  })
+})
+
 describe('recent datasets', () => {
   it('lists earlier uploads so work can be resumed', async () => {
     stubGet([meta({ dataset_id: 'ds9', filename: 'sales_2024.csv' })])

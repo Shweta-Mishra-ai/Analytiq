@@ -227,7 +227,7 @@ def _revenue_by_period(df, period_col, rev_col):
     if len(series) <= PERIOD_ROLLUP_AT:
         return series, ""
 
-    as_dates = pd.to_datetime(series.index, errors="coerce")
+    as_dates = pd.DatetimeIndex(periods.as_dates(series.index))
     if as_dates.isna().mean() > 0.2:
         # Not dates — a long list of labels. Nothing to roll up to, so
         # the caller's row cap is the only defence.

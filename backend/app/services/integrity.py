@@ -69,6 +69,7 @@ EVENTS = {
     "clean",           # the cleaning pipeline rewrote the active frame
     "transform",       # any other change to the active frame
     "reset",           # active frame restored to the raw upload
+    "dates",           # the owner said which part of a date is the day
     "report",          # a report/deck was built from this dataset
     "export",          # data or a chart left the app
     "delete",          # the dataset was removed

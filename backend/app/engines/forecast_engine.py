@@ -346,7 +346,7 @@ def _looks_like_a_date_column(series, name) -> bool:
             as_float = raw.astype(float)
             if (as_float % 1 == 0).all() and as_float.abs().max() < 10_000:
                 return False
-        parsed = pd.to_datetime(raw, errors="coerce")
+        parsed = periods.as_dates(raw)
         if parsed.notna().mean() <= 0.8:
             return False
         # Real dates spread over time; nanosecond-epoch junk collapses

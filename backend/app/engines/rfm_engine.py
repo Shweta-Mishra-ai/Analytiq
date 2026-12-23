@@ -16,7 +16,6 @@ framework coupling).
 from __future__ import annotations
 
 import logging
-import warnings
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
@@ -25,6 +24,7 @@ import pandas as pd
 
 logger = logging.getLogger(__name__)
 
+from app.engines.dates import as_dates, is_date_like
 from app.engines.domains.base import is_id_column
 
 
@@ -163,12 +163,9 @@ def detect_rfm_columns(df: pd.DataFrame) -> Optional[RFMColumns]:
             cl = c.lower()
             if any(k in cl for k in keywords):
                 if must_be_dtype == "datetime" and not pd.api.types.is_datetime64_any_dtype(df[c]):
-                    # Try to parse it — failure here is expected and common
-                    # (column matched a date keyword but isn't actually a
-                    # parseable date, e.g. a "date_created_by" text column)
-                    try:
-                        pd.to_datetime(df[c], errors="raise")
-                    except Exception:
+                    # Expected and common: a "date_created_by" column
+                    # holds a name.
+                    if not is_date_like(df[c], c):
                         logger.debug("Column '%s' matched date keyword but failed to parse as datetime", c)
                         continue
                 return c
@@ -249,7 +246,7 @@ def run_rfm(
     work = df[cols_to_load].copy()
 
     # Parse dates
-    work[columns.date_col] = pd.to_datetime(work[columns.date_col], errors="coerce")
+    work[columns.date_col] = as_dates(work[columns.date_col])
     n_bad_dates = int(work[columns.date_col].isna().sum())
     if n_bad_dates > 0:
         warnings_list.append(
@@ -423,18 +420,8 @@ def rfm_candidates(df: pd.DataFrame) -> Dict[str, List[Dict]]:
         if pd.api.types.is_datetime64_any_dtype(series):
             dates.append({"column": col, "note": "already a date"})
         elif not pd.api.types.is_numeric_dtype(series):
-            # pandas warns when it has to fall back to dateutil per value,
-            # which it does for every ordinary text column here. The
-            # failure is the answer, not a problem worth printing.
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore")
-                try:
-                    parsed = pd.to_datetime(non_null.head(200), errors="raise")
-                    if parsed.notna().all():
-                        dates.append({"column": col,
-                                      "note": "reads as a date"})
-                except Exception:
-                    logger.debug("%r does not parse as a date", col)
+            if is_date_like(series, col):
+                dates.append({"column": col, "note": "reads as a date"})
 
         # Repeats are what make a customer column a customer column — but
         # so does being an identifier rather than a measurement. `profit`

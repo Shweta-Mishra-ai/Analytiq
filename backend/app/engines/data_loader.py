@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from typing import Optional, List
 
 from app.config import config
+from app.engines import dates
 from app.services.dtypes import text_columns
 
 logger = logging.getLogger(__name__)
@@ -524,6 +525,15 @@ def _smart_dtype_inference(df: pd.DataFrame,
 
     protected = set(df.attrs.get("_leading_zero_cols", []))
 
+    # Dates first: 25.03.2024 is made of digits and dots, and must not be
+    # taken for a formatted number.
+    try:
+        assumed = dates.convert(df, warnings)
+        if assumed:
+            df.attrs["dates_assumed"] = assumed
+    except Exception:
+        logger.warning("could not read the dates of a file", exc_info=True)
+
     for col in text_columns(df):
         col_lower = col.lower()
 
@@ -567,16 +577,6 @@ def _smart_dtype_inference(df: pd.DataFrame,
             logger.debug("currency/percent coercion failed for '%s'", col,
                          exc_info=True)
 
-        # Try datetime (only for date-named columns)
-        date_keywords = ["date", "time", "created", "updated", "timestamp"]
-        if any(kw in col_lower for kw in date_keywords):
-            try:
-                converted = pd.to_datetime(df[col], errors="coerce")
-                success_rate = converted.notna().sum() / max(len(df), 1)
-                if success_rate > 0.70:
-                    df[col] = converted.where(converted.notna(), df[col])
-            except Exception:
-                logger.debug("_smart_dtype_inference: suppressed exception", exc_info=True)
 
     if coerced_cols and warnings is not None:
         warnings.append(

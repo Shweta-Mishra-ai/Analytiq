@@ -27,12 +27,12 @@ Deliberately not a cleaner. It reports; `data_cleaner` fixes.
 from __future__ import annotations
 
 import logging
-import re
 from dataclasses import dataclass, field
 from typing import List
 
 import pandas as pd
 
+from app.engines.dates import as_dates
 from app.engines.domains.base import is_id_column
 from app.engines.present import join_and, plural
 from app.services.dtypes import is_text_dtype, text_columns
@@ -125,11 +125,7 @@ def _date_share(s: pd.Series) -> float:
     # "date stored as text" finding.
     if sample.str.fullmatch(r"\d+").mean() > 0.5:
         return 0.0
-    try:
-        parsed = pd.to_datetime(sample, errors="coerce", format="mixed")
-    except (ValueError, TypeError):
-        return 0.0
-    return float(parsed.notna().mean())
+    return float(as_dates(sample).notna().mean())
 
 
 def _check_types(df: pd.DataFrame, issues: List[ReadinessIssue]) -> None:

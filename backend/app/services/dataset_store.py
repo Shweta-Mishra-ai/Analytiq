@@ -41,6 +41,7 @@ from typing import Any, Dict, Optional
 import pandas as pd
 
 from app.config import config
+from app.engines.dates import assumed_of, can_turn, turn_round
 from app.services import integrity
 from app.services.frame_io import read_frame, write_frame
 
@@ -58,6 +59,11 @@ class DatasetMeta:
     owner: str = ""
     sheet_names: list = field(default_factory=list)
     warnings: list = field(default_factory=list)
+    # Columns whose dates could be read either way round, with the order
+    # they are being read in now.
+    date_order: dict = field(default_factory=dict)
+    # Those of them the owner has had turned from the way they were read.
+    dates_turned: list = field(default_factory=list)
 
 
 def _cache_key(base_dir: str) -> bytes:
@@ -212,7 +218,8 @@ class DatasetStore:
                sheet_names: Optional[list] = None,
                warnings: Optional[list] = None,
                source_bytes: int = 0,
-               source_sha256: str = "") -> DatasetMeta:
+               source_sha256: str = "",
+               date_order: Optional[dict] = None) -> DatasetMeta:
         ds_id = uuid.uuid4().hex[:12]
         meta = DatasetMeta(
             dataset_id=ds_id,
@@ -224,6 +231,7 @@ class DatasetStore:
             owner=owner,
             sheet_names=sheet_names or [],
             warnings=list(warnings or []),
+            date_order=dict(date_order or {}),
         )
         with self._lock:
             os.makedirs(self._dir(owner, ds_id), exist_ok=True)
@@ -423,9 +431,41 @@ class DatasetStore:
         raw = self.get_raw_df(owner, ds_id)
         if raw is None:
             return None
-        self.update_active(owner, ds_id, raw.copy(), event="reset",
+        restored = raw.copy()
+        meta = self.get_meta(owner, ds_id)
+        # How a date is read was corrected, not cleaned: going back to the
+        # upload must not bring the wrong months back.
+        for col in (meta.dates_turned if meta else []):
+            if col in restored:
+                restored[col] = turn_round(restored[col])
+        self.update_active(owner, ds_id, restored, event="reset",
                            detail={"restored_to": "the original upload"})
-        return raw
+        return restored
+
+    def turn_dates(self, owner: str, ds_id: str, order: str
+                   ) -> Optional[DatasetMeta]:
+        """Read the dates nothing in the file settles in this order."""
+        with self._lock:
+            meta, df = self.get_meta(owner, ds_id), self.get_df(owner, ds_id)
+            if meta is None or df is None:
+                return None
+            cols = [c for c, now in meta.date_order.items()
+                    if now != order and c in df and can_turn(df[c])]
+            if not cols:
+                return meta
+            df = df.copy()
+            for col in cols:
+                df[col] = turn_round(df[col])
+                meta.warnings = [w for w in meta.warnings
+                                 if not w.startswith(assumed_of(col))]
+                meta.date_order[col] = order
+                meta.dates_turned = sorted(set(meta.dates_turned) ^ {col})
+            self._write_meta(owner, ds_id, meta)
+            if self._mkey(owner, ds_id) in self._mem:
+                self._mem[self._mkey(owner, ds_id)]["meta"] = meta
+            self.update_active(owner, ds_id, df, event="dates",
+                               detail={"columns": cols, "read": order + " first"})
+        return self.get_meta(owner, ds_id)
 
     def record_event(self, owner: str, ds_id: str, event: str,
                      detail: Optional[dict] = None) -> None:

@@ -8,6 +8,7 @@ from __future__ import annotations
 import io
 import logging
 import os
+from typing import Literal
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
 from pydantic import BaseModel
@@ -18,6 +19,7 @@ from app.engines.data_cleaner import (DIALECTS, CleaningPolicy,
                                       table_name_from_filename)
 from app.engines.data_loader import load_file
 from app.engines.data_profiler import profile_dataset
+from app.engines.dates import convert
 from app.engines.readiness import assess_readiness, readiness_payload
 from app.engines.data_validator import validate_dataframe, validate_file_size
 from app.services import quota, retention
@@ -44,6 +46,11 @@ def _add_dataset(owner: str, df, name: str, *, size_mb: float,
     asking what the plan allows, so the limits held for whoever uploaded
     a file and for nobody else.
     """
+    # A database hands over text dates too. A file has been through this
+    # already, and what it assumed is on the frame.
+    told: list = []
+    assumed = df.attrs.pop("dates_assumed", None) or convert(df, told)
+    warnings = warnings + told
     validation = validate_dataframe(df)
     if not validation.is_valid:
         raise HTTPException(422, unusable + "; ".join(validation.errors))
@@ -51,7 +58,8 @@ def _add_dataset(owner: str, df, name: str, *, size_mb: float,
         quota.check_new_dataset(owner, rows=len(df))
         return store.create(
             owner, df, name, size_mb=size_mb,
-            warnings=warnings + (validation.warnings or []), **about)
+            warnings=warnings + (validation.warnings or []),
+            date_order=assumed, **about)
 
 
 class _UploadShim:
@@ -329,6 +337,22 @@ def clean_sql(ds_id: str, dialect: str = "ansi",
             400, "Unknown dialect {!r}. Available: {}".format(
                 dialect, ", ".join(DIALECTS)))
     return {"sql": scripts[key], "dialect": key, "dialects": list(DIALECTS)}
+
+
+class DateOrder(BaseModel):
+    order: Literal["day", "month"]
+
+
+@router.post("/{ds_id}/dates")
+def date_order(ds_id: str, body: DateOrder,
+               owner: str = Depends(current_owner)):
+    """04/05 is the 4th of May or April 5th, and a file whose dates all
+    fall before the 13th does not say. We assume; its owner knows."""
+    meta = store.turn_dates(owner, ds_id, body.order)
+    if meta is None:
+        raise HTTPException(404, "Dataset not found")
+    return {"meta": to_jsonable(meta),
+            "preview": df_records(store.get_df(owner, ds_id), 100)}
 
 
 @router.post("/{ds_id}/reset")

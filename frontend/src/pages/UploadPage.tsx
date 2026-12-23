@@ -4,6 +4,7 @@ import { UploadCloud, Trash2, FileSpreadsheet, ScanText, FileVideo } from 'lucid
 import {
   apiDelete,
   apiGet,
+  apiPost,
   apiUpload,
   type DatasetMeta,
   type TableData,
@@ -39,6 +40,28 @@ export default function UploadPage() {
   const [extractingVideo, setExtractingVideo] = useState(false)
   const { account, reload } = useAccount()
   const takes = account?.accepts
+
+  const [turning, setTurning] = useState(false)
+  const order = Object.values(dataset?.date_order ?? {})[0]
+  const other = order === 'day' ? 'month' : 'day'
+
+  const readDates = async (as: 'day' | 'month') => {
+    if (!dataset) return
+    setTurning(true)
+    setError('')
+    try {
+      const res = await apiPost<{ meta: DatasetMeta; preview: TableData }>(
+        `/api/datasets/${dataset.dataset_id}/dates`,
+        { order: as },
+      )
+      setDataset(res.meta)
+      setPreview(res.preview)
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Could not change how the dates are read.')
+    } finally {
+      setTurning(false)
+    }
+  }
 
   const refresh = useCallback(() => {
     apiGet<{ datasets: DatasetMeta[] }>('/api/datasets')
@@ -261,6 +284,16 @@ export default function UploadPage() {
                   </li>
                 ))}
               </ul>
+            )}
+            {order && (
+              <div className="mt-3 flex flex-wrap items-center gap-3 border-t border-edge pt-3">
+                <span className="text-xs text-mute">
+                  Dates in {Object.keys(dataset.date_order ?? {}).join(', ')} are read {order} first.
+                </span>
+                <Btn variant="ghost" disabled={turning} onClick={() => readDates(other)}>
+                  {turning ? 'Changing…' : `They are ${other} first`}
+                </Btn>
+              </div>
             )}
           </Panel>
           <DataTable data={preview} />

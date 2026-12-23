@@ -15,20 +15,14 @@ from typing import List, Optional, Tuple
 
 import pandas as pd
 
+from app.engines.dates import as_dates  # noqa: F401 — read from here too
+
 logger = logging.getLogger(__name__)
 
 # Labelled by the day each one opens. Weeks run Monday to Sunday.
 RULES = {"day": "D", "week": "W-MON", "month": "MS", "quarter": "QS",
          "year": "YS"}
 GRAINS = tuple(RULES)
-
-
-def as_dates(values) -> pd.Series:
-    """Dates without a time zone; what cannot be read is missing."""
-    when = pd.Series(pd.to_datetime(values, errors="coerce"))
-    if getattr(when.dt, "tz", None) is not None:
-        when = when.dt.tz_localize(None)
-    return when
 
 
 def opens(when: pd.Series, grain: str) -> pd.Series:

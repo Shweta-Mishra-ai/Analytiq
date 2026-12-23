@@ -22,6 +22,7 @@ from typing import List, Optional
 import numpy as np
 import pandas as pd
 
+from app.engines.dates import as_dates
 from app.engines.domains.base import build_insight, takings_col
 from app.services.dtypes import is_text_dtype
 
@@ -65,13 +66,8 @@ def find_date_col(df: pd.DataFrame) -> Optional[str]:
             continue
         if pd.api.types.is_datetime64_any_dtype(df[c]):
             return c
-        if is_text_dtype(df[c]):
-            try:
-                parsed = pd.to_datetime(df[c], errors="coerce", format="mixed")
-            except (ValueError, TypeError):
-                continue
-            if parsed.notna().mean() > 0.9:
-                return c
+        if is_text_dtype(df[c]) and as_dates(df[c]).notna().mean() > 0.9:
+            return c
     return None
 
 
@@ -80,9 +76,7 @@ def find_value_col(df: pd.DataFrame) -> Optional[str]:
 
 
 def _as_datetime(s: pd.Series) -> pd.Series:
-    if pd.api.types.is_datetime64_any_dtype(s):
-        return s
-    return pd.to_datetime(s, errors="coerce", format="mixed")
+    return as_dates(s)
 
 
 # ══════════════════════════════════════════════════════════
