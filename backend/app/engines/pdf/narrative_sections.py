@@ -291,6 +291,13 @@ def _benchmark_section(story, s, T, domain, CW, df=None):
             continue
         # A rate stored as 0-1 is the same measure as one stored as 0-100.
         shown = value
+        if bm.unit.startswith("/"):
+            # A 1-4 answer is not a low one out of five.
+            from app.engines.domains.base import infer_scale_bounds
+            known = pd.to_numeric(df[c], errors="coerce").dropna()
+            top = infer_scale_bounds(known.min(), known.max(), known)[1]
+            if "/{:g}".format(top) != bm.unit:
+                continue
         if bm.unit == "%" and 0 <= value <= 1 and bm.high > 1:
             shown = value * 100
         if bm.unit in ("%", "x") or bm.unit.startswith("/"):
@@ -347,7 +354,7 @@ def _attrition_page(story, s, T, attrition, CW):
          "sub": "{:,} left".format(attrition.n_left),
          "color": T["negative"] if attrition.rate > 15 else T["warning"]},
         {"label": "SEVERITY", "value": attrition.severity.upper(),
-         "sub": "Benchmark: 10–15%", "color": T["negative"]},
+         "sub": "set against 10–15% a year", "color": T["negative"]},
         {"label": "FLIGHT RISK", "value": "{:,}".format(attrition.n_flight_risk),
          "sub": "{:.0f}% of remaining".format(attrition.flight_risk_pct),
          "color": T["warning"]},
@@ -474,12 +481,13 @@ def _exec_dashboard(story, s, T, df, profile, top_insights,
                      if dr.high_risk_n else 0)
         money = ""
         if avoidable > 0 and avg_salary_k and avg_salary_k > 0:
-            lo = avoidable * avg_salary_k * 0.5
-            hi = avoidable * avg_salary_k * 2.0
-            money = (" On the {:,.0f}K replacement cost supplied for this "
-                     "report and the published 50-200% band, avoiding those "
-                     "{:,} events is worth <b>{:,.0f}K-{:,.0f}K</b>."
-                     .format(avg_salary_k, avoidable, lo, hi))
+            # What one replacement costs, as given: not a salary, to be
+            # taken at 50-200% again.
+            money = (" At the {:,.0f}K a replacement costs, as supplied for "
+                     "this report, avoiding those {:,} events is worth "
+                     "about <b>{:,.0f}K</b>."
+                     .format(avg_salary_k, avoidable,
+                             avoidable * avg_salary_k))
         elif avoidable > 0:
             # No cost was supplied, so no cost is asserted. The headcount
             # is what the analysis actually establishes; the reader can

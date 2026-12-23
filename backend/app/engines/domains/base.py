@@ -191,7 +191,7 @@ class AttritionAnalysis:
 #  STAT HELPERS  (Spearman throughout — non-parametric)
 # ══════════════════════════════════════════════════════════
 
-def infer_scale_bounds(obs_min: float, obs_max: float):
+def infer_scale_bounds(obs_min: float, obs_max: float, values=None):
     """Infer a rating/score scale's THEORETICAL bounds from its observed max.
 
     Satisfaction/rating/engagement scores come on a handful of standard scales
@@ -200,7 +200,15 @@ def infer_scale_bounds(obs_min: float, obs_max: float):
     "mediocre"); hard-coding a single scale (e.g. treating every rating as /5)
     mis-reads 1-10 or 0-100 data. Map to the nearest standard scale and only
     widen to observed values if the data spills outside it. Returns (lo, hi).
+
+    With the `values`, a four-point scale is told from a five-point one that
+    nobody topped: all four answers in use, and one in twenty at the top.
     """
+    if values is not None and obs_max == 4:
+        known = pd.to_numeric(pd.Series(values), errors="coerce").dropna()
+        if (len(known) >= 50 and set(known.unique()) == {1, 2, 3, 4}
+                and (known == 4).mean() >= 0.05):
+            return 1.0, 4.0
     if obs_max <= 1.0:
         lo, hi = 0.0, 1.0
     elif obs_max <= 5.0:

@@ -199,16 +199,6 @@ def _domain_theme(domain: str) -> str:
     from app.engines.domains.registry import theme_for
     return theme_for(domain)
 
-# SHRM/Gallup/Mercer benchmarks for HR domain
-HR_BENCHMARKS = [
-    ["Attrition Rate",         "—",    "10–15%",      "<10%",          "SHRM 2024"],
-    ["Employee Satisfaction",  "—",    "0.70 (70%+)", "0.80+",         "Gallup/Mercer"],
-    ["Replacement Cost/EE",    "—",    "50–200% sal", "6–9 mo salary", "SHRM/Gallup"],
-    ["Mgr-Driven Satisfaction","—",    "70%",         "Manager train", "Gallup 2024"],
-    ["Preventable Exits",      "—",    "52%",         "Proactive 1:1", "Gallup 2024"],
-]
-
-
 # ══════════════════════════════════════════════════════════
 #  COLOUR HELPERS
 # ══════════════════════════════════════════════════════════

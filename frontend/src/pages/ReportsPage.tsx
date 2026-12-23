@@ -275,7 +275,7 @@ function ReportsOn({ dataset }: { dataset: DatasetMeta }) {
               placeholder="e.g. 65"
               maxLength={20}
               numeric
-              hint="Used to put a range against the avoidable events. Left blank, the report gives the headcount and no money figure."
+              hint="Used to put a cost against the avoidable events. Left blank, the report gives the headcount and no money figure."
             />)}
             {cost === null && (
               <Notice>

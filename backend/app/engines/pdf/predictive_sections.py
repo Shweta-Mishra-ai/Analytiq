@@ -313,16 +313,13 @@ def _predictive_section(story, s, T, dr, CW, avg_salary_k: float = 0.0,
 
         elif D.desirable is False:
             if avg_salary_k and avg_salary_k > 0 and in_segment > 0:
-                lo = in_segment * avg_salary_k * 0.5
-                hi = in_segment * avg_salary_k * 2.0
                 roi_line = (
-                    " Costed at the {:,.0f}K replacement cost supplied for "
-                    "this report and the published 50-200% band, the "
-                    "avoidable share is roughly <b>{:,.0f}K-{:,.0f}K</b> per "
-                    "cycle. That unit cost is an assumption you supplied, "
+                    " At the {:,.0f}K replacement cost supplied for this "
+                    "report, the avoidable share is roughly "
+                    "<b>{:,.0f}K</b> per cycle. That unit cost is an assumption you supplied, "
                     "not a figure measured from this data — substitute your "
                     "own for a board-ready number.".format(
-                        avg_salary_k, lo, hi))
+                        avg_salary_k, in_segment * avg_salary_k))
             else:
                 roi_line = (
                     " No replacement cost was supplied with this report, so "

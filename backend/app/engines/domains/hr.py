@@ -394,10 +394,11 @@ def _insights_hr(df: pd.DataFrame, stats: Dict,
                 problem="{:,} of {:,} employees left over the period covered, "
                         "a {:.1f}% rate.".format(
                             attrition.n_left, attrition.n_total, rate),
-                cause="The rate is {:.1f}pp above the 10-15% planning band "
-                      "used here (healthy rates vary by industry — verify "
-                      "against your own sector data). {}".format(
-                          rate - 12.5, driver_txt),
+                cause="The rate is {:.1f}pp above the top of the 10-15% "
+                      "planning band used here. The band is for one year; "
+                      "if this file covers another period, compare it with "
+                      "your own rate for the same period. {}".format(
+                          max(rate - 15, 0), driver_txt),
                 evidence="Planning band 10-15% (indicative). Current rate "
                          "{:.1f}%. {:,} of the remaining employees carry the "
                          "same risk profile ({:.0f}% of those still "
@@ -482,7 +483,7 @@ def _insights_hr(df: pd.DataFrame, stats: Dict,
         # Infer the THEORETICAL scale bounds, not the observed ones. If everyone
         # scores 4-5 on a 1-5 Likert, the floor is still 1 — using observed min
         # (4) would wrongly report genuine high satisfaction as ~57%.
-        min_s, max_s = _infer_scale_bounds(obs_min, obs_max)
+        min_s, max_s = _infer_scale_bounds(obs_min, obs_max, df[sat_col])
         rng    = max_s - min_s
         # Scale-aware normalisation: express the mean as % of the scale RANGE,
         # so it reads correctly whether the data is a 0-1, 1-5, 1-10 or 0-100

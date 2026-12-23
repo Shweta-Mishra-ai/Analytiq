@@ -68,6 +68,12 @@ def _repeat_purchase_insights(df: pd.DataFrame, insights: List, findings: List,
                 bm_text = " This falls within the {:.0f}-{:.0f}% general guidance range.".format(
                     bm.low, bm.high)
 
+        if repeat_customers == n_customers:
+            # Everybody ordered twice. There is no one-time buyer to win
+            # back, and a file of regulars says nothing about how many
+            # there are.
+            return
+
         insights.append(build_insight(
             title="Repeat Purchase Rate: {:.1f}% of Customers".format(repeat_rate),
             problem="{:.1f}% of {:,} customers have placed more than one order.".format(
@@ -181,7 +187,8 @@ def _insights_ecommerce(df: pd.DataFrame, stats: Dict, corrs: List) -> Dict:
         q1     = st.get("q1", 0)
         # Infer the theoretical rating scale rather than assuming /5, so a 1-10
         # or 0-100 rating column isn't mis-judged against 3.0/4.0 cut-offs.
-        lo, hi = infer_scale_bounds(st.get("min", 0), st.get("max", 5))
+        lo, hi = infer_scale_bounds(st.get("min", 0), st.get("max", 5),
+                                    df[rating_col])
         rng    = hi - lo
         poor   = lo + 0.50 * rng   # ≈ 3.0 on 1-5 — mediocre / bottom-box
         weak   = lo + 0.625 * rng  # ≈ 3.5 on 1-5 — emergency mean threshold
@@ -259,7 +266,8 @@ def _insights_ecommerce(df: pd.DataFrame, stats: Dict, corrs: List) -> Dict:
             # Gap threshold relative to the rating SCALE, not a fixed 0.3 (which
             # assumes /5). 0.075 of the range ≈ 0.3 points on a 1-5 scale.
             _lo, _hi = infer_scale_bounds(stats[rating_col].get("min", 0),
-                                          stats[rating_col].get("max", 5))
+                                          stats[rating_col].get("max", 5),
+                                          df[rating_col])
             gap_min = 0.075 * (_hi - _lo)
             worst_c = cat_perf.index[0]
             best_c  = cat_perf.index[-1]
@@ -338,10 +346,11 @@ def _insights_ecommerce(df: pd.DataFrame, stats: Dict, corrs: List) -> Dict:
                          "Reference band: 15–25% (indicative planning range — validate "
                          "against your category economics).".format(avg_disc, max_disc),
                 action="1. Margin analysis per category — identify below-cost discounts  "
-                       "2. Reduce discounts on 4.0+ rated products (they sell without discounts)  "
+                       "2. Test a smaller discount on well-rated products and compare units sold  "
                        "3. Strategic discounting only: new launch, clearance, seasonal",
-                impact="Every 10% unnecessary discount = direct margin loss. "
-                       "High discounts also train customers to wait for sales.",
+                impact="A discount that did not win the sale comes straight "
+                       "out of the margin; this file does not record which "
+                       "did.",
                 severity="warning" if avg_disc<55 else "critical",
                 category="pricing"
             ))

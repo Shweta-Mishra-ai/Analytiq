@@ -247,8 +247,6 @@ def build_analysis(owner: str, ds_id: str, req: PdfRequest) -> Built:
         from app.engines.insights_builder import build_top_insights
         top_insights = build_top_insights(
             df=df, domain=domain_name, story_obj=story_obj,
-            attrition=getattr(story_obj, "attrition", None),
-            avg_salary_k=float(req.avg_salary_k),
         )
     except Exception as e:
         logger.warning("insight builder failed — findings section will be "

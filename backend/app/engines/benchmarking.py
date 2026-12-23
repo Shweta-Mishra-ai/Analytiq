@@ -11,7 +11,7 @@ fabricated-citation bug), so we benchmark two ways, both fully data-derived:
   2. Against the dataset's OWN top-quartile ("internal best") — the standard
      move when no external benchmark exists: the average is N, the best quartile
      already achieves M, so M−N is the realistic headroom. This is exactly how
-     a McKinsey/Deloitte "close the gap to your top performers" analysis reads.
+     a consulting firm's "close the gap to your top performers" analysis reads.
 
 A benchmark only makes sense when we know which DIRECTION is good. We assert a
 direction ONLY for well-known metric families; anything ambiguous (salary/price —

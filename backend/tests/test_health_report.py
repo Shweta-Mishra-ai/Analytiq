@@ -77,7 +77,7 @@ def test_compute_health_matches_profiler_score(hr_df):
 # ══════════════════════════════════════════════════════════
 
 def test_insights_have_the_shape_the_pdf_renders(hr_df):
-    insights = build_insights(hr_df, "hr")
+    insights = build_full_insights(hr_df, "hr")
     assert insights, "expected at least one insight for a rich HR dataset"
     for ins in insights:
         assert _INSIGHT_KEYS <= set(ins), f"missing keys: {_INSIGHT_KEYS - set(ins)}"
@@ -99,7 +99,7 @@ def test_no_nan_or_none_leaks_into_client_facing_text(hr_df):
 
 
 def test_hr_insights_detect_attrition(hr_df):
-    titles = " ".join(i["title"].lower() for i in build_insights(hr_df, "hr"))
+    titles = " ".join(i["title"].lower() for i in build_full_insights(hr_df, "hr"))
     assert "attrition" in titles
 
 

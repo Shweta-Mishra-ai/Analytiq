@@ -175,16 +175,10 @@ def test_high_severity_outranks_info_in_top_insights():
         Insight(title="Critical item", problem="p", cause="c", evidence="e",
                 action="a", impact="i", severity="critical", category="general"),
     ]
-    sev_order = {"critical": 0, "high": 1, "warning": 2, "medium": 2,
-                 "info": 3, "low": 3, "positive": 4}
-    ordered = sorted(fake, key=lambda x: sev_order.get(x.severity, 99))
+    ordered = se.by_urgency(fake)
     assert [i.title for i in ordered] == ["Critical item", "High item", "Info item"]
-
-    # and the module actually uses a map covering those severities
-    import inspect
-    src = inspect.getsource(se.generate_story)
-    for sev in ("high", "medium", "low"):
-        assert f'"{sev}"' in src, f"story_engine severity map missing '{sev}'"
+    for name in ("critical", "high", "warning", "medium", "info", "low"):
+        assert name in se._URGENCY, f"{name!r} would sort below everything"
 
 
 def test_high_severity_counts_as_critical_issue():
