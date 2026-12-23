@@ -75,6 +75,13 @@ FIT_SAMPLE_SIZE = 2_000
 #: mixture, which business data very often is.
 MAX_FIT_DISTANCE = 0.15
 
+#: Two candidates closer than this in BIC are not distinguishable — a gap
+#: under 2 is "not worth more than a bare mention" on the usual scale
+#: (Kass & Raftery, 1995). Inside it the simpler one is reported: a gamma
+#: with a shape of 144 beat a normal by 1.2 on textbook-normal data, and
+#: the two curves were the same curve.
+BIC_TIE = 2.0
+
 
 def _fit_distribution(s: pd.Series) -> Tuple[str, Dict]:
     """Which common distribution best describes this column.
@@ -96,12 +103,17 @@ def _fit_distribution(s: pd.Series) -> Tuple[str, Dict]:
         # disagree about the data's shape.
         values = values.sample(FIT_SAMPLE_SIZE, random_state=0)
 
-    best_dist, best_bic, best_distance, best_params = "unknown", float("inf"), float("inf"), {}
+    fits = []
     for dist_name in ("norm", "lognorm", "expon", "gamma", "uniform"):
         try:
             dist = getattr(scipy_stats, dist_name)
             params = dist.fit(values)
-            distance, p = kstest(values, dist_name, args=params)
+            # The fitted curve itself, not its name plus `args`. scipy
+            # 1.18 swaps the name "norm" for a bare special function that
+            # takes no location or scale, so the call raised, the except
+            # below swallowed it, and no column could ever come back as
+            # normal again.
+            distance, p = kstest(values, dist(*params).cdf)
             # Bayesian information criterion: twice the negative
             # log-likelihood plus log(n) per fitted parameter.
             #
@@ -125,17 +137,27 @@ def _fit_distribution(s: pd.Series) -> Tuple[str, Dict]:
             if not math.isfinite(bic):
                 continue
         except Exception:
-            logger.debug("could not fit %s", dist_name, exc_info=True)
+            # A warning, not a debug line. A candidate that cannot be
+            # scored is removed from the contest without a trace, and the
+            # answer that comes back still looks like one.
+            logger.warning("could not fit %s", dist_name, exc_info=True)
             continue
-        if bic < best_bic:
-            best_dist, best_bic, best_distance = dist_name, bic, distance
-            best_params = {
-                "params": params,
-                "bic": round(bic, 2),
-                "ks_distance": round(float(distance), 4),
-                "ks_p": round(float(p), 4),
-                "fitted_on": int(len(values)),
-            }
+        fits.append((bic, len(params), dist_name, distance, p, params))
+
+    if not fits:
+        return "unknown", {}
+
+    lowest = min(f[0] for f in fits)
+    contenders = [f for f in fits if f[0] - lowest < BIC_TIE]
+    bic, _k, best_dist, best_distance, p, params = min(
+        contenders, key=lambda f: (f[1], f[0]))
+    best_params = {
+        "params": params,
+        "bic": round(bic, 2),
+        "ks_distance": round(float(best_distance), 4),
+        "ks_p": round(float(p), 4),
+        "fitted_on": int(len(values)),
+    }
 
     if best_distance > MAX_FIT_DISTANCE:
         # Naming a distribution that does not fit is worse than saying

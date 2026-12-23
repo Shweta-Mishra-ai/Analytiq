@@ -309,6 +309,46 @@ def test_the_right_distribution_is_identified(truth, build):
     assert _fit_distribution(pd.Series(build(rng, 20_000)))[0] == truth
 
 
+def test_a_normal_column_can_be_reported_as_normal():
+    """A dependency upgrade had made this impossible, silently.
+
+    scipy 1.18 replaces the name "norm" with a bare special function that
+    accepts no location or scale. Scoring the normal candidate therefore
+    raised, the broad except dropped it from the contest, and every
+    bell-shaped column a client uploaded came back as "lognorm" or
+    "gamma". requirements.txt allows that version, so a rebuild was all
+    it took.
+
+    Checked over many samples rather than one: a single seed can be right
+    by luck, and the seed used above was the only reason this surfaced.
+    """
+    import numpy as np
+    import pandas as pd
+    from app.engines.eda_engine import _fit_distribution
+
+    named = [
+        _fit_distribution(pd.Series(
+            np.random.default_rng(seed).normal(50, 12, 5_000)))[0]
+        for seed in range(20)
+    ]
+    assert named.count("norm") >= 19, named
+
+
+def test_every_candidate_is_scored_not_quietly_dropped(caplog):
+    """The failure above looked like an answer. A candidate that cannot
+    be scored has to leave something behind in the log."""
+    import numpy as np
+    import pandas as pd
+    from app.engines.eda_engine import _fit_distribution
+
+    with caplog.at_level("WARNING"):
+        _fit_distribution(pd.Series(
+            np.random.default_rng(3).gamma(2.5, 3, 5_000)))
+    dropped = [r.getMessage() for r in caplog.records
+               if "could not fit" in r.getMessage()]
+    assert not dropped, dropped
+
+
 def test_a_large_column_is_identified_correctly_not_defaulted():
     """The bug this replaces: candidates were ranked by KS p-value, which
     collapses to exactly 0.0 once the sample is large enough — real data

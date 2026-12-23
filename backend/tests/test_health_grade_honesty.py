@@ -13,9 +13,12 @@ correlation in that report describes the same fifty records over and over.
 These tests pin the floor: the score is untouched, the grade is capped, and
 the reason is returned in words so the two can be reconciled by a reader.
 """
+import io
+
 import numpy as np
 import pandas as pd
 import pytest
+from pypdf import PdfReader
 
 from app.engines.health_engine import compute_health
 from app.engines.data_profiler import profile_dataset
@@ -157,9 +160,7 @@ def test_the_health_pdf_states_the_reason_beside_the_grade(clean):
                            build_full_insights(dupes, "general"), "sales.csv")
     assert pdf and len(pdf) > 1000
 
-    import fitz
-    doc = fitz.open(stream=pdf, filetype="pdf")
-    text = "\n".join(page.get_text() for page in doc)
-    doc.close()
+    text = "\n".join(page.extract_text()
+                     for page in PdfReader(io.BytesIO(pdf)).pages)
     assert "Why this grade is capped" in text
     assert "exact duplicates" in text
