@@ -11,8 +11,6 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse
 
 from pydantic import BaseModel
 
@@ -22,6 +20,7 @@ from app.api import (accounts, admin, advanced_analytics, analytics,
 from app.services.auth import AuthMiddleware
 from app.services import request_context
 from app.services.cleanup import cleanup_loop
+from app.services.page import serve_page
 from app.services.user_store import user_store
 
 logger = logging.getLogger(__name__)
@@ -190,20 +189,4 @@ async def health():
 # ── Serve built frontend (production single-container deploy) ──
 _static = os.path.join(os.path.dirname(__file__), "..", "static")
 if os.path.isdir(_static):
-    app.mount("/assets", StaticFiles(directory=os.path.join(_static, "assets")),
-              name="assets")
-
-    @app.get("/{full_path:path}")
-    async def spa(full_path: str):
-        # Never let the SPA fallback swallow API routes — a typo'd path,
-        # wrong HTTP method, or missing router must surface as a real
-        # 404 JSON error, not a 200 with the app's index.html. Without
-        # this guard, every broken /api/... call looks "successful" to
-        # monitoring, tests, and browser devtools alike.
-        if full_path.startswith("api/"):
-            from fastapi import HTTPException
-            raise HTTPException(404, f"No API route matches /{full_path}")
-        target = os.path.join(_static, full_path)
-        if full_path and os.path.isfile(target):
-            return FileResponse(target)
-        return FileResponse(os.path.join(_static, "index.html"))
+    serve_page(app, _static)
