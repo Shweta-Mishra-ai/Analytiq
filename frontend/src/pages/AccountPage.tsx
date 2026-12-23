@@ -43,6 +43,9 @@ interface PlanRow {
   scheduled_reports: number | null
   share_links: number | null
   branding: boolean
+  /** How many days data is kept after it arrives. 0 is until somebody
+   *  deletes it. */
+  data_days?: number
   notes: string
 }
 
@@ -79,6 +82,12 @@ function capText(cap: number | null | undefined): string {
   if (cap === null) return 'Unlimited'
   if (cap === 0) return 'Not included'
   return fmt.count(cap)
+}
+
+/** How long data stays. A plan that did not say is not said to keep it. */
+function keptText(days: number | undefined): string {
+  if (days === undefined) return '—'
+  return days ? `${fmt.count(days)} days` : 'Until you delete it'
 }
 
 function Meter({
@@ -249,6 +258,9 @@ export default function AccountPage() {
     catalogue?.plans.findIndex((p) => p.key === key) ?? -1
   const isStepUp = (key: string) =>
     position(current_plan) >= 0 && position(key) > position(current_plan)
+  // What becomes of somebody's data once they stop paying.
+  const free = catalogue?.plans.find((p) => p.price_inr_month === 0)
+  const keptAfter = free?.data_days
 
   const toBilling = (label: string) => (
     <button
@@ -307,7 +319,10 @@ export default function AccountPage() {
           <Notice>
             Your subscription is on hold because the last payments did not go
             through, so this account is on the {account.plan_label} plan for
-            now. {toBilling('Settle it in billing')} and your plan comes back.
+            now
+            {!!account.data_days &&
+              `, which keeps data for ${account.data_days} days`}
+            . {toBilling('Settle it in billing')} and your plan comes back.
           </Notice>
         ) : (
           sub?.past_due && (
@@ -320,7 +335,14 @@ export default function AccountPage() {
         {!!sub?.cancels_at && (
           <Notice>
             Your plan is cancelled and ends on {fmt.day(sub.cancels_at)}. Until
-            then nothing changes, and your data stays where it is afterwards.{' '}
+            then nothing changes.{' '}
+            {/* It said "your data stays where it is afterwards", of data
+                that was deleted a month later. */}
+            {keptAfter
+              ? `Your data is kept for another ${keptAfter} days after that and then deleted, so download what you want to keep. `
+              : keptAfter === 0
+                ? 'Your data stays where it is afterwards. '
+                : ''}
             {toBilling('Keep the plan')}
           </Notice>
         )}
@@ -384,8 +406,12 @@ export default function AccountPage() {
                 </Btn>
                 <p className="mt-2 text-[11px] leading-relaxed text-faint">
                   Change your plan or card, read past invoices, or cancel.
-                  Cancelling moves you to the free tier — your data stays
-                  where it is.
+                  Cancelling moves you to the {free?.label ?? 'Free'} plan
+                  {keptAfter
+                    ? `, which keeps your data for ${keptAfter} days.`
+                    : keptAfter === 0
+                      ? ' — your data stays where it is.'
+                      : '.'}
                 </p>
               </div>
             )}
@@ -421,6 +447,12 @@ export default function AccountPage() {
                     {account.limits.max_upload_mb === null
                       ? 'Unlimited'
                       : `${fmt.count(account.limits.max_upload_mb)} MB`}
+                  </span>
+                </div>
+                <div className="flex items-baseline justify-between gap-3 py-2.5">
+                  <span className="text-sm text-ink2">Data kept</span>
+                  <span className="text-sm tabular-nums text-mute">
+                    {keptText(account.data_days)}
                   </span>
                 </div>
                 {/* The one count nobody can work out by looking at what
@@ -583,6 +615,7 @@ export default function AccountPage() {
                           ],
                           ['Scheduled reports', capText(p.scheduled_reports)],
                           ['Share links', capText(p.share_links)],
+                          ['Data kept', keptText(p.data_days)],
                           // branding=true means the deliverable carries
                           // OUR name — the one thing a freelancer pays
                           // to remove — so the paid tiers are the false

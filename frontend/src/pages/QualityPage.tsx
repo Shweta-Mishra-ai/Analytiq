@@ -238,7 +238,7 @@ export default function QualityPage() {
           title={
             readiness.ready
               ? 'Ready for analysis'
-              : `Not ready for analysis — ${readiness.blockers.length} issue(s) to resolve first`
+              : `Not ready for analysis — ${fmt.counted(readiness.blockers.length, 'issue')} to resolve first`
           }
         >
           <p className="text-xs text-mute">{readiness.summary}</p>
@@ -258,8 +258,8 @@ export default function QualityPage() {
           {readiness.advisories.length > 0 && (
             <details className="mt-3">
               <summary className="cursor-pointer text-xs text-mute">
-                {readiness.advisories.length} advisory note(s) — worth tidying,
-                the analysis is still valid
+                {fmt.counted(readiness.advisories.length, 'advisory note')} —
+                worth tidying, the analysis is still valid
               </summary>
               <div className="mt-2 space-y-1">
                 {readiness.advisories.map((a, i) => (

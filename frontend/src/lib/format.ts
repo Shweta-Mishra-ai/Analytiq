@@ -17,6 +17,24 @@ export function day(seconds: number): string {
   })
 }
 
+/** The parts of a report that can fail by themselves, named as a reader of
+ *  the report would. */
+const REPORT_PARTS: Record<string, string> = {
+  profile: 'data quality figures',
+  story: 'written findings',
+  insights: 'detailed insights',
+  stats: 'statistical analysis',
+  bi: 'business intelligence',
+  governance: 'data governance record',
+  predictive: 'analysis of what drives the outcome',
+  forecast: 'outlook',
+  charts: 'charts',
+}
+
+export function reportPart(key: string): string {
+  return REPORT_PARTS[key] ?? key.replace(/_/g, ' ')
+}
+
 /** Acronyms a title-caser would otherwise mangle into "Mrr" or "Id". */
 const ACRONYMS = new Set([
   'id', 'kpi', 'mrr', 'arr', 'arpu', 'roi', 'roas', 'ctr', 'cpc', 'cpa',
@@ -108,6 +126,11 @@ export function num(value: unknown, opts: { decimals?: number } = {}): string {
 export function count(value: unknown): string {
   const x = Number(value)
   return Number.isFinite(x) ? Math.round(x).toLocaleString() : '—'
+}
+
+/** "1 issue", "12 issues": a number with the right word after it. */
+export function counted(n: number, one: string, many = `${one}s`): string {
+  return `${count(n)} ${n === 1 ? one : many}`
 }
 
 /**

@@ -885,3 +885,12 @@ def test_a_copy_nobody_signs_up_to_has_no_limits(service, monkeypatch):
     assert scheduled(amy, ds, kind="report").status_code == 200
     remaining = amy.get("/api/account").json()["remaining"]
     assert set(remaining.values()) == {None}
+
+
+def test_a_schedule_says_which_file_it_reports_on(quickly):
+    """Two schedules of one kind were two lines with the same words."""
+    amy = quickly(plan="solo")
+    schedules.create(amy.name, amy.dataset(), "quick", "daily", hour=7)
+    listed = amy.get("/api/schedules").json()
+    rows = listed["schedules"] if isinstance(listed, dict) else listed
+    assert rows[0]["dataset"].endswith(".csv")

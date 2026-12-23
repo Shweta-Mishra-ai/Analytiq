@@ -229,7 +229,8 @@ export default function DashboardPage() {
         right={
           <div className="flex gap-2">
             <Btn variant="ghost" onClick={() => tiles.forEach(loadTile)}>
-              <RefreshCw className="h-4 w-4" />
+              <RefreshCw className="h-4 w-4" aria-hidden />
+              <span className="sr-only">Refresh every tile</span>
             </Btn>
             <Btn onClick={() => setShowBuilder(true)}>
               <span className="flex items-center gap-1.5">
@@ -372,7 +373,11 @@ function TileBuilder({
       <div className="w-96 rounded-2xl border border-edge bg-panel p-5">
         <div className="mb-4 flex items-center justify-between">
           <h3 className="font-semibold text-ink">Add tile</h3>
-          <button onClick={onClose} className="text-mute hover:text-ink">
+          <button
+            onClick={onClose}
+            aria-label="Close"
+            className="text-mute hover:text-ink"
+          >
             <X className="h-4 w-4" />
           </button>
         </div>

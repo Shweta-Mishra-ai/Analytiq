@@ -5,13 +5,14 @@
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import {
-  apiBlob,
+  apiFile,
   apiGet,
   apiPost,
   apiUpload,
-  downloadBlob,
   getToken,
   isPlanLimit,
+  RELEASE_AFTER_MS,
+  saveFile,
   setToken,
 } from './client'
 
@@ -21,6 +22,7 @@ function mockFetch(res: Partial<Response> & { status: number }) {
     statusText: 'Bad Request',
     json: async () => ({}),
     blob: async () => new Blob(),
+    headers: new Headers(),
     ...res,
   } as Response)
   vi.stubGlobal('fetch', fn)
@@ -68,7 +70,7 @@ describe('401 handling', () => {
   it('handles a 401 on a download too, not just on JSON calls', async () => {
     setToken('expired')
     mockFetch({ status: 401 })
-    await expect(apiBlob('/api/reports/x/pdf', 'POST', {})).rejects.toThrow(
+    await expect(apiFile('/api/reports/x/pdf', 'POST', {})).rejects.toThrow(
       /Not authenticated/,
     )
     expect(getToken()).toBe('')
@@ -104,7 +106,7 @@ describe('error messages', () => {
       status: 500,
       json: async () => ({ detail: 'PDF build failed: no numeric columns' }),
     })
-    await expect(apiBlob('/api/reports/x/pdf', 'POST', {})).rejects.toThrow(
+    await expect(apiFile('/api/reports/x/pdf', 'POST', {})).rejects.toThrow(
       'PDF build failed: no numeric columns',
     )
   })
@@ -127,7 +129,7 @@ describe('a refusal the plan is behind', () => {
 
   it.each([
     ['an ordinary call', () => apiPost('/api/jobs', {})],
-    ['a download', () => apiBlob('/api/reports/x/pdf', 'POST', {})],
+    ['a download', () => apiFile('/api/reports/x/pdf', 'POST', {})],
     ['an upload', () => apiUpload('/api/datasets/upload', new File([], 'x'))],
   ])('says which limit it was, on %s', async (_, call) => {
     // It read "[object Object]", at the moment somebody would have paid.
@@ -158,7 +160,7 @@ describe('an error with no words in it', () => {
       }),
     })
     await expect(apiPost('/api/schedules', {})).rejects.toThrow(
-      'Input should be a valid integer; Field required',
+      'Hour: Input should be a valid integer; Kind: Field required',
     )
   })
 
@@ -205,23 +207,71 @@ describe('request shapes', () => {
 
   it('sends no body on a GET download', async () => {
     const fetchMock = mockFetch({ status: 200, blob: async () => new Blob() })
-    await apiBlob('/api/reports/x/csv')
+    await apiFile('/api/reports/x/csv')
     expect(fetchMock.mock.calls[0][1].body).toBeUndefined()
   })
 })
 
-describe('downloadBlob', () => {
-  it('names the file and releases the object URL', () => {
-    const create = vi.fn().mockReturnValue('blob:fake')
-    const revoke = vi.fn()
-    vi.stubGlobal('URL', { ...URL, createObjectURL: create, revokeObjectURL: revoke })
-    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click')
-      .mockImplementation(() => {})
+describe('a file the server made', () => {
+  const named = async (disposition: string | null, skipped = '') => {
+    const headers = new Headers({ 'X-Skipped-Sections': skipped })
+    if (disposition) headers.set('Content-Disposition', disposition)
+    mockFetch({ status: 200, headers })
+    return apiFile('/api/reports/x/pdf', 'POST', {})
+  }
 
-    downloadBlob(new Blob(['x']), 'analytiq_report.pdf')
+  it('is called what the server called it, in any script', async () => {
+    const real = encodeURIComponent('एक्मे — Café "FY24" - 2026-05-04.pdf')
+    const file = await named(
+      `attachment; filename="Cafe FY24.pdf"; filename*=UTF-8''${real}`,
+    )
+    expect(file.filename).toBe('एक्मे — Café "FY24" - 2026-05-04.pdf')
+  })
 
-    expect(click).toHaveBeenCalled()
-    // Leaking these keeps the whole blob in memory for the session.
-    expect(revoke).toHaveBeenCalledWith('blob:fake')
+  it('makes do with the plain name, a broken one and none', async () => {
+    expect((await named('attachment; filename="a b.csv"')).filename).toBe('a b.csv')
+    expect(
+      (await named(`attachment; filename="a.csv"; filename*=UTF-8''%E0%A4%A`))
+        .filename,
+    ).toBe('a.csv')
+    expect((await named(null)).filename).toBe('')
+  })
+
+  it('says which parts of a report could not be made', async () => {
+    expect((await named(null, 'forecast,charts')).skipped).toEqual([
+      'forecast',
+      'charts',
+    ])
+    expect((await named(null)).skipped).toEqual([])
+  })
+})
+
+describe('saveFile', () => {
+  it('names the file and lets go of it, but not at once', () => {
+    vi.useFakeTimers()
+    try {
+      const create = vi.fn().mockReturnValue('blob:fake')
+      const revoke = vi.fn()
+      vi.stubGlobal('URL', { ...URL, createObjectURL: create, revokeObjectURL: revoke })
+      const names: string[] = []
+      vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (
+        this: HTMLAnchorElement,
+      ) {
+        names.push(this.download)
+      })
+
+      saveFile({ blob: new Blob(['x']), filename: 'Acme - Review.pdf' })
+      saveFile({ blob: new Blob(['x']), filename: '' })
+      expect(names).toEqual(['Acme - Review.pdf', 'report'])
+
+      // A browser may still be about to read it.
+      vi.advanceTimersByTime(1000)
+      expect(revoke).not.toHaveBeenCalled()
+      // Leaking these keeps the whole blob in memory for the session.
+      vi.advanceTimersByTime(RELEASE_AFTER_MS)
+      expect(revoke).toHaveBeenCalledTimes(2)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })

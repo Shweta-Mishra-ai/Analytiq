@@ -208,6 +208,7 @@ export default function DeepAnalysisPage() {
               <div className="flex items-center gap-1">
                 <input
                   type="number"
+                  aria-label="Change by, in percent"
                   value={changePct}
                   onChange={(e) => setChangePct(Number(e.target.value))}
                   className="w-20 rounded-lg border border-edge bg-panel2 px-3 py-2 text-sm text-ink"

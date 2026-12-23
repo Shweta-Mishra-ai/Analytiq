@@ -10,6 +10,7 @@ import userEvent from '@testing-library/user-event'
 import { render } from '../test/render'
 import UploadPage from './UploadPage'
 import { useApp } from '../store/app'
+import { day } from '../lib/format'
 import * as client from '../api/client'
 import type { DatasetMeta, TableData } from '../api/client'
 
@@ -33,8 +34,10 @@ const preview: TableData = {
 }
 
 const account = {
+  username: 'amy',
   plan_label: 'Free',
   metered: true,
+  data_days: 30,
   remaining: { ai_requests_per_month: 38 },
   accepts: {
     file_mb: 10,
@@ -166,7 +169,9 @@ describe('deleting a dataset', () => {
     render(<UploadPage />)
     await userEvent.click(await screen.findByTitle('Delete dataset'))
 
-    expect(ask.mock.calls[0][0]).toMatch(/hr\.csv.*scheduled reports/)
+    expect(ask.mock.calls[0][0]).toMatch(
+      /hr\.csv.*scheduled reports.*built from it stay on the Reports page/,
+    )
     expect(del).not.toHaveBeenCalled()
 
     ask.mockReturnValue(true)
@@ -273,6 +278,36 @@ describe('recent datasets', () => {
     stubGet([meta({ dataset_id: 'ds9', filename: 'sales_2024.csv' })])
     render(<UploadPage />)
     expect(await screen.findByText('sales_2024.csv')).toBeInTheDocument()
+  })
+
+  it('says when each one goes, and what would keep it', async () => {
+    // They were deleted on the thirtieth day, and nothing had said so.
+    const soon = Date.now() / 1000 + 2 * 86400
+    const later = Date.now() / 1000 + 20 * 86400
+    stubGet([
+      meta({ filename: 'old.csv', removed_at: soon }),
+      meta({ dataset_id: 'ds2', filename: 'new.csv', removed_at: later }),
+      meta({ dataset_id: 'ds3', filename: 'scheduled.csv', removed_at: 0 }),
+    ])
+    render(<UploadPage />)
+    const [first, second, ...others] = await screen.findAllByText(/^Removed on/)
+    expect(others).toEqual([])
+    expect(first.textContent).toBe(`Removed on ${day(soon)}`)
+    expect(first.className).toMatch(/amber/)
+    expect(second.className).not.toMatch(/amber/)
+    expect(
+      await screen.findByText(/Free plan keeps a dataset for 30 days/),
+    ).toBeInTheDocument()
+    expect(screen.getByRole('link', { name: 'See plans' })).toBeTruthy()
+  })
+
+  it('offers no plan to somebody whose data is kept', async () => {
+    stubGet([meta({ removed_at: 0 })], { ...account, data_days: 0 })
+    render(<UploadPage />)
+    await screen.findByText('hr.csv')
+    await screen.findByText(/up to 10 MB/)
+    expect(screen.queryByText(/keeps a dataset/)).toBeNull()
+    expect(screen.queryByText(/^Removed on/)).toBeNull()
   })
 
   it('does not show the panel when there is nothing to resume', async () => {

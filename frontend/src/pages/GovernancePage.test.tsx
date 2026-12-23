@@ -27,8 +27,8 @@ const governance = {
   ingested_at: '2026-09-02',
   rows: 1470,
   columns: 35,
-  retention_days: 30,
-  retention_note: 'Deleted after 30 days.',
+  retention: 'Until 2 October 2026',
+  retention_note: 'This dataset is deleted automatically on 2 October 2026.',
   dictionary: [],
   direct_identifiers: [],
   quasi_identifiers: [],
@@ -123,6 +123,14 @@ describe('GovernancePage integrity panel', () => {
     })
     render(<GovernancePage />)
     expect(await screen.findByText('Audit trail broken')).toBeInTheDocument()
+  })
+
+  it('says until when the data is kept', async () => {
+    // It printed the period, which counts from a day the page left out,
+    // and "Not set" for data that is kept until somebody deletes it.
+    mockApi(integrity)
+    render(<GovernancePage />)
+    expect(await screen.findByText('Until 2 October 2026')).toBeInTheDocument()
   })
 
   it('still renders governance when a dataset has no integrity record', async () => {

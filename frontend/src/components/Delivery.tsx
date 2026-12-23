@@ -25,12 +25,14 @@ import {
   Mail,
   Trash2,
 } from 'lucide-react'
-import { apiBlob, apiDelete, apiGet, apiPost, downloadBlob } from '../api/client'
+import { apiDelete, apiFile, apiGet, apiPost, saveFile } from '../api/client'
 import { Link } from 'react-router-dom'
+import { joinAnd, reportPart } from '../lib/format'
 import { Badge, Btn, EmptyState, ErrorBox, Notice, Panel } from './Ui'
 
 interface Artifact {
   artifact_id: string
+  dataset_id: string
   kind: string
   format: string
   filename: string
@@ -38,6 +40,11 @@ interface Artifact {
   size_bytes: number
   created_at: number
   expires_at: number
+  /** The file it was made from, by name. It outlives the dataset. */
+  dataset?: string
+  client?: string
+  /** Parts it had to be built without. */
+  skipped?: string[]
   shared: boolean
   share_views: number
   shares_revoked: boolean
@@ -46,6 +53,7 @@ interface Artifact {
 interface Schedule {
   schedule_id: string
   dataset_id: string
+  dataset?: string
   kind: string
   cadence: string
   hour: number
@@ -53,12 +61,24 @@ interface Schedule {
   timezone?: string
   recipients: string[]
   enabled: boolean
+  /** What its reports say on them. */
+  title?: string
+  client?: string
+  agency_name?: string
   /** Why the plan is holding it back, or empty if it is not. */
   paused?: string
   last_run_at: number
   last_status: string
   last_artifact_id: string
   next_run_at: number
+}
+
+/** What the page's own buttons ask of a report. */
+export interface ReportSettings {
+  title: string
+  client_name: string
+  agency_name: string
+  [setting: string]: unknown
 }
 
 const KIND_LABEL: Record<string, string> = {
@@ -74,6 +94,9 @@ const CADENCE_LABEL: Record<string, string> = {
   weekly: 'every Monday',
   monthly: 'on the 1st of the month',
 }
+
+/** How many reports are listed before the rest have to be asked for. */
+const FIRST = 10
 
 /** Where this browser is: whose seven o'clock a schedule means. */
 const HERE = Intl.DateTimeFormat().resolvedOptions().timeZone
@@ -106,7 +129,47 @@ function size(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
 }
 
-export default function Delivery({ datasetId }: { datasetId: string }) {
+/** "“FY24 Review” for Acme, by Mishra & Co": whichever of it is said. */
+function carries(s: { title?: string; client?: string; agency_name?: string }) {
+  return [
+    s.title?.trim() && `“${s.title.trim()}”`,
+    s.client?.trim() && `for ${s.client.trim()}`,
+    s.agency_name?.trim() && `by ${s.agency_name.trim()}`,
+  ]
+    .filter(Boolean)
+    .join(' ')
+}
+
+/** What a schedule set up now would put on its reports, in words. */
+function willSay(kind: string, settings?: ReportSettings): string {
+  const names = {
+    client: settings?.client_name,
+    agency_name: settings?.agency_name,
+  }
+  const said = carries(
+    kind === 'report' ? { title: settings?.title, ...names } : names,
+  )
+  if (!said) return 'No names are filled in above, so its reports carry none.'
+  return `Its reports will be ${said}, as filled in above. Changing that later does not change a schedule already set up.`
+}
+
+/**
+ * With a dataset, the reports made from it and the schedules on it, and
+ * the others one click away. Without one, everything there is: a report
+ * outlives the data it was made from, and has to be reachable when that
+ * is gone.
+ */
+export default function Delivery({
+  datasetId = '',
+  settings,
+  built = 0,
+}: {
+  datasetId?: string
+  /** What a schedule set up here will ask for. */
+  settings?: ReportSettings
+  /** Goes up when a report has been built, to look again. */
+  built?: number
+}) {
   const [artifacts, setArtifacts] = useState<Artifact[] | null>(null)
   const [schedules, setSchedules] = useState<Schedule[]>([])
   // Why this server cannot email anybody, or empty if it can.
@@ -121,16 +184,19 @@ export default function Delivery({ datasetId }: { datasetId: string }) {
   const [link, setLink] = useState<{ id: string; url: string; expires: number } | null>(null)
   const [copied, setCopied] = useState(false)
 
+  const [everything, setEverything] = useState(!datasetId)
+  const [wanted, setWanted] = useState('')
+  const [atMost, setAtMost] = useState(FIRST)
+
   const [cadence, setCadence] = useState('weekly')
   const [kind, setKind] = useState('health-report')
   const [hour, setHour] = useState(7)
   const [recipients, setRecipients] = useState('')
 
   const load = useCallback(async () => {
-    if (!datasetId) return
     try {
       const [a, s] = await Promise.all([
-        apiGet<{ artifacts: Artifact[] }>(`/api/artifacts?dataset_id=${datasetId}`),
+        apiGet<{ artifacts: Artifact[] }>('/api/artifacts'),
         apiGet<{ schedules: Schedule[]; cannot_email?: string }>(
           '/api/schedules',
         ),
@@ -140,26 +206,20 @@ export default function Delivery({ datasetId }: { datasetId: string }) {
       // throws takes the whole Reports page down with it, and the
       // report the user came for is the thing they lose.
       setArtifacts(Array.isArray(a?.artifacts) ? a.artifacts : [])
-      setSchedules(
-        Array.isArray(s?.schedules)
-          ? s.schedules.filter((x) => x.dataset_id === datasetId)
-          : [],
-      )
+      setSchedules(Array.isArray(s?.schedules) ? s.schedules : [])
       setCannotEmail(s?.cannot_email ?? '')
     } catch (e) {
       setError({
         about: 'reports',
         message: e instanceof Error ? e.message : String(e),
       })
-      setArtifacts([])
+      setArtifacts((before) => before ?? [])
     }
-  }, [datasetId])
+  }, [])
 
   useEffect(() => {
-    setLink(null)
-    setArtifacts(null)
     void load()
-  }, [load])
+  }, [load, built])
 
   const act = async (tag: string, fn: () => Promise<unknown>) => {
     setBusy(tag)
@@ -179,8 +239,10 @@ export default function Delivery({ datasetId }: { datasetId: string }) {
 
   const download = (art: Artifact) =>
     act(`get:${art.artifact_id}`, async () => {
-      const blob = await apiBlob(`/api/artifacts/${art.artifact_id}/download`)
-      downloadBlob(blob, art.filename)
+      const { blob } = await apiFile(
+        `/api/artifacts/${art.artifact_id}/download`,
+      )
+      saveFile({ blob, filename: art.filename })
     })
 
   const share = (art: Artifact) =>
@@ -222,9 +284,28 @@ export default function Delivery({ datasetId }: { datasetId: string }) {
           .split(',')
           .map((r) => r.trim())
           .filter(Boolean),
+        params: settings ?? {},
       })
       setRecipients('')
     })
+
+  const inView = <T extends { dataset_id: string }>(all: T[]) =>
+    everything ? all : all.filter((x) => x.dataset_id === datasetId)
+  const all = artifacts ?? []
+  const here = inView(all)
+  const elsewhere = all.length - inView(all).length
+  const find = wanted.trim().toLowerCase()
+  const found = here.filter((art) =>
+    [art.title, art.client, art.dataset, art.filename].some((x) =>
+      x?.toLowerCase().includes(find),
+    ),
+  )
+  const shownSchedules = inView(schedules)
+
+  // Nothing is loaded and nothing has been made: there is nothing here to
+  // say that the page above does not.
+  if (!datasetId && !error.message && !all.length && !schedules.length)
+    return null
 
   const input =
     'rounded-lg border border-edge bg-panel2 px-3 py-2 text-sm text-ink placeholder:text-mute focus:border-accent focus:outline-none'
@@ -239,19 +320,47 @@ export default function Delivery({ datasetId }: { datasetId: string }) {
 
       <Panel
         title="Reports you have built"
-        subtitle="Kept for 30 days, then removed — a report is a photograph of the data at a moment, and an old one misleads."
+        subtitle="Kept for 30 days, or for as long as a link to one works, then removed. A report is a photograph of the data at a moment, and an old one misleads."
+        right={
+          datasetId && (elsewhere > 0 || everything) ? (
+            <Btn
+              size="sm"
+              variant="ghost"
+              onClick={() => {
+                setEverything((x) => !x)
+                setAtMost(FIRST)
+              }}
+            >
+              {everything ? 'Only this dataset' : `Show all ${all.length}`}
+            </Btn>
+          ) : undefined
+        }
       >
+        {here.length > FIRST && (
+          <input
+            type="search"
+            aria-label="Find a report"
+            placeholder="Find by client, title or file…"
+            value={wanted}
+            onChange={(e) => setWanted(e.target.value)}
+            className={`mb-3 w-full ${input}`}
+          />
+        )}
         {artifacts === null ? (
           <p className="text-sm text-mute">Loading…</p>
-        ) : artifacts.length === 0 ? (
+        ) : here.length === 0 ? (
           <EmptyState
             title="Nothing built yet"
             hint="Generate a report above and it will be kept here, ready to download again or send to someone without an account."
             icon={<Clock className="h-6 w-6" />}
           />
+        ) : found.length === 0 ? (
+          <p className="text-sm text-mute">
+            No report here matches “{wanted.trim()}”.
+          </p>
         ) : (
           <ul className="space-y-2">
-            {artifacts.map((art) => (
+            {found.slice(0, atMost).map((art) => (
               <li
                 key={art.artifact_id}
                 className="rounded-xl border border-edge bg-panel2 px-4 py-3"
@@ -259,6 +368,12 @@ export default function Delivery({ datasetId }: { datasetId: string }) {
                 <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
                   <span className="text-sm font-semibold text-ink">
                     {art.title || KIND_LABEL[art.kind] || art.kind}
+                    {art.client && (
+                      <span className="font-normal text-ink2">
+                        {' '}
+                        for {art.client}
+                      </span>
+                    )}
                   </span>
                   <Badge>{art.format.toUpperCase()}</Badge>
                   {art.shares_revoked ? (
@@ -269,10 +384,16 @@ export default function Delivery({ datasetId }: { datasetId: string }) {
                     </Badge>
                   ) : null}
                   <span className="ml-auto text-xs text-mute">
+                    {everything && art.dataset && `${art.dataset} · `}
                     {size(art.size_bytes)} · built {when(art.created_at)} ·
                     removed {when(art.expires_at)}
                   </span>
                 </div>
+                {!!art.skipped?.length && (
+                  <p className="mt-1 text-[11px] text-amber">
+                    Built without its {joinAnd(art.skipped.map(reportPart), 9)}.
+                  </p>
+                )}
 
                 <div className="mt-2.5 flex flex-wrap gap-2">
                   <Btn
@@ -361,148 +482,173 @@ export default function Delivery({ datasetId }: { datasetId: string }) {
             ))}
           </ul>
         )}
-      </Panel>
-
-      <Panel
-        title="Send it on a schedule"
-        subtitle="A report that arrives on its own, without anyone opening the app."
-        className="mt-5"
-      >
-        {error.about === 'schedules' && (
-          <div className="mb-4">
-            <ErrorBox message={error.message} />
+        {found.length > atMost && (
+          <div className="mt-3 text-center">
+            <Btn
+              size="sm"
+              variant="ghost"
+              onClick={() => setAtMost((n) => n + 5 * FIRST)}
+            >
+              Show more ({found.length - atMost} left)
+            </Btn>
           </div>
         )}
-        {schedules.length > 0 && (
-          <ul className="mb-4 space-y-2">
-            {schedules.map((s) => (
-              <li
-                key={s.schedule_id}
-                className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-xl border border-edge bg-panel2 px-4 py-3"
-              >
-                <CalendarClock className="h-4 w-4 shrink-0 text-accent" />
-                <span className="text-sm text-ink">
-                  {KIND_LABEL[s.kind] ?? s.kind},{' '}
-                  {CADENCE_LABEL[s.cadence] ?? s.cadence} at {clockOf(s)}
-                </span>
-                {s.recipients.length > 0 ? (
-                  <Badge tone="teal">
-                    <span className="flex items-center gap-1">
-                      <Mail className="h-3 w-3" />
-                      {s.recipients.join(', ')}
-                    </span>
-                  </Badge>
-                ) : (
-                  <Badge>waits here</Badge>
-                )}
-                <span className="ml-auto text-xs text-mute">
-                  {s.paused
-                    ? 'paused'
-                    : // Late, and made as soon as the server gets to it.
-                      s.next_run_at * 1000 < Date.now() + 60_000
-                      ? 'next in a few minutes'
-                      : `next ${when(s.next_run_at)}`}
-                  {s.last_status && ` · last: ${s.last_status}`}
-                </span>
-                <Btn
-                  size="sm"
-                  variant="ghost"
-                  disabled={!!busy}
-                  onClick={() =>
-                    act(`sched:${s.schedule_id}`, () =>
-                      apiDelete(`/api/schedules/${s.schedule_id}`),
-                    )
-                  }
+      </Panel>
+
+      {(datasetId || shownSchedules.length > 0) && (
+        <Panel
+          title={datasetId ? 'Send it on a schedule' : 'Scheduled reports'}
+          subtitle="A report that arrives on its own, without anyone opening the app."
+          className="mt-5"
+        >
+          {error.about === 'schedules' && (
+            <div className="mb-4">
+              <ErrorBox message={error.message} />
+            </div>
+          )}
+          {shownSchedules.length > 0 && (
+            <ul className="mb-4 space-y-2">
+              {shownSchedules.map((s) => (
+                <li
+                  key={s.schedule_id}
+                  className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-xl border border-edge bg-panel2 px-4 py-3"
                 >
-                  Remove
-                </Btn>
-                {s.paused && (
-                  <div className="w-full pt-1">
-                    <Notice>
-                      {s.paused}{' '}
-                      <Link
-                        to="/account"
-                        className="font-semibold text-accent hover:underline"
-                      >
-                        See plans
-                      </Link>
-                    </Notice>
-                  </div>
-                )}
-              </li>
-            ))}
-          </ul>
-        )}
-
-        <div className="flex flex-wrap items-end gap-3">
-          <div>
-            <label className="mb-1 block text-xs text-mute" htmlFor="sched-kind">
-              Report
-            </label>
-            <select
-              id="sched-kind"
-              value={kind}
-              onChange={(e) => setKind(e.target.value)}
-              className={input}
-            >
-              <option value="health-report">Health report</option>
-              <option value="report">Analysis report</option>
-            </select>
-          </div>
-          <div>
-            <label className="mb-1 block text-xs text-mute" htmlFor="sched-cadence">
-              How often
-            </label>
-            <select
-              id="sched-cadence"
-              value={cadence}
-              onChange={(e) => setCadence(e.target.value)}
-              className={input}
-            >
-              <option value="daily">Every day</option>
-              <option value="weekly">Every Monday</option>
-              <option value="monthly">On the 1st of the month</option>
-            </select>
-          </div>
-          <div>
-            <label className="mb-1 block text-xs text-mute" htmlFor="sched-hour">
-              At
-            </label>
-            <select
-              id="sched-hour"
-              value={hour}
-              onChange={(e) => setHour(Number(e.target.value))}
-              className={input}
-            >
-              {Array.from({ length: 24 }, (_, h) => (
-                <option key={h} value={h}>
-                  {String(h).padStart(2, '0')}:00
-                </option>
+                  <CalendarClock className="h-4 w-4 shrink-0 text-accent" />
+                  <span className="text-sm text-ink">
+                    {KIND_LABEL[s.kind] ?? s.kind},{' '}
+                    {CADENCE_LABEL[s.cadence] ?? s.cadence} at {clockOf(s)}
+                  </span>
+                  {s.recipients.length > 0 ? (
+                    <Badge tone="teal">
+                      <span className="flex items-center gap-1">
+                        <Mail className="h-3 w-3" />
+                        {s.recipients.join(', ')}
+                      </span>
+                    </Badge>
+                  ) : (
+                    <Badge>waits here</Badge>
+                  )}
+                  <span className="ml-auto text-xs text-mute">
+                    {s.paused
+                      ? 'paused'
+                      : // Late, and made as soon as the server gets to it.
+                        s.next_run_at * 1000 < Date.now() + 60_000
+                        ? 'next in a few minutes'
+                        : `next ${when(s.next_run_at)}`}
+                    {s.last_status && ` · last: ${s.last_status}`}
+                  </span>
+                  <Btn
+                    size="sm"
+                    variant="ghost"
+                    disabled={!!busy}
+                    onClick={() =>
+                      act(`sched:${s.schedule_id}`, () =>
+                        apiDelete(`/api/schedules/${s.schedule_id}`),
+                      )
+                    }
+                  >
+                    Remove
+                  </Btn>
+                  {(carries(s) || (everything && s.dataset)) && (
+                    <p className="w-full text-xs text-mute">
+                      {[everything && s.dataset, carries(s)]
+                        .filter(Boolean)
+                        .join(' · ')}
+                    </p>
+                  )}
+                  {s.paused && (
+                    <div className="w-full pt-1">
+                      <Notice>
+                        {s.paused}{' '}
+                        <Link
+                          to="/account"
+                          className="font-semibold text-accent hover:underline"
+                        >
+                          See plans
+                        </Link>
+                      </Notice>
+                    </div>
+                  )}
+                </li>
               ))}
-            </select>
-          </div>
-          <div className="min-w-[14rem] flex-1">
-            <label className="mb-1 block text-xs text-mute" htmlFor="sched-to">
-              Email it to (optional, comma separated)
-            </label>
-            <input
-              id="sched-to"
-              value={recipients}
-              onChange={(e) => setRecipients(e.target.value)}
-              placeholder="cfo@client.com"
-              className={`w-full ${input}`}
-            />
-          </div>
-          <Btn onClick={addSchedule} disabled={!!busy || !datasetId}>
-            {busy === 'schedule' ? 'Adding…' : 'Add schedule'}
-          </Btn>
-        </div>
-        <p className="mt-2 text-xs text-mute">
-          {cannotEmail
-            ? `Reports cannot be emailed yet: ${cannotEmail}. They are still built on time and wait here for you.`
-            : 'Left without an address, the report is still built on time and waits here for you.'}
-        </p>
-      </Panel>
+            </ul>
+          )}
+
+          {datasetId && (
+            <>
+              <div className="flex flex-wrap items-end gap-3">
+                <div>
+                  <label className="mb-1 block text-xs text-mute" htmlFor="sched-kind">
+                    Report
+                  </label>
+                  <select
+                    id="sched-kind"
+                    value={kind}
+                    onChange={(e) => setKind(e.target.value)}
+                    className={input}
+                  >
+                    <option value="health-report">Health report</option>
+                    <option value="report">Analysis report</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs text-mute" htmlFor="sched-cadence">
+                    How often
+                  </label>
+                  <select
+                    id="sched-cadence"
+                    value={cadence}
+                    onChange={(e) => setCadence(e.target.value)}
+                    className={input}
+                  >
+                    <option value="daily">Every day</option>
+                    <option value="weekly">Every Monday</option>
+                    <option value="monthly">On the 1st of the month</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs text-mute" htmlFor="sched-hour">
+                    At
+                  </label>
+                  <select
+                    id="sched-hour"
+                    value={hour}
+                    onChange={(e) => setHour(Number(e.target.value))}
+                    className={input}
+                  >
+                    {Array.from({ length: 24 }, (_, h) => (
+                      <option key={h} value={h}>
+                        {String(h).padStart(2, '0')}:00
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className="min-w-[14rem] flex-1">
+                  <label className="mb-1 block text-xs text-mute" htmlFor="sched-to">
+                    Email it to (optional, comma separated)
+                  </label>
+                  <input
+                    id="sched-to"
+                    value={recipients}
+                    onChange={(e) => setRecipients(e.target.value)}
+                    placeholder="cfo@client.com"
+                    className={`w-full ${input}`}
+                  />
+                </div>
+                <Btn onClick={addSchedule} disabled={!!busy}>
+                  {busy === 'schedule' ? 'Adding…' : 'Add schedule'}
+                </Btn>
+              </div>
+              <p className="mt-2 text-xs text-mute">
+                {willSay(kind, settings)}{' '}
+                {cannotEmail
+                  ? `Reports cannot be emailed yet: ${cannotEmail}. They are still built on time and wait here for you.`
+                  : 'Left without an address, the report is still built on time and waits here for you.'}
+              </p>
+            </>
+          )}
+        </Panel>
+      )}
     </>
   )
 }

@@ -33,16 +33,26 @@ export function isPlanLimit(message: string): boolean {
   return planLimits.has(message)
 }
 
+/** "Client name: …" for one field of a form. Without the name, "String
+ *  should have at most 120 characters" is about any of them. */
+function fieldSaid(entry: unknown): string {
+  const { loc, msg } = (entry ?? {}) as { loc?: unknown; msg?: unknown }
+  if (typeof msg !== 'string') return ''
+  const said = msg.replace(/^Value error, /, '')
+  // The first part says where it was sent, such as "body".
+  const field = (Array.isArray(loc) ? loc.slice(1) : [])
+    .filter((part) => typeof part === 'string')
+    .join(' ')
+    .replace(/_/g, ' ')
+  return field ? `${field[0].toUpperCase()}${field.slice(1)}: ${said}` : said
+}
+
 /** What went wrong, in words, whichever way the server put it. */
 function explain(body: unknown): string {
   const detail = (body as { detail?: unknown } | null)?.detail
   if (typeof detail === 'string') return detail
   // A form the server could not accept: one entry for each field.
-  if (Array.isArray(detail))
-    return detail
-      .map((d) => (d as { msg?: string } | null)?.msg)
-      .filter(Boolean)
-      .join('; ')
+  if (Array.isArray(detail)) return detail.map(fieldSaid).filter(Boolean).join('; ')
   // A refusal that carries more than its sentence, such as a plan limit.
   const error = (detail as { error?: unknown } | null | undefined)?.error
   return typeof error === 'string' ? error : ''
@@ -117,11 +127,35 @@ export async function apiUpload<T>(path: string, file: File): Promise<T> {
   )
 }
 
-export async function apiBlob(
+/** A file the server made. */
+export interface Download {
+  blob: Blob
+  /** What it is called: who it is for, what is in it and the day. The
+   *  page does not make one up, because it does not know all three. */
+  filename: string
+  /** Parts of a report that could not be made, by the server's names. */
+  skipped: string[]
+}
+
+/** The name in a Content-Disposition header: the real one, in whatever
+ *  script it is, or the plain spelling that stands in for it. */
+function nameIn(header: string | null): string {
+  const real = /filename\*=UTF-8''([^;]+)/i.exec(header ?? '')
+  if (real) {
+    try {
+      return decodeURIComponent(real[1])
+    } catch {
+      /* Not written by the app. */
+    }
+  }
+  return /filename="([^"]*)"/i.exec(header ?? '')?.[1] ?? ''
+}
+
+export async function apiFile(
   path: string,
   method: 'GET' | 'POST' = 'GET',
   body?: unknown,
-): Promise<Blob> {
+): Promise<Download> {
   const res = await send(path, {
     method,
     headers:
@@ -130,16 +164,27 @@ export async function apiBlob(
         : authHeaders(),
     body: method === 'POST' ? JSON.stringify(body ?? {}) : undefined,
   })
-  return res.blob()
+  return {
+    blob: await res.blob(),
+    filename: nameIn(res.headers.get('Content-Disposition')),
+    skipped: (res.headers.get('X-Skipped-Sections') ?? '')
+      .split(',')
+      .filter(Boolean),
+  }
 }
 
-export function downloadBlob(blob: Blob, filename: string) {
+/** How long the file stays in memory once it has been handed over. */
+export const RELEASE_AFTER_MS = 40_000
+
+export function saveFile({ blob, filename }: Pick<Download, 'blob' | 'filename'>) {
   const url = URL.createObjectURL(blob)
   const a = document.createElement('a')
   a.href = url
-  a.download = filename
+  a.download = filename || 'report'
   a.click()
-  URL.revokeObjectURL(url)
+  // Not at once: a browser may begin to read it only after the click has
+  // returned, and then finds nothing there.
+  window.setTimeout(() => URL.revokeObjectURL(url), RELEASE_AFTER_MS)
 }
 
 // ── shared types ─────────────────────────────────────────
@@ -151,6 +196,8 @@ export interface DatasetMeta {
   rows: number
   cols: number
   warnings: string[]
+  /** When it is deleted by itself, in seconds. 0 is never. */
+  removed_at?: number
 }
 
 export interface TableData {

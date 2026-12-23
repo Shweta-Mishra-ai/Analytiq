@@ -1,10 +1,10 @@
 import { useEffect, useRef, useState } from 'react'
 import { Send, Trash2 } from 'lucide-react'
-import ReactMarkdown from 'react-markdown'
 import { apiGet, apiPost, type Field, type TableData } from '../api/client'
 import type { Figure } from '../types'
 import { useApp } from '../store/app'
 import DataTable from '../components/DataTable'
+import Markdown from '../components/Markdown'
 import PlotlyChart from '../components/PlotlyChart'
 import { NeedData, PageHeader } from '../components/Ui'
 import * as fmt from '../lib/format'
@@ -173,9 +173,7 @@ export default function ChatPage() {
             }`}
           >
             {m.text && (
-              <div className="prose prose-sm prose-invert max-w-none text-sm [&_p]:my-1 [&_ul]:my-1">
-                <ReactMarkdown>{m.text}</ReactMarkdown>
-              </div>
+              <Markdown>{m.text}</Markdown>
             )}
             {m.figure && (
               <div className="mt-2 h-80">
@@ -205,6 +203,7 @@ export default function ChatPage() {
         className="mt-2 flex gap-2"
       >
         <input
+          aria-label="Your question"
           value={input}
           onChange={(e) => setInput(e.target.value)}
           placeholder="e.g. 'Show average salary by department as a bar chart'"
@@ -212,6 +211,7 @@ export default function ChatPage() {
         />
         <button
           type="submit"
+          aria-label="Send"
           disabled={busy || !input.trim()}
           className="rounded-xl bg-accent px-4 text-white disabled:opacity-40"
         >

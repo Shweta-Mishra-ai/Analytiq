@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
-import { useNavigate } from 'react-router-dom'
+import { Link, useNavigate } from 'react-router-dom'
 import { UploadCloud, Trash2, FileSpreadsheet, ScanText, FileVideo } from 'lucide-react'
 import {
   apiDelete,
@@ -13,6 +13,10 @@ import { aiCost, chosen, tooLarge, useAccount } from '../lib/useAccount'
 import WarehouseSource from '../components/WarehouseSource'
 import DataTable from '../components/DataTable'
 import { Btn, ErrorBox, PageHeader, Panel, Spinner } from '../components/Ui'
+import { day } from '../lib/format'
+
+/** Near enough to its last day for the date to stand out. */
+const SOON_MS = 7 * 86_400_000
 
 /** What the page says it does, with the limits that apply to whoever is
  *  reading it. It told every account "up to 200 MB". */
@@ -127,7 +131,7 @@ export default function UploadPage() {
     // client's data was gone.
     if (
       !window.confirm(
-        `Delete “${m.filename}”? Any scheduled reports on it stop too. This cannot be undone.`,
+        `Delete “${m.filename}”? Any scheduled reports on it stop too. Reports already built from it stay on the Reports page until they expire. This cannot be undone.`,
       )
     )
       return
@@ -265,6 +269,7 @@ export default function UploadPage() {
 
       <div className="mt-6">
         <WarehouseSource
+          customer={!!account?.metered}
           onImported={(m) => {
             setDataset(m)
             setError('')
@@ -274,6 +279,19 @@ export default function UploadPage() {
 
       {recent.length > 0 && (
         <Panel title="Recent datasets" className="mt-6">
+          {account?.metered && !!account.data_days && (
+            <p className="mb-3 text-xs text-mute">
+              The {account.plan_label} plan keeps a dataset for{' '}
+              {account.data_days} days. A paid plan keeps it for as long as
+              you are on it.{' '}
+              <Link
+                to="/account"
+                className="font-semibold text-accent hover:underline"
+              >
+                See plans
+              </Link>
+            </p>
+          )}
           <div className="space-y-1.5">
             {recent.map((m) => (
               <div
@@ -293,6 +311,17 @@ export default function UploadPage() {
                   <span className="shrink-0 text-xs opacity-70">
                     {m.rows.toLocaleString()} × {m.cols}
                   </span>
+                  {!!m.removed_at && (
+                    <span
+                      className={`ml-auto shrink-0 text-xs ${
+                        m.removed_at * 1000 - Date.now() < SOON_MS
+                          ? 'text-amber'
+                          : 'opacity-70'
+                      }`}
+                    >
+                      Removed on {day(m.removed_at)}
+                    </span>
+                  )}
                 </button>
                 <button
                   title="Delete dataset"

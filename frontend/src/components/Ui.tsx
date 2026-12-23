@@ -246,7 +246,7 @@ export function Btn({
     <button
       onClick={onClick}
       disabled={disabled}
-      className={`rounded-lg font-semibold transition disabled:cursor-not-allowed disabled:opacity-40 ${styles[variant]} ${sizes[size]} ${className}`}
+      className={`inline-flex items-center justify-center gap-1.5 rounded-lg font-semibold transition disabled:cursor-not-allowed disabled:opacity-40 ${styles[variant]} ${sizes[size]} ${className}`}
     >
       {children}
     </button>

@@ -17,6 +17,7 @@ const DAY = 86400
 
 const artifact = {
   artifact_id: 'a1',
+  dataset_id: 'ds1',
   kind: 'health-report',
   format: 'pdf',
   filename: 'health.pdf',
@@ -82,6 +83,72 @@ describe('reports that were already built', () => {
     vi.spyOn(client, 'apiGet').mockResolvedValue({ oops: true } as never)
     render(<Delivery datasetId="ds1" />)
     expect(await screen.findByText(/Nothing built yet/)).toBeTruthy()
+  })
+})
+
+describe('finding one', () => {
+  const others = Array.from({ length: 12 }, (_, i) => ({
+    ...artifact,
+    artifact_id: `b${i}`,
+    dataset_id: 'other',
+    dataset: 'march.csv',
+    title: `Review ${i}`,
+    client: i === 11 ? 'Globex' : 'Acme',
+  }))
+
+  it('shows this dataset’s, with the others one click away', async () => {
+    mockGets([artifact, ...others])
+    render(<Delivery datasetId="ds1" />)
+    expect(await screen.findByText('Health report')).toBeTruthy()
+    expect(screen.queryByText(/Review 0/)).toBeNull()
+
+    await userEvent.click(screen.getByRole('button', { name: 'Show all 13' }))
+    expect(screen.getAllByText(/march\.csv/)).toHaveLength(9)
+    // Ten at first, and the rest when they are wanted.
+    expect(screen.queryByText(/Review 11/)).toBeNull()
+    await userEvent.click(screen.getByRole('button', { name: /Show more \(3 left/ }))
+    expect(screen.getByText(/Review 11/)).toBeTruthy()
+
+    await userEvent.click(
+      screen.getByRole('button', { name: 'Only this dataset' }),
+    )
+    expect(screen.queryByText(/Review 0/)).toBeNull()
+  })
+
+  it('by its client, among many', async () => {
+    mockGets(others)
+    render(<Delivery />)
+    await userEvent.type(await screen.findByLabelText('Find a report'), 'glob')
+    expect(screen.getByText(/Review 11/)).toBeTruthy()
+    expect(screen.getAllByRole('button', { name: /Download/ })).toHaveLength(1)
+    await userEvent.type(screen.getByLabelText('Find a report'), 'xyz')
+    expect(screen.getByText('No report here matches “globxyz”.')).toBeTruthy()
+  })
+
+  it('says who it was for and what it had to go without', async () => {
+    mockGets([{ ...artifact, client: 'Acme', skipped: ['forecast'] }])
+    render(<Delivery datasetId="ds1" />)
+    expect(await screen.findByText('for Acme')).toBeTruthy()
+    expect(screen.getByText('Built without its outlook.')).toBeTruthy()
+  })
+
+  it('saves it under its own name', async () => {
+    mockGets([{ ...artifact, filename: 'Acme - Health.pdf' }])
+    const blob = new Blob(['x'])
+    vi.spyOn(client, 'apiFile').mockResolvedValue({
+      blob,
+      filename: '',
+      skipped: [],
+    })
+    const save = vi.spyOn(client, 'saveFile').mockImplementation(() => {})
+    render(<Delivery datasetId="ds1" />)
+    await userEvent.click(await screen.findByRole('button', { name: /Download/ }))
+    await waitFor(() =>
+      expect(save).toHaveBeenCalledWith({
+        blob,
+        filename: 'Acme - Health.pdf',
+      }),
+    )
   })
 })
 
@@ -152,6 +219,46 @@ describe('schedules', () => {
       // Nine o'clock here. The server's own clock is somewhere else.
       timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
     })
+  })
+
+  it('asks for what the page asks for, and says so', async () => {
+    /* Whatever was typed on the page went on the reports downloaded from
+       it. The one that arrived on Monday was "Data Analysis Report", for
+       nobody, by nobody. */
+    mockGets([])
+    const post = vi.spyOn(client, 'apiPost').mockResolvedValue({} as never)
+    const settings = {
+      title: 'FY24 Review',
+      client_name: 'Acme',
+      agency_name: 'Mishra & Co',
+      include_ml: true,
+    }
+    render(<Delivery datasetId="ds1" settings={settings} />)
+    expect(
+      await screen.findByText(/reports will be for Acme by Mishra & Co, as/),
+    ).toBeTruthy()
+    await userEvent.selectOptions(screen.getByLabelText('Report'), 'report')
+    expect(
+      screen.getByText(/be “FY24 Review” for Acme by Mishra & Co, as filled/),
+    ).toBeTruthy()
+    await userEvent.click(screen.getByRole('button', { name: /Add schedule/ }))
+    await waitFor(() => expect(post).toHaveBeenCalled())
+    expect(post.mock.calls[0][1]).toMatchObject({ params: settings })
+  })
+
+  it('says when its reports will carry no name', async () => {
+    mockGets([], [{ ...schedule, client: 'Acme', agency_name: 'M & Co' }])
+    render(
+      <Delivery
+        datasetId="ds1"
+        settings={{ title: 'T', client_name: ' ', agency_name: '' }}
+      />,
+    )
+    expect(
+      await screen.findByText(/No names are filled in above/),
+    ).toBeTruthy()
+    // One that is already set up keeps those it was given.
+    expect(await screen.findByText('for Acme by M & Co')).toBeTruthy()
   })
 
   it('names the day, and whose clock the hour is on', async () => {

@@ -33,6 +33,7 @@ const account = {
   used: { datasets: 1, reports: 1, models: 0 },
   remaining: { datasets: 2, reports_per_month: 2, models_per_month: 2 },
   metered: true,
+  data_days: 30,
 }
 
 const catalogue = {
@@ -50,6 +51,7 @@ const catalogue = {
       scheduled_reports: 0,
       share_links: 3,
       branding: true,
+      data_days: 30,
       notes: 'Enough to judge the product on.',
     },
     {
@@ -65,6 +67,7 @@ const catalogue = {
       scheduled_reports: 10,
       share_links: 200,
       branding: false,
+      data_days: 0,
       notes: 'For one freelancer and their clients.',
     },
   ],
@@ -439,13 +442,29 @@ describe('an account that already subscribes', () => {
     expect(href).toHaveBeenCalledWith('https://portal.test/p/1')
   })
 
-  it('says plainly that cancelling keeps the data', async () => {
-    mockApi({ subscription: subscribed })
+  it('says plainly what cancelling does to the data', async () => {
+    /* "Your data stays where it is", it said, and thirty days later the
+       data was deleted. */
+    mockApi({ subscription: { ...subscribed, cancels_at: 1893456000 } })
     render(<AccountPage />)
 
     expect(
-      await screen.findByText(/your data stays where it is/i),
+      await screen.findByText(/Free plan, which keeps your data for 30 days/),
     ).toBeTruthy()
+    expect(
+      screen.getByText(/kept for another 30 days after that and then deleted/),
+    ).toBeTruthy()
+    expect(screen.queryByText(/stays where it is/)).toBeNull()
+  })
+
+  it('says it stays on a server that deletes nothing', async () => {
+    const [free, solo] = catalogue.plans
+    mockApi({
+      subscription: { ...subscribed, cancels_at: 1893456000 },
+      catalogue: { ...catalogue, plans: [{ ...free, data_days: 0 }, solo] },
+    })
+    render(<AccountPage />)
+    expect(await screen.findAllByText(/stays where it is/)).toHaveLength(2)
   })
 })
 

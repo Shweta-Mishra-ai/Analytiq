@@ -276,8 +276,10 @@ def list_schedules(owner: str = Depends(current_owner)):
     paused = schedules.paused(owner, mine)
     out = []
     for s in mine:
+        meta = datasets.get_meta(owner, s.dataset_id)
         out.append({
             "schedule_id": s.schedule_id, "dataset_id": s.dataset_id,
+            "dataset": getattr(meta, "filename", ""),
             "kind": s.kind, "cadence": s.cadence, "hour": s.hour,
             "timezone": s.timezone,
             "recipients": s.recipients, "enabled": s.enabled,

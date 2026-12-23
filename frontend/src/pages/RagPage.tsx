@@ -17,31 +17,42 @@ import {
   FileOutput,
   Download,
 } from 'lucide-react'
-import ReactMarkdown from 'react-markdown'
 import {
-  apiBlob,
   apiDelete,
+  apiFile,
   apiGet,
   apiPost,
   apiUpload,
-  downloadBlob,
+  saveFile,
 } from '../api/client'
-import { Btn, ErrorBox, PageHeader, Panel, Spinner } from '../components/Ui'
-import { chosen, tooLarge, useAccount } from '../lib/useAccount'
+import Markdown from '../components/Markdown'
+import ReportNames from '../components/ReportNames'
+import {
+  Btn,
+  ErrorBox,
+  Notice,
+  PageHeader,
+  Panel,
+  Spinner,
+} from '../components/Ui'
+import { count, day } from '../lib/format'
+import {
+  chosen,
+  reportCost,
+  tooLarge,
+  useAccount,
+  type Account,
+} from '../lib/useAccount'
+import { useKept } from '../lib/useKept'
+import { useSignature, type Signature } from '../lib/useSignature'
 
 interface Kb {
   kb_id: string
   name: string
   files: number
   chunks: number
-}
-
-interface KbDetail {
-  kb_id: string
-  name: string
-  embedder: string
-  chunks: number
-  files: { filename: string; kind: string; chunks: number }[]
+  /** When it is deleted by itself, in seconds. 0 is never. */
+  removed_at?: number
 }
 
 interface Source {
@@ -49,6 +60,29 @@ interface Source {
   source: string
   locator: string
   excerpt?: string
+}
+
+/** The last report written on a set. It stays with the set. */
+interface Report {
+  title?: string
+  markdown: string
+  sources?: Source[]
+  /** When, in seconds. */
+  written_at?: number
+}
+
+interface KbDetail {
+  kb_id: string
+  name: string
+  embedder: string
+  chunks: number
+  files: {
+    filename: string
+    kind: string
+    chunks: number
+    added_at?: number
+  }[]
+  report?: Report | null
 }
 
 interface QaItem {
@@ -69,6 +103,105 @@ interface QaItem {
 const kindIcon = (kind: string) =>
   kind === 'image' ? FileImage : kind === 'video' ? FileVideo : kind === 'table' ? Table2 : FileText
 
+/** The report on a set of documents, and what its PDF will say on it. */
+function ReportPanel({
+  kb,
+  report,
+  account,
+  signature,
+  onSign,
+  onError,
+}: {
+  kb: KbDetail
+  report: Report
+  account: Account | null
+  signature: Signature
+  onSign: (part: Partial<Signature>) => void
+  onError: (message: string) => void
+}) {
+  const [busy, setBusy] = useState(false)
+  // One set is one client's, so who it is for is kept with the set.
+  const [about, change] = useKept(
+    account ? `analytiq-documents:${account.username}:${kb.kb_id}` : '',
+    { client_name: '' },
+  )
+  const added = kb.files.filter(
+    (f) => (f.added_at ?? 0) > (report.written_at ?? Infinity),
+  ).length
+
+  const download = async () => {
+    setBusy(true)
+    onError('')
+    try {
+      saveFile(
+        await apiFile(`/api/rag/kb/${kb.kb_id}/report/pdf`, 'POST', {
+          title: report.title || titleFor(kb),
+          // The report that has been read, not a second one in other words.
+          markdown: report.markdown,
+          client_name: about.client_name,
+          ...signature,
+        }),
+      )
+    } catch (e) {
+      onError(e instanceof Error ? e.message : String(e))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <Panel
+      title="Executive report"
+      subtitle={
+        report.written_at
+          ? `Written on ${day(report.written_at)}. It stays here until the next one is written.`
+          : undefined
+      }
+      right={
+        <Btn onClick={download} disabled={busy}>
+          <span className="flex items-center gap-1.5">
+            <Download className="h-4 w-4" />
+            {busy ? 'Making the PDF…' : 'Download PDF'}
+          </span>
+        </Btn>
+      }
+    >
+      {added > 0 && (
+        <div className="mb-4">
+          <Notice>
+            {added === 1 ? 'One file was' : `${count(added)} files were`} added
+            after this was written. Generate the report again to have{' '}
+            {added === 1 ? 'it' : 'them'} read into it.
+          </Notice>
+        </div>
+      )}
+      <div className="mb-5 rounded-xl border border-edge bg-panel2/40 p-4">
+        <ReportNames
+          account={account}
+          signature={signature}
+          onSign={onSign}
+          client={about.client_name}
+          onClient={(client_name) => change({ client_name })}
+        />
+      </div>
+      <Markdown>{report.markdown}</Markdown>
+      {!!report.sources?.length && (
+        // What its [1], [2]… refer to. The PDF lists them too.
+        <ul className="mt-5 space-y-1 border-t border-edge pt-3 text-[11px] text-mute">
+          {report.sources.map((s) => (
+            <li key={s.ref}>
+              [{s.ref}] {s.source}
+              {s.locator && ` · ${s.locator}`}
+            </li>
+          ))}
+        </ul>
+      )}
+    </Panel>
+  )
+}
+
+const titleFor = (kb: KbDetail) => `${kb.name} — Analysis Report`
+
 export default function RagPage() {
   const [kbs, setKbs] = useState<Kb[]>([])
   const [active, setActive] = useState<KbDetail | null>(null)
@@ -78,10 +211,10 @@ export default function RagPage() {
   const [question, setQuestion] = useState('')
   const [qa, setQa] = useState<QaItem[]>([])
   const [asking, setAsking] = useState(false)
-  const [report, setReport] = useState('')
   const [reporting, setReporting] = useState(false)
   const fileInput = useRef<HTMLInputElement>(null)
-  const { account } = useAccount()
+  const { account, reload } = useAccount()
+  const [signature, sign] = useSignature(account)
 
   const refresh = useCallback(() => {
     apiGet<{ knowledge_bases: Kb[] }>('/api/rag/kb')
@@ -97,7 +230,6 @@ export default function RagPage() {
 
   const open = (kbId: string) => {
     setQa([])
-    setReport('')
     setError('')
     void load(kbId)
   }
@@ -172,30 +304,20 @@ export default function RagPage() {
     setReporting(true)
     setError('')
     try {
-      const r = await apiPost<{ markdown: string }>(
+      const report = await apiPost<Report>(
         `/api/rag/kb/${active.kb_id}/report`,
-        { title: `${active.name} — Analysis Report` },
+        { title: titleFor(active) },
       )
-      setReport(r.markdown)
+      // On the set it was written about, which may no longer be the one
+      // that is open: a report takes a minute.
+      setActive((now) =>
+        now?.kb_id === active.kb_id ? { ...now, report } : now,
+      )
+      reload()
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e))
     } finally {
       setReporting(false)
-    }
-  }
-
-  const downloadPdf = async () => {
-    if (!active) return
-    setError('')
-    try {
-      const blob = await apiBlob(`/api/rag/kb/${active.kb_id}/report/pdf`, 'POST', {
-        title: `${active.name} — Analysis Report`,
-        // The report that has been read, not a second one in other words.
-        markdown: report,
-      })
-      downloadBlob(blob, 'rag_report.pdf')
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e))
     }
   }
 
@@ -230,6 +352,7 @@ export default function RagPage() {
             value={newName}
             onChange={(e) => setNewName(e.target.value)}
             onKeyDown={(e) => e.key === 'Enter' && create()}
+            aria-label="Name of a new set"
             placeholder="Name a new set…"
             className="min-w-0 flex-1 rounded-lg border border-edge bg-panel px-2.5 py-1.5 text-xs text-ink placeholder:text-mute focus:border-accent focus:outline-none"
           />
@@ -237,6 +360,7 @@ export default function RagPage() {
             onClick={create}
             className="rounded-lg bg-accent px-2 text-white disabled:opacity-40"
             disabled={!newName.trim()}
+            aria-label="Add the set"
           >
             <Plus className="h-4 w-4" />
           </button>
@@ -245,7 +369,7 @@ export default function RagPage() {
           {kbs.map((kb) => (
             <div
               key={kb.kb_id}
-              className={`group flex items-center justify-between rounded-lg px-3 py-2 text-xs ${
+              className={`flex items-center justify-between rounded-lg px-3 py-2 text-xs ${
                 active?.kb_id === kb.kb_id
                   ? 'bg-accent/15 text-accent'
                   : 'text-mute hover:bg-panel2 hover:text-ink'
@@ -254,13 +378,20 @@ export default function RagPage() {
               <button onClick={() => open(kb.kb_id)} className="min-w-0 flex-1 text-left">
                 <div className="truncate font-semibold">{kb.name}</div>
                 <div className="opacity-70">
-                  {kb.files} files · {kb.chunks} chunks
+                  {kb.files === 1 ? '1 file' : `${count(kb.files)} files`}
                 </div>
+                {!!kb.removed_at && (
+                  <div className="opacity-70">
+                    Removed on {day(kb.removed_at)}
+                  </div>
+                )}
               </button>
+              {/* It appeared under a mouse and nowhere else, so on a phone,
+                  and with a keyboard, a set could not be deleted. */}
               <button
                 onClick={() => remove(kb)}
-                className="hidden text-mute group-hover:block hover:text-rose"
-                title="Delete"
+                className="shrink-0 p-1 text-mute opacity-60 hover:text-rose hover:opacity-100 focus-visible:opacity-100"
+                aria-label={`Delete ${kb.name}`}
               >
                 <Trash2 className="h-3.5 w-3.5" />
               </button>
@@ -281,19 +412,20 @@ export default function RagPage() {
           subtitle="Add contracts, reports, spreadsheets, photos or video, then ask questions in plain English and get answers that cite the page they came from"
           right={
             active ? (
-              <div className="flex gap-2">
-                <Btn variant="ghost" onClick={makeReport} disabled={reporting || !active.chunks}>
+              <div className="text-right">
+                <Btn
+                  variant="ghost"
+                  onClick={makeReport}
+                  disabled={reporting || !active.chunks}
+                >
                   <span className="flex items-center gap-1.5">
-                    <FileOutput className="h-4 w-4" /> Generate report
+                    <FileOutput className="h-4 w-4" />{' '}
+                    {active.report ? 'Generate it again' : 'Generate report'}
                   </span>
                 </Btn>
-                {report && (
-                  <Btn onClick={downloadPdf}>
-                    <span className="flex items-center gap-1.5">
-                      <Download className="h-4 w-4" /> PDF
-                    </span>
-                  </Btn>
-                )}
+                <p className="mt-1 text-[11px] text-faint">
+                  {reportCost(account)}
+                </p>
               </div>
             ) : undefined
           }
@@ -372,7 +504,7 @@ export default function RagPage() {
                   {account.accepts.ai_per_video}.
                 </p>
               )}
-              {uploading && <Spinner label="Ingesting… media analysis can take a minute" />}
+              {uploading && <Spinner label="Reading… a photo or a video can take a minute" />}
               <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
                 {active.files.map((f, i) => {
                   const Icon = kindIcon(f.kind)
@@ -380,7 +512,11 @@ export default function RagPage() {
                     <div key={i} className="flex items-center gap-2 rounded-lg bg-panel2 px-3 py-2 text-xs">
                       <Icon className="h-4 w-4 shrink-0 text-accent" />
                       <span className="truncate text-ink">{f.filename}</span>
-                      <span className="ml-auto shrink-0 text-mute">{f.chunks}</span>
+                      <span className="ml-auto shrink-0 text-mute">
+                        {f.chunks === 1
+                          ? '1 passage'
+                          : `${count(f.chunks)} passages`}
+                      </span>
                     </div>
                   )
                 })}
@@ -391,6 +527,7 @@ export default function RagPage() {
             <Panel title="Ask a question">
               <div className="mb-3 flex gap-2">
                 <input
+                  aria-label="Your question"
                   value={question}
                   onChange={(e) => setQuestion(e.target.value)}
                   onKeyDown={(e) => e.key === 'Enter' && ask()}
@@ -398,6 +535,7 @@ export default function RagPage() {
                   className="flex-1 rounded-xl border border-edge bg-panel2 px-4 py-2.5 text-sm text-ink placeholder:text-mute focus:border-accent focus:outline-none"
                 />
                 <button
+                  aria-label="Ask"
                   onClick={ask}
                   disabled={asking || !question.trim() || !active.chunks}
                   className="rounded-xl bg-accent px-4 text-white disabled:opacity-40"
@@ -410,9 +548,7 @@ export default function RagPage() {
                 {qa.map((item, i) => (
                   <div key={i} className="rounded-xl border border-edge bg-panel2 p-4">
                     <div className="text-xs font-semibold text-accent">{item.question}</div>
-                    <div className="prose prose-sm prose-invert mt-2 max-w-none text-sm [&_p]:my-1">
-                      <ReactMarkdown>{item.answer}</ReactMarkdown>
-                    </div>
+                    <Markdown className="mt-2 text-sm">{item.answer}</Markdown>
                     {item.grounded === false && (
                       <div className="mt-2 text-[11px] text-mute">
                         Not answered from your documents — nothing in this
@@ -465,12 +601,16 @@ export default function RagPage() {
             </Panel>
 
             {reporting && <Spinner label="Writing the executive report…" />}
-            {report && (
-              <Panel title="Executive report">
-                <div className="prose prose-sm prose-invert max-w-none [&_h1]:text-lg [&_h2]:mt-4 [&_h2]:text-base">
-                  <ReactMarkdown>{report}</ReactMarkdown>
-                </div>
-              </Panel>
+            {active.report?.markdown && (
+              <ReportPanel
+                key={active.kb_id}
+                kb={active}
+                report={active.report}
+                account={account}
+                signature={signature}
+                onSign={sign}
+                onError={setError}
+              />
             )}
           </div>
         )}

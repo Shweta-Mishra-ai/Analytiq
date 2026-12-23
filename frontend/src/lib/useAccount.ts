@@ -28,6 +28,9 @@ export interface Account {
   remaining: Record<string, number | null>
   metered: boolean
   accepts?: Accepts
+  /** How many days data is kept after it arrives. 0 is until somebody
+   *  deletes it. */
+  data_days?: number
 }
 
 /** This account, and a way to ask again once something has been used. */
@@ -83,13 +86,25 @@ export function tooLarge(
   return byPlan ? planLimit(said) : said
 }
 
-/** What having a model read something will use up, said next to the
- *  button that does it. '' where nobody is counting. */
-export function aiCost(account: Account | null, requests?: number): string {
-  const left = account?.remaining?.ai_requests_per_month
-  if (!account?.metered || !requests || left === null || left === undefined)
-    return ''
-  return `Uses ${requests} AI ${
-    requests === 1 ? 'request' : 'requests'
+/** What something will use up, said next to the button that does it. ''
+ *  where nobody is counting. */
+function uses(
+  account: Account | null,
+  limit: string,
+  n: number | undefined,
+  one: string,
+): string {
+  const left = account?.remaining?.[limit]
+  if (!account?.metered || !n || left === null || left === undefined) return ''
+  return `Uses ${n} ${one}${
+    n === 1 ? '' : 's'
   } · ${left.toLocaleString()} left this month`
 }
+
+/** Having a model read something. */
+export const aiCost = (account: Account | null, requests?: number) =>
+  uses(account, 'ai_requests_per_month', requests, 'AI request')
+
+/** Building a report, of any kind. */
+export const reportCost = (account: Account | null) =>
+  uses(account, 'reports_per_month', 1, 'report')

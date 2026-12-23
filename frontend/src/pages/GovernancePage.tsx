@@ -32,6 +32,8 @@ interface Reidentification {
   below_floor_pct: number
   verdict: string
   explanation: string
+  /** What was counted: records, or people. */
+  unit?: string
 }
 
 interface AuditEntry {
@@ -66,7 +68,8 @@ interface Governance {
   ingested_at: string
   rows: number
   columns: number
-  retention_days: number | null
+  /** Until when the data is kept, in words. */
+  retention?: string
   retention_note: string
   dictionary: ColumnRecord[]
   direct_identifiers: string[]
@@ -81,13 +84,15 @@ const SENSITIVITY_TONE: Record<string, string> = {
   special: 'text-rose',
   direct: 'text-rose',
   'quasi-identifier': 'text-amber',
+  pseudonymous: 'text-amber',
 }
 
 const SENSITIVITY_ORDER: Record<string, number> = {
   special: 0,
   direct: 1,
   'quasi-identifier': 2,
-  none: 3,
+  pseudonymous: 3,
+  none: 4,
 }
 
 export default function GovernancePage() {
@@ -182,17 +187,14 @@ export default function GovernancePage() {
                       'Scope',
                       `${fmt.count(record.rows)} rows × ${record.columns} columns`,
                     ],
-                    [
-                      'Retention',
-                      record.retention_days
-                        ? `${record.retention_days} days`
-                        : 'Not set',
-                    ],
+                    ['Retention', record.retention || 'Not set'],
                   ] as const
                 ).map(([k, v]) => (
                   <div key={k} className="flex justify-between gap-3">
                     <dt className="shrink-0 text-mute">{k}</dt>
-                    <dd className="truncate text-right text-ink2">{v}</dd>
+                    <dd className="min-w-0 break-words text-right text-ink2">
+                      {v}
+                    </dd>
                   </div>
                 ))}
               </dl>
@@ -213,7 +215,7 @@ export default function GovernancePage() {
                           'Smallest group',
                           fmt.count(risk.k_min),
                           risk.k_min < 5 ? 'text-rose' : 'text-teal',
-                          'records sharing a profile',
+                          `${risk.unit ?? 'records'} sharing a profile`,
                         ],
                         [
                           'Unique records',
