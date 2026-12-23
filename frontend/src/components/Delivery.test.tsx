@@ -29,10 +29,32 @@ const artifact = {
   shares_revoked: false,
 }
 
-function mockGets(artifacts: unknown[], schedules: unknown[] = []) {
+const schedule = {
+  schedule_id: 's1',
+  dataset_id: 'ds1',
+  kind: 'health-report',
+  cadence: 'weekly',
+  hour: 7,
+  timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+  recipients: [] as string[],
+  enabled: true,
+  last_run_at: 0,
+  last_status: '',
+  last_artifact_id: '',
+  paused: '',
+  next_run_at: Date.now() / 1000 + 5 * DAY,
+}
+
+function mockGets(
+  artifacts: unknown[],
+  schedules: unknown[] = [],
+  cannot_email = '',
+) {
   return vi.spyOn(client, 'apiGet').mockImplementation((path: string) =>
     Promise.resolve(
-      path.startsWith('/api/artifacts') ? { artifacts } : { schedules },
+      path.startsWith('/api/artifacts')
+        ? { artifacts }
+        : { schedules, cannot_email },
     ) as never,
   )
 }
@@ -127,7 +149,73 @@ describe('schedules', () => {
       cadence: 'monthly',
       hour: 9,
       recipients: ['cfo@client.com'],
+      // Nine o'clock here. The server's own clock is somewhere else.
+      timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
     })
+  })
+
+  it('names the day, and whose clock the hour is on', async () => {
+    mockGets([], [
+      schedule,
+      { ...schedule, schedule_id: 's2', timezone: 'Asia/Tokyo' },
+      { ...schedule, schedule_id: 's3', cadence: 'monthly', timezone: '' },
+    ])
+    render(<Delivery datasetId="ds1" />)
+    expect(
+      await screen.findByText('Health report, every Monday at 07:00'),
+    ).toBeTruthy()
+    expect(screen.getByText(/every Monday at 07:00 \(Asia\/Tokyo\)/)).toBeTruthy()
+    expect(
+      screen.getByText(/on the 1st of the month at 07:00 \(server time\)/),
+    ).toBeTruthy()
+    expect(screen.getAllByText('next in 5 days')).toHaveLength(3)
+  })
+
+  it('says a late one is on its way, not when it should have been', async () => {
+    mockGets([], [{ ...schedule, next_run_at: Date.now() / 1000 - 5 }])
+    render(<Delivery datasetId="ds1" />)
+    expect(await screen.findByText('next in a few minutes')).toBeTruthy()
+  })
+
+  it('says why one is paused, and does not promise a next run', async () => {
+    mockGets([], [
+      {
+        ...schedule,
+        paused: 'The Free plan does not include scheduled reports.',
+        next_run_at: 0,
+      },
+    ])
+    render(<Delivery datasetId="ds1" />)
+    expect(await screen.findByText('paused')).toBeTruthy()
+    expect(screen.getByText(/does not include scheduled/)).toBeTruthy()
+    expect(screen.getByRole('link', { name: 'See plans' })).toBeTruthy()
+    expect(screen.queryByText(/next/)).toBeNull()
+  })
+
+  it('says before an address is typed that it cannot be emailed', async () => {
+    mockGets([], [], 'no email configured on this server')
+    render(<Delivery datasetId="ds1" />)
+    expect(
+      await screen.findByText(/cannot be emailed yet: no email configured/),
+    ).toBeTruthy()
+  })
+
+  it('answers beside the button that was pressed', async () => {
+    // At the top of the panel it was off the screen, and pressing the
+    // button looked like it did nothing.
+    mockGets([])
+    vi.spyOn(client, 'apiPost').mockRejectedValue(
+      new Error('The Free plan does not include scheduled reports.'),
+    )
+    render(<Delivery datasetId="ds1" />)
+    await userEvent.click(
+      await screen.findByRole('button', { name: /Add schedule/ }),
+    )
+    const said = await screen.findByText(/does not include scheduled/)
+    const heading = screen.getByText('Send it on a schedule')
+    expect(
+      heading.compareDocumentPosition(said) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy()
   })
 
   it('shows a schedule with no recipients as waiting here, not as sending', async () => {

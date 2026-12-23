@@ -16,8 +16,9 @@ Every refusal names the ceiling, the current usage and the plan, because
 from __future__ import annotations
 
 import logging
+from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Optional
+from typing import Iterator, NoReturn, Optional
 
 from app.config import config
 from app.services import plans
@@ -25,9 +26,27 @@ from app.services.usage import usage_store
 
 logger = logging.getLogger(__name__)
 
+# What a photo or a video costs in AI requests. A question is one call to
+# a model and so is a photo. A video is read as up to eight stills; it
+# has one flat price, because nobody can tell from a clip how many of
+# them it will come to.
+AI_PER_PHOTO = 1
+AI_PER_VIDEO = 5
+
+# How each thing that is counted is written in a sentence.
+_CALLED = {"ai_requests": "AI requests",
+           "scheduled_reports": "scheduled reports",
+           "share_links": "working share links"}
+
 
 class QuotaExceeded(Exception):
-    """A ceiling was reached. Carries what a client needs to act."""
+    """A ceiling was reached. Carries what a client needs to act.
+
+    Whichever route raises one, main.py answers it with a 402: the
+    caller can do something about this, and the something is a payment.
+    A 429 would tell them to wait, which changes nothing about a monthly
+    cap.
+    """
 
     def __init__(self, message: str, *, limit_name: str, limit: int,
                  used: int, plan: str):
@@ -71,6 +90,26 @@ def plan_for(owner: str) -> plans.Plan:
                          metered=True)
 
 
+def accepts(owner: str) -> dict:
+    """The largest things this account can send, whichever of its plan
+    and this server sets the limit, and what a model reading one costs.
+
+    For the page that takes files. It told everybody "up to 200 MB".
+    """
+    plan = plan_for(owner)
+    mb = plan.max_upload_mb or config.max_file_mb
+    return {"file_mb": min(mb, config.max_file_mb),
+            "media_mb": min(mb, config.max_media_mb),
+            "rows": min(plan.rows_per_dataset or config.max_rows,
+                        config.max_rows),
+            # What the server would take from anybody. Where that is no
+            # more, a larger plan is not the answer.
+            "server_file_mb": config.max_file_mb,
+            "server_media_mb": config.max_media_mb,
+            "ai_per_photo": AI_PER_PHOTO,
+            "ai_per_video": AI_PER_VIDEO}
+
+
 def _dataset_count(owner: str) -> int:
     from app.services.dataset_store import store
     try:
@@ -84,100 +123,200 @@ def _dataset_count(owner: str) -> int:
         return 0
 
 
-def check_new_dataset(owner: str, *, rows: int = 0, size_mb: float = 0.0
-                      ) -> None:
-    """Raise QuotaExceeded if this upload would cross a ceiling."""
+def _refuse(plan: plans.Plan, limit_name: str, used: float,
+            message: str) -> NoReturn:
+    raise QuotaExceeded(message, limit_name=limit_name,
+                        limit=int(plan.limit(limit_name) or 0),
+                        used=int(used), plan=plan.key)
+
+
+def check_file(owner: str, size_mb: float) -> None:
+    """Raise QuotaExceeded if this file is larger than the plan accepts."""
+    plan = plan_for(owner)
+    cap = plan.max_upload_mb
+    if cap is not None and size_mb > cap:
+        size = "{:.1f}".format(size_mb)
+        _refuse(plan, "max_upload_mb", size_mb,
+                "That file is {} MB and the {} plan accepts up to {} MB."
+                .format("just over {}".format(cap) if float(size) <= cap
+                        else size, plan.label, cap))
+
+
+def check_new_dataset(owner: str, *, rows: int = 0) -> None:
+    """Raise QuotaExceeded if one more dataset would cross a ceiling."""
     plan = plan_for(owner)
 
     cap = plan.datasets
     if cap is not None:
         held = _dataset_count(owner)
         if held >= cap:
-            raise QuotaExceeded(
-                "The {} plan holds {} datasets and you have {}. Delete one, "
-                "or move to a plan with more room.".format(
-                    plan.label, cap, held),
-                limit_name="datasets", limit=cap, used=held, plan=plan.key)
+            _refuse(plan, "datasets", held,
+                    "The {} plan holds {} datasets and you have {}. Delete "
+                    "one, or move to a plan with more room.".format(
+                        plan.label, cap, held))
 
     cap = plan.rows_per_dataset
     if cap is not None and rows > cap:
-        raise QuotaExceeded(
-            "That file has {:,} rows and the {} plan analyses up to {:,} in "
-            "one dataset.".format(rows, plan.label, cap),
-            limit_name="rows_per_dataset", limit=cap, used=int(rows),
-            plan=plan.key)
-
-    cap = plan.max_upload_mb
-    if cap is not None and size_mb > cap:
-        raise QuotaExceeded(
-            "That file is {:.1f} MB and the {} plan accepts up to {} MB."
-            .format(size_mb, plan.label, cap),
-            limit_name="max_upload_mb", limit=cap, used=int(size_mb),
-            plan=plan.key)
+        _refuse(plan, "rows_per_dataset", rows,
+                "That file has {:,} rows and the {} plan analyses up to {:,} "
+                "in one dataset.".format(rows, plan.label, cap))
 
 
-def check_event(owner: str, event: str) -> None:
-    """Raise QuotaExceeded if another `event` would cross the month's cap."""
+def no_room(plan: plans.Plan, what: str, held: int) -> str:
+    """Why this plan has no room for one more, or "" if it has.
+
+    For things there may be only so many of at one time, `held` being
+    how many there are.
+    """
+    cap = plan.limit(what)
+    if cap is None or held < cap:
+        return ""
+    if cap == 0:
+        return "The {} plan does not include {}.".format(
+            plan.label, _CALLED[what])
+    return ("The {} plan allows {:,} {} at a time and you have {:,}. Remove "
+            "one, or move to a plan with more room.".format(
+                plan.label, cap, _CALLED[what], held))
+
+
+def check_room(owner: str, what: str, held: int) -> None:
+    """Raise QuotaExceeded if the plan has no room for one more."""
+    plan = plan_for(owner)
+    message = no_room(plan, what, held)
+    if message:
+        _refuse(plan, what, held, message)
+
+
+# ── counting work by the month ───────────────────────────
+#
+# Room is set aside when work starts and counted when it is done, so work
+# that fails is never charged for and work started together cannot slip
+# past the last one allowed.
+
+def hold(owner: str, event: str, n: int = 1, doing: str = "") -> None:
+    """Set room aside for `n` of `event`, or raise QuotaExceeded.
+
+    Everything held has to be settled, whatever becomes of the work.
+    `doing` says what it is for, where the person asking could not guess
+    that it takes more than one.
+    """
+    plan = plan_for(owner)
+    name = "{}_per_month".format(event)
+    cap = plan.limit(name)
+    if usage_store.hold(owner, event, n, cap):
+        return
+
+    used = usage_store.used(owner, event)
+    if not (doing and n > 1):
+        _refuse(plan, name, used, _used_up(plan, owner, event))
+    left = max(0, cap - used - usage_store.held(owner, event))
+    _refuse(plan, name, used,
+            "{} takes {:,} {}, and you have {:,} of {:,} left this month. {}"
+            .format(doing, n, _CALLED.get(event, event), left, cap, _RENEWS))
+
+
+_RENEWS = "The count starts again at the beginning of next month."
+
+
+def _used_up(plan: plans.Plan, owner: str, event: str) -> str:
+    used = usage_store.used(owner, event)
+    cap = plan.limit("{}_per_month".format(event))
+    under_way = usage_store.held(owner, event)
+    return "The {} plan includes {:,} {} a month and you have used {:,}{}. {}" \
+        .format(plan.label, cap, _CALLED.get(event, event), used,
+                ", with {:,} more being made now".format(under_way)
+                if under_way and used < cap else "", _RENEWS)
+
+
+def used_up(owner: str, event: str) -> str:
+    """Why this account can have no more of `event` this month, or "" if
+    it can."""
     plan = plan_for(owner)
     cap = plan.limit("{}_per_month".format(event))
-    if cap is None:
-        return
-    used = usage_store.used(owner, event)
-    if used >= cap:
-        raise QuotaExceeded(
-            "The {} plan includes {} {} a month and you have used {}. The "
-            "count resets at the start of next month.".format(
-                plan.label, cap, event, used),
-            limit_name="{}_per_month".format(event), limit=cap, used=used,
-            plan=plan.key)
+    if cap is None or usage_store.used(owner, event) < cap:
+        return ""
+    return _used_up(plan, owner, event)
 
 
-def check_feature(owner: str, feature: str) -> None:
-    """Raise QuotaExceeded for a capability this plan does not include."""
-    plan = plan_for(owner)
-    if plan.allows(feature):
-        return
-    raise QuotaExceeded(
-        "{} is not part of the {} plan.".format(
-            feature.replace("_", " ").capitalize(), plan.label),
-        limit_name=feature, limit=0, used=0, plan=plan.key)
+def settle(owner: str, event: str, n: int = 1, *, done: bool) -> None:
+    """Close a hold: count the work if it was done, forget it if not."""
+    usage_store.settle(owner, event, n, done=done)
 
 
-def record(owner: str, event: str, n: int = 1) -> None:
-    """Count work that has actually completed.
+class Tab:
+    """What one piece of work will be charged if it comes off."""
 
-    Called after the work succeeds, never before: charging for a report
-    that then failed to build is the kind of thing customers remember.
+    def __init__(self, owner: str, event: str):
+        self.owner, self.event = owner, event
+        self.n = 0
+        self.spent = False
+
+    def take(self, n: int = 1, doing: str = "") -> None:
+        hold(self.owner, self.event, n, doing)
+        self.n += n
+
+    def give_back(self, n: Optional[int] = None) -> None:
+        """Take `n` off again, or everything: it was not needed."""
+        n = self.n if n is None else min(n, self.n)
+        if n:
+            settle(self.owner, self.event, n, done=False)
+            self.n -= n
+
+
+class Free(Tab):
+    """A tab nobody pays, for work done outside any account's request.
+
+    It still remembers whether a model answered (`spent`).
     """
+
+    def __init__(self):
+        super().__init__("", "")
+
+    def take(self, n: int = 1, doing: str = "") -> None:
+        pass
+
+    def give_back(self, n: Optional[int] = None) -> None:
+        pass
+
+
+@contextmanager
+def tab(owner: str, event: str, n: int = 0) -> Iterator[Tab]:
+    """Charge for a piece of work if it ends well, and not otherwise.
+
+    Setting `spent` charges for what was taken however it ends. A photo
+    with no table in it is an error to whoever sent it, and was read by a
+    model all the same.
+    """
+    bill = Tab(owner, event)
+    if n:
+        bill.take(n)
+    done = False
     try:
-        usage_store.record(owner, event, n)
-    except Exception:
-        logger.warning("could not record %s for %r", event, owner,
-                       exc_info=True)
+        yield bill
+        done = True
+    finally:
+        if bill.n:
+            settle(owner, event, bill.n, done=done or bill.spent)
+
+
+def _things_held(owner: str) -> dict:
+    """How many there are of each thing a plan allows only so many of."""
+    from app.services import schedules, sharing
+    return {"datasets": _dataset_count(owner),
+            "scheduled_reports": len(schedules.store.list(owner)),
+            "share_links": sharing.live_count(owner)}
 
 
 def allowance(owner: str) -> Allowance:
     """Everything the UI needs to show what is left."""
     plan = plan_for(owner)
-    used = dict(usage_store.snapshot(owner))
-    used["datasets"] = _dataset_count(owner)
+    used = {**usage_store.snapshot(owner), **_things_held(owner)}
 
-    limits = {
-        "datasets": plan.datasets,
-        "rows_per_dataset": plan.rows_per_dataset,
-        "max_upload_mb": plan.max_upload_mb,
-        "reports_per_month": plan.reports_per_month,
-        "models_per_month": plan.models_per_month,
-        "scheduled_reports": plan.scheduled_reports,
-        "share_links": plan.share_links,
-    }
-    remaining = {}
-    for name, cap in limits.items():
-        if cap is None:
-            remaining[name] = None
-            continue
-        spent = used.get(name.replace("_per_month", ""), used.get(name, 0))
-        remaining[name] = max(0, cap - int(spent))
+    limits = {name: plan.limit(name) for name in plans.CEILINGS}
+    remaining = {
+        name: None if cap is None else max(
+            0, cap - int(used.get(name.removesuffix("_per_month"), 0)))
+        for name, cap in limits.items()}
 
     return Allowance(plan=plan.key, label=plan.label, branding=plan.branding,
                      limits=limits, used=used, remaining=remaining)

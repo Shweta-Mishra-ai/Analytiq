@@ -68,7 +68,6 @@ from app.config import config
 
 logger = logging.getLogger(__name__)
 
-MAX_ROWS = 1_000_000
 DEFAULT_ROWS = 200_000
 
 # How long a server may take to pick up, and then to answer in full.
@@ -768,7 +767,7 @@ def run_query(url: str, sql: str, limit: int = DEFAULT_ROWS) -> QueryResult:
     more" can be reported rather than guessed at.
     """
     assert_read_only(sql)
-    limit = max(1, min(int(limit or DEFAULT_ROWS), MAX_ROWS))
+    limit = max(1, min(int(limit or DEFAULT_ROWS), config.max_rows))
     source = redact(url)
     warnings: list[str] = []
 

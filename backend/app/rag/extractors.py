@@ -13,8 +13,9 @@ from __future__ import annotations
 import io
 import logging
 import os
-from typing import List
+from typing import List, Optional
 
+from app.services import quota
 
 logger = logging.getLogger(__name__)
 
@@ -47,10 +48,14 @@ VIDEO_PROMPT = """You are a senior data analyst. Analyze this video:
 Be factual — never invent values that are not shown or said."""
 
 
-def extract(filename: str, data: bytes) -> List[dict]:
+def extract(filename: str, data: bytes,
+            bill: Optional[quota.Tab] = None) -> List[dict]:
+    """The file as passages. `bill` is charged for what a model has to
+    read: a picture, a video, or a page that is only a picture."""
+    bill = bill or quota.Free()
     ext = os.path.splitext(filename.lower())[1]
     if ext == ".pdf":
-        return _pdf(filename, data)
+        return _pdf(filename, data, bill)
     if ext == ".docx":
         return _docx(filename, data)
     if ext in TEXT_EXTS:
@@ -60,9 +65,9 @@ def extract(filename: str, data: bytes) -> List[dict]:
     if ext in SHEET_EXTS:
         return _spreadsheet(filename, data)
     if ext in IMAGE_EXTS:
-        return _image(filename, data)
+        return _image(filename, data, bill)
     if ext in VIDEO_EXTS:
-        return _video(filename, data, ext)
+        return _video(filename, data, ext, bill)
     raise ValueError(f"Unsupported file type: {ext}")
 
 
@@ -79,7 +84,7 @@ MAX_PAGES_READ_AS_IMAGES = 20
 MIN_PAGE_TEXT = 40
 
 
-def _pdf(name: str, data: bytes) -> List[dict]:
+def _pdf(name: str, data: bytes, bill: quota.Tab) -> List[dict]:
     """Every page accounted for, including the ones that are pictures.
 
     A page with no text layer used to be skipped in silence. On a wholly
@@ -105,11 +110,19 @@ def _pdf(name: str, data: bytes) -> List[dict]:
             else:
                 imageish.append((i, text))
 
-        for i, leftover in imageish[:MAX_PAGES_READ_AS_IMAGES]:
+        scans = imageish[:MAX_PAGES_READ_AS_IMAGES]
+        if scans and _something_reads_images():
+            # All of them or none. Stopping half way would leave a
+            # document that quietly lacks its last pages.
+            bill.take(len(scans), "Reading the {} scanned pages in {}".format(
+                len(scans), name))
+        for i, leftover in scans:
             read = _page_as_image(doc, i, name)
             if read:
+                bill.spent = True
                 out.append(read)
             else:
+                bill.give_back(1)
                 out.append({
                     "text": ("[Page {} of {} is a scanned image. No text "
                              "model was available to read it, so its "
@@ -131,6 +144,11 @@ def _pdf(name: str, data: bytes) -> List[dict]:
         doc.close()
     # Page order, so a document reads as a document.
     return sorted(out, key=lambda p: _page_no(p["locator"]))
+
+
+def _something_reads_images() -> bool:
+    from app.ai import routing
+    return bool(routing.resolve_models("image_understanding"))
 
 
 def _page_no(locator: str) -> int:
@@ -303,7 +321,7 @@ def _spreadsheet(name: str, data: bytes) -> List[dict]:
 
 # ── media via Gemini ─────────────────────────────────────
 
-def _image(name: str, data: bytes) -> List[dict]:
+def _image(name: str, data: bytes, bill: quota.Tab) -> List[dict]:
     """Describe an image so its content is searchable with the documents.
 
     Routed rather than pinned to one vendor: any model declaring the
@@ -314,8 +332,12 @@ def _image(name: str, data: bytes) -> List[dict]:
     """
     from app.ai import multimodal
     from PIL import Image
-    img = Image.open(io.BytesIO(data))
-    img.load()
+    try:
+        img = Image.open(io.BytesIO(data))
+        img.load()
+    except Exception:
+        raise ValueError(f"'{name}' is not a readable image") from None
+    bill.take(quota.AI_PER_PHOTO)
     try:
         text = multimodal.describe_image(
             image=data, prompt=IMAGE_PROMPT, task="image_understanding",
@@ -325,11 +347,13 @@ def _image(name: str, data: bytes) -> List[dict]:
         raise
     except Exception as e:
         raise RuntimeError(f"Image analysis failed: {e}")
+    bill.spent = True
     return [{"text": f"[Image analysis of {name}]\n{text}",
              "source": name, "locator": "image"}]
 
 
-def _video(name: str, data: bytes, ext: str) -> List[dict]:
+def _video(name: str, data: bytes, ext: str,
+           bill: quota.Tab) -> List[dict]:
     """Watch a clip whole — visuals, on-screen text and narration.
 
     Routed through the video capability rather than named after Gemini,
@@ -339,6 +363,7 @@ def _video(name: str, data: bytes, ext: str) -> List[dict]:
     The temp-file and remote-file cleanup both live in ai/multimodal.py.
     """
     from app.ai import multimodal
+    bill.take(quota.AI_PER_VIDEO, "Watching a video")
     try:
         text = multimodal.understand_video(
             data=data, ext=ext, prompt=VIDEO_PROMPT, timeout_sec=120)
@@ -346,5 +371,6 @@ def _video(name: str, data: bytes, ext: str) -> List[dict]:
         raise
     except Exception as e:
         raise RuntimeError(f"Video analysis failed: {e}")
+    bill.spent = True
     return [{"text": f"[Video analysis of {name}]\n{text}",
              "source": name, "locator": "video"}]

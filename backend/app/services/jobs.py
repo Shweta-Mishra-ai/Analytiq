@@ -190,25 +190,41 @@ _pool = ThreadPoolExecutor(max_workers=WORKERS,
                            thread_name_prefix="analytiq-job")
 
 
-def submit(owner: str, kind: str, dataset_id: str,
-           params: Optional[Dict] = None) -> Job:
-    """Record the run and hand it to the pool. Returns immediately."""
+def check_kind(kind: str) -> None:
     if kind not in _HANDLERS:
         raise ValueError("There is no job of kind {!r}.".format(kind))
 
+
+def submit(owner: str, kind: str, dataset_id: str,
+           params: Optional[Dict] = None) -> Job:
+    """Record the run and hand it to the pool. Returns immediately.
+
+    What a job makes is a report like any other and is counted as one,
+    whoever asked for it: a button, or a schedule. Raises QuotaExceeded
+    if the account has none left this month.
+    """
+    check_kind(kind)
+
+    from app.services import quota
     from app.services.request_context import current_request_id
 
     job = Job(job_id=uuid.uuid4().hex[:16], owner=owner, kind=kind,
               dataset_id=dataset_id, created_at=time.time(),
               request_id=current_request_id(), boot_id=BOOT_ID,
               params=dict(params or {}))
-    store.save(job)
-    _pool.submit(_run, job)
+    quota.hold(owner, "reports")
+    try:
+        store.save(job)
+        _pool.submit(_run, job)
+    except BaseException:
+        quota.settle(owner, "reports", done=False)
+        raise
     logger.info("job %s queued (%s) for %s", job.job_id, kind, owner)
     return job
 
 
 def _run(job: Job) -> None:
+    from app.services import quota
     from app.services.artifacts import store as artifacts
     from app.services.request_context import bind_request_id
 
@@ -218,8 +234,8 @@ def _run(job: Job) -> None:
     with bind_request_id(job.request_id):
         job.status = RUNNING
         job.started_at = time.time()
-        store.save(job)
         try:
+            store.save(job)
             data, filename, fmt, title = _HANDLERS[job.kind](job)
             if not _still_a_customer(job.owner):
                 # The account was closed while this was being built. Its
@@ -259,9 +275,26 @@ def _run(job: Job) -> None:
             logger.error("job %s failed after %.1fs: %s\n%s",
                          job.job_id, job.duration_s, job.error,
                          traceback.format_exc())
+            _tell_its_schedule(job, str(getattr(exc, "detail", "") or exc)
+                               or type(exc).__name__)
         finally:
+            quota.settle(job.owner, "reports", done=job.status == DONE)
             job.finished_at = time.time()
             store.save(job)
+
+
+def _tell_its_schedule(job: Job, why: str, again: bool = True) -> None:
+    """Nobody is watching a scheduled run, so its schedule has to say
+    what became of it. Never the reason a job's own record is lost."""
+    if not job.params.get("_schedule_id"):
+        return
+    from app.services.schedules import not_made
+    try:
+        not_made(job.owner, job.params["_schedule_id"],
+                 job.params.get("_period", ""), why, again)
+    except Exception:
+        logger.error("could not note on schedule %s that job %s failed",
+                     job.params["_schedule_id"], job.job_id, exc_info=True)
 
 
 def _still_a_customer(owner: str) -> bool:
@@ -343,4 +376,6 @@ def _reap(job: Job) -> bool:
     job.error = _ABANDONED
     job.finished_at = now
     store.save(job)
+    # Not again if it hung: the first one is still in the way.
+    _tell_its_schedule(job, "it stopped without finishing", again=stale_boot)
     return True

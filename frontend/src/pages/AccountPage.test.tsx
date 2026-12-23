@@ -26,6 +26,7 @@ const account = {
     max_upload_mb: 10,
     reports_per_month: 3,
     models_per_month: 2,
+    ai_requests_per_month: 50,
     scheduled_reports: 0,
     share_links: 3,
   },
@@ -44,7 +45,10 @@ const catalogue = {
       rows_per_dataset: 25000,
       max_upload_mb: 10,
       reports_per_month: 3,
+      models_per_month: 2,
+      ai_requests_per_month: 50,
       scheduled_reports: 0,
+      share_links: 3,
       branding: true,
       notes: 'Enough to judge the product on.',
     },
@@ -56,7 +60,10 @@ const catalogue = {
       rows_per_dataset: 2000000,
       max_upload_mb: 200,
       reports_per_month: null,
+      models_per_month: 300,
+      ai_requests_per_month: 2000,
       scheduled_reports: 10,
+      share_links: 200,
       branding: false,
       notes: 'For one freelancer and their clients.',
     },
@@ -177,6 +184,43 @@ describe('usage against the ceiling', () => {
     expect(bar.className).toContain('bg-accent')
   })
 
+  it('shows every ceiling, so none is found by running into it', async () => {
+    mockApi({
+      account: {
+        ...account,
+        used: { ...account.used, ai_requests: 48, share_links: 1 },
+      },
+    })
+    render(<AccountPage />)
+
+    const ai = await screen.findByRole('meter', { name: /AI requests/ })
+    expect(ai.getAttribute('aria-valuenow')).toBe('48')
+    expect(ai.getAttribute('aria-valuemax')).toBe('50')
+    expect((ai.firstElementChild as HTMLElement).className).toContain('bg-amber')
+    expect(screen.getByRole('meter', { name: /share links/ })).toBeTruthy()
+    // What it counts cannot be guessed from the name.
+    expect(screen.getByText(/One AI request is a question/)).toBeTruthy()
+  })
+
+  it('says a thing is not included without calling it used up', async () => {
+    mockApi()
+    render(<AccountPage />)
+
+    await screen.findByText('amy')
+    expect(screen.queryByRole('meter', { name: /Scheduled reports/ })).toBeNull()
+    expect(screen.getAllByText('Not included').length).toBeGreaterThan(0)
+  })
+
+  it('goes red over schedules kept from a larger plan', async () => {
+    mockApi({
+      account: { ...account, used: { ...account.used, scheduled_reports: 4 } },
+    })
+    render(<AccountPage />)
+
+    const meter = await screen.findByRole('meter', { name: /Scheduled reports/ })
+    expect((meter.firstElementChild as HTMLElement).className).toContain('bg-rose')
+  })
+
   it('does not draw a bar for a plan with no ceiling', async () => {
     mockApi({
       account: {
@@ -201,6 +245,33 @@ describe('usage against the ceiling', () => {
       await screen.findByText(/Every ceiling is off/),
     ).toBeTruthy()
     expect(screen.queryByRole('meter')).toBeNull()
+  })
+})
+
+describe('the price list', () => {
+  it('states every ceiling of every plan', async () => {
+    mockApi()
+    render(<AccountPage />)
+
+    expect(await screen.findAllByText('AI requests / mo')).toHaveLength(2)
+    expect(screen.getByText('2,000')).toBeTruthy()
+    expect(screen.getAllByText('Models / mo')).toHaveLength(2)
+    expect(screen.getAllByText('Share links')).toHaveLength(2)
+    expect(screen.getByText('200')).toBeTruthy()
+  })
+
+  it('never sells a ceiling it was not told about as unlimited', async () => {
+    const { share_links: _, ...solo } = catalogue.plans[1]
+    mockApi({
+      catalogue: {
+        ...catalogue,
+        plans: [{ ...solo, reports_per_month: 200 }],
+      },
+    })
+    render(<AccountPage />)
+
+    await screen.findByText('Share links')
+    expect(screen.queryByText('Unlimited')).toBeNull()
   })
 })
 

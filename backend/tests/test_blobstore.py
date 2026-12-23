@@ -188,6 +188,7 @@ def test_the_sweep_spares_an_artifact_still_being_written(store):
 def test_unreadable_metadata_is_swept_once_it_is_old(store, monkeypatch):
     art = store.put("amy", "ds1", "report", "pdf", b"x", "r.pdf")
     store.blobs.put(store._meta_key("amy", art.artifact_id), b"not json")
+    store._known.clear()                             # as after a restart
     monkeypatch.setattr(store, "_recent", lambda *a: False)
     assert store.sweep() == 1
 

@@ -26,14 +26,14 @@ import os
 import threading
 import time
 from datetime import datetime, timezone
-from typing import Dict, Optional
+from typing import Dict, Optional, Tuple
 
 from app.config import config
 
 logger = logging.getLogger(__name__)
 
 # The counters an account accrues over a month.
-METERED_EVENTS = ("reports", "models")
+METERED_EVENTS = ("reports", "models", "ai_requests")
 
 # How many months of history to keep. Two: the current one, and the
 # previous one so a renewal boundary can be reasoned about.
@@ -55,6 +55,11 @@ class UsageStore:
     def __init__(self, path: Optional[str] = None):
         self.path = path or os.path.join(config.data_dir, "usage.json")
         self._lock = threading.RLock()
+        # Work under way: {(account, event): how many}. In memory and
+        # nowhere else, because that is as long as the work itself lasts.
+        # A restart ends both, and nobody is charged for a report that
+        # died with the server.
+        self._held: Dict[Tuple[str, str], int] = {}
         self._data: Dict[str, Dict[str, Dict[str, int]]] = self._load()
 
     # ── persistence ───────────────────────────────────────
@@ -113,6 +118,42 @@ class UsageStore:
             self._prune()
             self._save()
         return total
+
+    def hold(self, owner: str, event: str, n: int = 1,
+             cap: Optional[int] = None) -> bool:
+        """Set room aside for `n` of `event`, about to be made.
+
+        False, and nothing set aside, if that would pass `cap`. Reading
+        the count when work starts and adding to it when the work ends
+        lets through everything started in between: five tabs opened on
+        the last report of the month were five reports.
+        """
+        key = (str(owner or "").strip().lower(), event)
+        with self._lock:
+            held = self._held.get(key, 0)
+            if cap is not None and self.used(owner, event) + held + n > cap:
+                return False
+            self._held[key] = held + n
+            return True
+
+    def settle(self, owner: str, event: str, n: int = 1, *,
+               done: bool) -> None:
+        """The work is over. Count it if it was done, and free the room."""
+        key = (str(owner or "").strip().lower(), event)
+        with self._lock:
+            left = self._held.get(key, 0) - n
+            if left > 0:
+                self._held[key] = left
+            else:
+                self._held.pop(key, None)
+            if done:
+                self.record(owner, event, n)
+
+    def held(self, owner: str, event: str) -> int:
+        """How many of `event` are being made at this moment."""
+        with self._lock:
+            return self._held.get(
+                (str(owner or "").strip().lower(), event), 0)
 
     def used(self, owner: str, event: str) -> int:
         """How many of `event` this account has used this period."""

@@ -138,7 +138,7 @@ def signup(req: SignupRequest):
 @router.get("/account")
 def account(request: Request, owner: str = Depends(current_owner)):
     """Who this token belongs to, and what their plan allows."""
-    from app.services.quota import allowance
+    from app.services.quota import accepts, allowance
 
     user = user_store.get(owner)
     quota = allowance(owner)
@@ -157,6 +157,7 @@ def account(request: Request, owner: str = Depends(current_owner)):
         "limits": quota.limits,
         "used": quota.used,
         "remaining": quota.remaining,
+        "accepts": accepts(owner),
         "metered": bool(config.is_metered),
     }
 

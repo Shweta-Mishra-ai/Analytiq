@@ -17,6 +17,7 @@ import {
   Panel,
 } from '../components/Ui'
 import * as fmt from '../lib/format'
+import type { Account } from '../lib/useAccount'
 import { useSubscription } from '../lib/useSubscription'
 
 /**
@@ -29,19 +30,6 @@ import { useSubscription } from '../lib/useSubscription'
  * is a bad way to learn what you bought.
  */
 
-interface Allowance {
-  username: string
-  email: string
-  is_admin: boolean
-  plan: string
-  plan_label: string
-  branding: boolean
-  limits: Record<string, number | null>
-  used: Record<string, number>
-  remaining: Record<string, number | null>
-  metered: boolean
-}
-
 interface PlanRow {
   key: string
   label: string
@@ -50,7 +38,10 @@ interface PlanRow {
   rows_per_dataset: number | null
   max_upload_mb: number | null
   reports_per_month: number | null
+  models_per_month: number | null
+  ai_requests_per_month: number | null
   scheduled_reports: number | null
+  share_links: number | null
   branding: boolean
   notes: string
 }
@@ -67,11 +58,25 @@ const METERS: { key: string; label: string; usedKey: string }[] = [
   { key: 'datasets', label: 'Datasets', usedKey: 'datasets' },
   { key: 'reports_per_month', label: 'Reports this month', usedKey: 'reports' },
   { key: 'models_per_month', label: 'Models this month', usedKey: 'models' },
+  {
+    key: 'ai_requests_per_month',
+    label: 'AI requests this month',
+    usedKey: 'ai_requests',
+  },
+  {
+    key: 'scheduled_reports',
+    label: 'Scheduled reports',
+    usedKey: 'scheduled_reports',
+  },
+  { key: 'share_links', label: 'Working share links', usedKey: 'share_links' },
 ]
 
-/** A ceiling of null is no limit; zero is not included. Different things. */
+/** A ceiling of null is no limit; zero is not included. Different things.
+ *  One the server did not mention is neither, and must not be sold as
+ *  unlimited. */
 function capText(cap: number | null | undefined): string {
-  if (cap === null || cap === undefined) return 'Unlimited'
+  if (cap === undefined) return '—'
+  if (cap === null) return 'Unlimited'
   if (cap === 0) return 'Not included'
   return fmt.count(cap)
 }
@@ -94,6 +99,16 @@ function Meter({
           <span className="text-faint">of</span>
           <InfinityIcon size={14} className="text-teal" aria-label="unlimited" />
         </span>
+      </div>
+    )
+  }
+
+  // Nothing has been hit. A full red bar here would say otherwise.
+  if (cap === 0 && used === 0) {
+    return (
+      <div className="flex items-baseline justify-between gap-3 py-2.5">
+        <span className="text-sm text-ink2">{label}</span>
+        <span className="text-sm text-mute">Not included</span>
       </div>
     )
   }
@@ -131,7 +146,7 @@ function Meter({
 }
 
 export default function AccountPage() {
-  const [account, setAccount] = useState<Allowance | null>(null)
+  const [account, setAccount] = useState<Account | null>(null)
   const [catalogue, setCatalogue] = useState<Catalogue | null>(null)
   const [error, setError] = useState('')
   const [moving, setMoving] = useState('')
@@ -144,7 +159,7 @@ export default function AccountPage() {
   const [saving, setSaving] = useState(false)
 
   const load = useCallback(() => {
-    apiGet<Allowance>('/api/account')
+    apiGet<Account>('/api/account')
       .then(setAccount)
       .catch((e: Error) => setError(e.message))
     apiGet<Catalogue>('/api/billing/plans')
@@ -380,22 +395,18 @@ export default function AccountPage() {
             title="Usage"
             subtitle={
               account.metered
-                ? 'Counts reset at the start of each month.'
+                ? 'Monthly counts start again on the 1st. Work that fails is not counted.'
                 : 'This deployment is self-hosted, so nothing is capped.'
             }
           >
             {account.metered ? (
               <div className="divide-y divide-edge">
-                {METERS.map((m) => (
+                {METERS.filter((m) => m.key in account.limits).map((m) => (
                   <Meter
                     key={m.key}
                     label={m.label}
                     used={Number(account.used[m.usedKey] ?? 0)}
-                    cap={
-                      account.limits[m.key] === undefined
-                        ? null
-                        : account.limits[m.key]
-                    }
+                    cap={account.limits[m.key]}
                   />
                 ))}
                 <div className="flex items-baseline justify-between gap-3 py-2.5">
@@ -412,6 +423,15 @@ export default function AccountPage() {
                       : `${fmt.count(account.limits.max_upload_mb)} MB`}
                   </span>
                 </div>
+                {/* The one count nobody can work out by looking at what
+                    they made. */}
+                <p className="pt-3 text-[11px] leading-relaxed text-faint">
+                  One AI request is a question the app could not answer by
+                  itself, a photo or a scanned page.
+                  {account.accepts &&
+                    ` A video is ${account.accepts.ai_per_video}.`}{' '}
+                  Charts, statistics, models and most chat questions use none.
+                </p>
               </div>
             ) : (
               <p className="flex items-start gap-2 text-sm leading-relaxed text-mute">
@@ -556,7 +576,13 @@ export default function AccountPage() {
                               : `${fmt.count(p.max_upload_mb)} MB`,
                           ],
                           ['Reports / mo', capText(p.reports_per_month)],
-                          ['Scheduled', capText(p.scheduled_reports)],
+                          ['Models / mo', capText(p.models_per_month)],
+                          [
+                            'AI requests / mo',
+                            capText(p.ai_requests_per_month),
+                          ],
+                          ['Scheduled reports', capText(p.scheduled_reports)],
+                          ['Share links', capText(p.share_links)],
                           // branding=true means the deliverable carries
                           // OUR name — the one thing a freelancer pays
                           // to remove — so the paid tiers are the false

@@ -47,6 +47,8 @@ import time
 from contextlib import contextmanager
 from typing import List, Optional, Tuple
 
+from app.services.load_control import Turns
+
 logger = logging.getLogger(__name__)
 
 # A share link is a wider grant than a session, so it lives a shorter
@@ -131,6 +133,42 @@ def read(token: str) -> Tuple[str, str]:
     return str(payload["o"]), str(payload["a"])
 
 
+# ── giving one out ───────────────────────────────────────
+
+# Two links asked for together would each find the last place free.
+_granting = Turns()
+
+
+def share(owner: str, artifact_id: str, ttl_days: int = DEFAULT_TTL_DAYS,
+          note: str = "", counted: bool = True) -> Tuple[str, float]:
+    """A link to this report, written down in both places that ask.
+
+    Returns (token, expires_at). Raises LookupError if there is no such
+    report, and QuotaExceeded if the account has as many working links as
+    its plan allows. `counted` is off for a scheduled report: that is its
+    own allowance, and one already promised to somebody must not fail to
+    arrive because of the links sent out by hand since.
+    """
+    from app.services import quota
+    from app.services.artifacts import store as artifacts
+    from app.services.dataset_store import store as datasets
+
+    art = artifacts.get(owner, artifact_id)
+    if art is None:
+        raise LookupError("That report is not available.")
+
+    with _granting(owner):
+        if counted:
+            quota.check_room(owner, "share_links", live_count(owner))
+        token, expires = mint(owner, artifact_id, ttl_days)
+        record_share(owner, artifact_id, expires, note)
+    datasets.record_event(owner, art.dataset_id, "share", {
+        "artifact_id": artifact_id, "expires_at": expires,
+        "note": note[:120],
+    })
+    return token, expires
+
+
 # ── what has been given out, and taken back ──────────────
 
 # Every change to a report's sharing record goes through _editing().
@@ -170,6 +208,15 @@ def live_links(art, now: Optional[float] = None) -> List[dict]:
     return [share for share in art.meta.get("shares") or []
             if float(share.get("expires_at") or 0.0) > now
             and not _withdrawn(art, share)]
+
+
+def live_count(owner: str) -> int:
+    """How many links open something of this account's right now."""
+    from app.services.artifacts import store as artifacts
+
+    now = time.time()
+    return sum(len(live_links(art, now))
+               for art in artifacts.list(owner, limit=None))
 
 
 def revoke(owner: str, artifact_id: str) -> bool:

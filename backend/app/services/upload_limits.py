@@ -34,12 +34,18 @@ from __future__ import annotations
 
 import logging
 
+from fastapi import HTTPException
+
+from app.config import config
+
 logger = logging.getLogger(__name__)
+
+MB = 1024 * 1024
 
 # How much is read at a time. Large enough that a 200 MB file is not a
 # million round trips, small enough that overshooting the cap costs at
 # most this much.
-CHUNK_BYTES = 1024 * 1024
+CHUNK_BYTES = MB
 
 
 class UploadTooLarge(Exception):
@@ -56,13 +62,39 @@ class UploadTooLarge(Exception):
             .format(seen_mb, limit_mb))
 
 
+async def receive(file, owner: str, media: bool = False) -> bytes:
+    """What this account uploaded, or the refusal to answer it with.
+
+    What the server can take comes before what the plan allows. No plan
+    makes the server bigger, so a file that is too large for it must not
+    be answered by offering one.
+    """
+    from app.services.quota import check_file
+
+    limit = config.max_media_mb if media else config.max_file_mb
+    size_mb = (file.size or 0) / MB
+    if size_mb <= limit:
+        check_file(owner, size_mb)
+    try:
+        return await read_capped(file, limit)
+    except UploadTooLarge as e:
+        raise HTTPException(413, str(e)) from None
+
+
 async def read_capped(file, limit_mb: float) -> bytes:
     """Read an UploadFile, refusing past `limit_mb` without holding it.
 
-    The refusal happens at the chunk that crosses the line, so the peak
-    memory is the limit plus one chunk rather than whatever was sent.
+    By the size it says it is, if it says. Otherwise the refusal happens
+    at the chunk that crosses the line, so the peak memory is the limit
+    plus one chunk rather than whatever was sent.
     """
-    limit_bytes = int(limit_mb * 1024 * 1024)
+    size = getattr(file, "size", None)
+    if size and size > limit_mb * MB:
+        logger.warning("upload of %.0f MB refused (limit %.0f MB)",
+                       size / MB, limit_mb)
+        raise UploadTooLarge(limit_mb, size / MB)
+
+    limit_bytes = int(limit_mb * MB)
     chunks: list = []
     total = 0
 
@@ -77,8 +109,8 @@ async def read_capped(file, limit_mb: float) -> bytes:
             # holding it until the exception has finished propagating.
             chunks.clear()
             logger.warning("upload refused at %.0f MB (limit %.0f MB)",
-                           total / 1024 / 1024, limit_mb)
-            raise UploadTooLarge(limit_mb, total / 1024 / 1024)
+                           total / MB, limit_mb)
+            raise UploadTooLarge(limit_mb, total / MB)
         chunks.append(chunk)
 
     data = b"".join(chunks)

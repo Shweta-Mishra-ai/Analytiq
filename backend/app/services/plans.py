@@ -20,8 +20,10 @@ trial tells the user nothing.
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass, field
+from dataclasses import dataclass, replace
 from typing import Dict, Optional, Tuple
+
+from app.config import config
 
 logger = logging.getLogger(__name__)
 
@@ -56,11 +58,15 @@ class Plan:
     rows_per_dataset: Optional[int] = None
     max_upload_mb: Optional[int] = None
 
-    # Work-shaped ceilings, counted over a rolling month.
+    # Work-shaped ceilings, counted over a calendar month.
     reports_per_month: Optional[int] = None
     models_per_month: Optional[int] = None
+    # Questions, photos and scanned pages an AI model is asked to read.
+    # The one kind of use whoever runs this pays for by the piece, to
+    # somebody else, so no account may have it without a bound.
+    ai_requests_per_month: Optional[int] = None
 
-    # Delivery-shaped ceilings.
+    # Delivery-shaped ceilings: how many there may be at one time.
     scheduled_reports: Optional[int] = None
     share_links: Optional[int] = None
 
@@ -82,7 +88,7 @@ PLANS: Dict[str, Plan] = {
     "free": Plan(
         key="free", label="Free", price_inr_month=0,
         datasets=3, rows_per_dataset=25_000, max_upload_mb=10,
-        reports_per_month=5, models_per_month=10,
+        reports_per_month=5, models_per_month=10, ai_requests_per_month=50,
         scheduled_reports=0, share_links=2,
         branding=True,
         notes="Enough to judge the product on real work. Reports carry "
@@ -92,24 +98,27 @@ PLANS: Dict[str, Plan] = {
         key="solo", label="Solo", price_inr_month=2400,
         datasets=100, rows_per_dataset=2_000_000, max_upload_mb=200,
         reports_per_month=200, models_per_month=300,
+        ai_requests_per_month=2000,
         scheduled_reports=10, share_links=200,
         branding=False,
-        notes="One analyst, unlimited clients. Your name on the report, "
-              "not ours.",
+        notes="One analyst, as many clients as you like. Your name on the "
+              "report, not ours.",
     ),
     "practice": Plan(
         key="practice", label="Practice", price_inr_month=8000,
         datasets=1000, rows_per_dataset=10_000_000, max_upload_mb=500,
         reports_per_month=2000, models_per_month=3000,
+        ai_requests_per_month=10_000,
         scheduled_reports=100, share_links=2000,
         branding=False,
-        notes="A team of analysts, scheduled delivery, and client "
-              "workspaces.",
+        notes="A practice with many clients at once: ten times the "
+              "datasets, reports and scheduled reports.",
     ),
     "unlimited": Plan(
         key="unlimited", label="Unlimited", price_inr_month=0,
         datasets=None, rows_per_dataset=None, max_upload_mb=None,
         reports_per_month=None, models_per_month=None,
+        ai_requests_per_month=None,
         scheduled_reports=None, share_links=None,
         branding=False,
         notes="Self-hosted, or an account an operator runs directly. Not "
@@ -139,6 +148,26 @@ def best(keys) -> str:
     return max(known, key=rank) if known else ""
 
 
+def _smaller(sold: Optional[int], possible: int) -> Optional[int]:
+    return None if sold is None else min(sold, possible)
+
+
+def as_served(plan: Plan) -> Plan:
+    """The plan as this server can honour it.
+
+    PLANS says what a tier is worth on a machine big enough for it. One
+    that stops at a million rows cannot sell ten million, and it did: the
+    customer paid, and was refused by a limit nobody had shown them.
+    Whatever is shown, sold or enforced is therefore the smaller of the
+    two. "No limit" stays that way: it is what an operator has on their
+    own machine, and they know its size.
+    """
+    return replace(
+        plan,
+        rows_per_dataset=_smaller(plan.rows_per_dataset, config.max_rows),
+        max_upload_mb=_smaller(plan.max_upload_mb, config.max_file_mb))
+
+
 def get(key: str) -> Plan:
     """The named plan, falling back rather than raising.
 
@@ -147,16 +176,13 @@ def get(key: str) -> Plan:
     out of its own data.
     """
     resolved = str(key or "").strip().lower()
-    if not resolved:
-        # An account an operator created before plans existed. Ordinary,
-        # and asked about on every request it makes — not a warning.
-        return PLANS[FALLBACK_PLAN]
-    plan = PLANS.get(resolved)
-    if plan is None:
+    if resolved and resolved not in PLANS:
         logger.warning("unknown plan %r — falling back to %s",
                        key, FALLBACK_PLAN)
-        return PLANS[FALLBACK_PLAN]
-    return plan
+    # No plan at all is an account an operator created before plans
+    # existed. Ordinary, and asked about on every request it makes — not
+    # a warning.
+    return as_served(PLANS.get(resolved) or PLANS[FALLBACK_PLAN])
 
 
 def resolve(plan_key: str, *, metered: bool) -> Plan:
@@ -173,20 +199,20 @@ def resolve(plan_key: str, *, metered: bool) -> Plan:
     return get(plan_key)
 
 
+# Every ceiling a plan has. The price list, the account page and the
+# checks all go by this one list, so none of them can leave one out.
+CEILINGS: Tuple[str, ...] = (
+    "datasets", "rows_per_dataset", "max_upload_mb", "reports_per_month",
+    "models_per_month", "ai_requests_per_month", "scheduled_reports",
+    "share_links")
+
+
 def public_catalogue() -> list:
     """The tiers a pricing page shows, cheapest first."""
-    return [
-        {
-            "key": PLANS[k].key,
-            "label": PLANS[k].label,
-            "price_inr_month": PLANS[k].price_inr_month,
-            "datasets": PLANS[k].datasets,
-            "rows_per_dataset": PLANS[k].rows_per_dataset,
-            "max_upload_mb": PLANS[k].max_upload_mb,
-            "reports_per_month": PLANS[k].reports_per_month,
-            "scheduled_reports": PLANS[k].scheduled_reports,
-            "branding": PLANS[k].branding,
-            "notes": PLANS[k].notes,
-        }
-        for k in PUBLIC_PLANS
-    ]
+    return [{"key": plan.key,
+             "label": plan.label,
+             "price_inr_month": plan.price_inr_month,
+             **{name: plan.limit(name) for name in CEILINGS},
+             "branding": plan.branding,
+             "notes": plan.notes}
+            for plan in map(get, PUBLIC_PLANS)]

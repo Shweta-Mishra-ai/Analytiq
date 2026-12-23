@@ -78,15 +78,15 @@ def test_the_row_ceiling_is_applied_while_reading_not_after(client):
     """A 79 MB CSV was parsed in full — 1,704 MB of RSS — and only then
     rejected for having too many rows. Reading is what has to be
     bounded, not the verdict on it."""
-    from app.engines.data_loader import ROW_CEILING
+    from app.config import config
 
-    csv = b"a,b\n" + b"1,2\n" * (ROW_CEILING + 5_000)
+    csv = b"a,b\n" + b"1,2\n" * (config.max_rows + 5_000)
     res = client.post("/api/datasets/upload",
                       files={"file": ("many.csv", csv, "text/csv")})
     assert res.status_code == 422
     # The count it reports is the ceiling it stopped at, not the file's
     # real length — it never read that far.
-    assert "{:,}".format(ROW_CEILING + 1) in res.json()["detail"]
+    assert "{:,}".format(config.max_rows + 1) in res.json()["detail"]
 
 
 def test_an_ordinary_file_is_unaffected(client):

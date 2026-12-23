@@ -15,9 +15,11 @@ import logging
 import os
 import re
 import tempfile
+from typing import Optional
 
 import pandas as pd
 
+from app.services import quota
 from app.services.dtypes import is_text_dtype
 
 logger = logging.getLogger(__name__)
@@ -65,6 +67,10 @@ class ExtractionError(Exception):
     pass
 
 
+class NothingCanReadIt(ExtractionError):
+    """Not the file's fault: no model here can look at a picture."""
+
+
 def _parse_extraction_json(raw: str) -> dict:
     """Defensive JSON parsing. response_mime_type='application/json'
     should guarantee raw JSON, but real-world model output occasionally
@@ -91,11 +97,17 @@ def _parse_extraction_json(raw: str) -> dict:
         "The model returned an unreadable response — try a clearer image/video")
 
 
-def extract_table_from_image(filename: str, data: bytes) -> tuple[pd.DataFrame, list[str]]:
+def extract_table_from_image(
+        filename: str, data: bytes,
+        bill: Optional[quota.Tab] = None) -> tuple[pd.DataFrame, list[str]]:
     """Image bytes → (DataFrame, extraction_warnings). Raises
-    ExtractionError with a clear, user-facing message on every failure mode."""
+    ExtractionError with a clear, user-facing message on every failure mode.
+
+    `bill` is charged once a model has read it, whatever it made of it."""
     from app.ai import multimodal
     from PIL import Image
+
+    bill = bill or quota.Free()
 
     # Validate the image before spending a model call on it, and before
     # producing an error about models for what is really a broken file.
@@ -105,6 +117,7 @@ def extract_table_from_image(filename: str, data: bytes) -> tuple[pd.DataFrame, 
     except Exception:
         raise ExtractionError(f"'{filename}' is not a readable image")
 
+    bill.take(quota.AI_PER_PHOTO)
     try:
         raw = multimodal.describe_image(
             image=data, prompt=EXTRACT_PROMPT, task="table_extraction",
@@ -114,16 +127,19 @@ def extract_table_from_image(filename: str, data: bytes) -> tuple[pd.DataFrame, 
         # Names the missing capability rather than one vendor's key —
         # any model that can read an image can do this now, including a
         # local one.
-        raise ExtractionError(str(e))
+        raise NothingCanReadIt(str(e))
     except Exception as e:
         logger.warning(f"table extraction call failed: {e}")
         raise ExtractionError(f"Table extraction failed: {e}")
 
+    bill.spent = True
     payload = _parse_extraction_json(raw)
     return table_json_to_df(payload)
 
 
-def extract_table_from_video(filename: str, data: bytes, ext: str) -> tuple[pd.DataFrame, list[str]]:
+def extract_table_from_video(
+        filename: str, data: bytes, ext: str,
+        bill: Optional[quota.Tab] = None) -> tuple[pd.DataFrame, list[str]]:
     """Video bytes → (DataFrame, extraction_warnings).
 
     Extracts a handful of visually-distinct frames locally via ffmpeg
@@ -159,11 +175,18 @@ def extract_table_from_video(filename: str, data: bytes, ext: str) -> tuple[pd.D
 
     results: list[tuple[pd.DataFrame, list[str]]] = []
     frame_errors: list[str] = []
+    bill = bill or quota.Free()
+    bill.take(quota.AI_PER_VIDEO, "Reading a video")
+    each = quota.Free()
     for i, frame_bytes in enumerate(frames):
         try:
-            results.append(extract_table_from_image(f"{filename} (frame {i+1})", frame_bytes))
+            results.append(extract_table_from_image(
+                f"{filename} (frame {i+1})", frame_bytes, each))
+        except NothingCanReadIt:
+            raise
         except ExtractionError as e:
             frame_errors.append(str(e))
+    bill.spent = each.spent
 
     if not results:
         # every frame failed — surface the most informative message rather

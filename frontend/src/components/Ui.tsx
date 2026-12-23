@@ -1,6 +1,7 @@
 import type { ReactNode } from 'react'
 import { AlertTriangle, CheckCircle2, Loader2, Upload } from 'lucide-react'
 import { Link } from 'react-router-dom'
+import { isPlanLimit } from '../api/client'
 
 export function PageHeader({
   title,
@@ -103,7 +104,17 @@ export function Spinner({ label = 'Working…' }: { label?: string }) {
   return (
     <div className="flex items-start gap-2.5 rounded-xl border border-rose/30 bg-rose/8 px-4 py-3 text-sm text-rose">
       <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
-      <span className="leading-relaxed">{message}</span>
+      <span className="leading-relaxed">
+        {message}
+        {isPlanLimit(message) && (
+          <>
+            {' '}
+            <Link to="/account" className="font-semibold underline">
+              See plans
+            </Link>
+          </>
+        )}
+      </span>
     </div>
   )
 }

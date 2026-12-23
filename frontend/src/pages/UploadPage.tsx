@@ -9,9 +9,19 @@ import {
   type TableData,
 } from '../api/client'
 import { useApp } from '../store/app'
+import { aiCost, chosen, tooLarge, useAccount } from '../lib/useAccount'
 import WarehouseSource from '../components/WarehouseSource'
 import DataTable from '../components/DataTable'
 import { Btn, ErrorBox, PageHeader, Panel, Spinner } from '../components/Ui'
+
+/** What the page says it does, with the limits that apply to whoever is
+ *  reading it. It told every account "up to 200 MB". */
+function subtitle(takes?: { file_mb: number; rows: number }): string {
+  const most = takes
+    ? ` up to ${takes.file_mb.toLocaleString()} MB and ${takes.rows.toLocaleString()} rows`
+    : ''
+  return `CSV, Excel (multi-sheet) or JSON${most} — or let AI extract a table from a photo or video`
+}
 
 export default function UploadPage() {
   const nav = useNavigate()
@@ -23,6 +33,8 @@ export default function UploadPage() {
   const [dragOver, setDragOver] = useState(false)
   const [extracting, setExtracting] = useState(false)
   const [extractingVideo, setExtractingVideo] = useState(false)
+  const { account, reload } = useAccount()
+  const takes = account?.accepts
 
   const refresh = useCallback(() => {
     apiGet<{ datasets: DatasetMeta[] }>('/api/datasets')
@@ -47,9 +59,16 @@ export default function UploadPage() {
         .catch(() => setPreview(null))
   }, [dataset])
 
-  const doUpload = async (file: File) => {
+  /** Whether this file is worth sending. If not, the page says why. */
+  const canSend = (file: File, media = false): boolean => {
+    const why = tooLarge(file, account, media)
+    setError(why)
+    return !why
+  }
+
+  const doUpload = async (file?: File) => {
+    if (!file || !canSend(file)) return
     setBusy(true)
-    setError('')
     try {
       const r = await apiUpload<{ meta: DatasetMeta; preview: TableData }>(
         '/api/datasets/upload',
@@ -65,9 +84,9 @@ export default function UploadPage() {
     }
   }
 
-  const doExtract = async (file: File) => {
+  const doExtract = async (file?: File) => {
+    if (!file || !canSend(file, true)) return
     setExtracting(true)
-    setError('')
     try {
       const r = await apiUpload<{ meta: DatasetMeta; preview: TableData }>(
         '/api/datasets/extract-from-image',
@@ -80,12 +99,13 @@ export default function UploadPage() {
       setError(e instanceof Error ? e.message : String(e))
     } finally {
       setExtracting(false)
+      reload()
     }
   }
 
-  const doExtractVideo = async (file: File) => {
+  const doExtractVideo = async (file?: File) => {
+    if (!file || !canSend(file, true)) return
     setExtractingVideo(true)
-    setError('')
     try {
       const r = await apiUpload<{ meta: DatasetMeta; preview: TableData }>(
         '/api/datasets/extract-from-video',
@@ -98,14 +118,34 @@ export default function UploadPage() {
       setError(e instanceof Error ? e.message : String(e))
     } finally {
       setExtractingVideo(false)
+      reload()
     }
+  }
+
+  const remove = async (m: DatasetMeta) => {
+    // One tap on a phone, next to the name you meant to open, and the
+    // client's data was gone.
+    if (
+      !window.confirm(
+        `Delete “${m.filename}”? Any scheduled reports on it stop too. This cannot be undone.`,
+      )
+    )
+      return
+    setError('')
+    try {
+      await apiDelete(`/api/datasets/${m.dataset_id}`)
+      if (dataset?.dataset_id === m.dataset_id) setDataset(null)
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e))
+    }
+    refresh()
   }
 
   return (
     <div className="p-8">
       <PageHeader
         title="Data Upload"
-        subtitle="CSV, Excel (multi-sheet) or JSON up to 200 MB — or let AI extract a table from a photo or video"
+        subtitle={subtitle(takes)}
       />
       {error && (
         <div className="mb-4">
@@ -123,7 +163,7 @@ export default function UploadPage() {
           onDrop={(e) => {
             e.preventDefault()
             setDragOver(false)
-            if (e.dataTransfer.files[0]) doUpload(e.dataTransfer.files[0])
+            void doUpload(e.dataTransfer.files[0])
           }}
           className={`flex cursor-pointer flex-col items-center justify-center rounded-2xl border-2 border-dashed py-14 transition ${
             dragOver
@@ -140,7 +180,7 @@ export default function UploadPage() {
             type="file"
             accept=".csv,.xlsx,.xls,.json"
             className="hidden"
-            onChange={(e) => e.target.files?.[0] && doUpload(e.target.files[0])}
+            onChange={(e) => doUpload(chosen(e.target)[0])}
           />
         </label>
 
@@ -152,11 +192,14 @@ export default function UploadPage() {
           <p className="mt-1 px-4 text-center text-xs text-mute">
             AI extracts it into a real, analyzable dataset
           </p>
+          <p className="mt-1 text-[11px] text-faint">
+            {aiCost(account, takes?.ai_per_photo)}
+          </p>
           <input
             type="file"
             accept=".png,.jpg,.jpeg,.webp"
             className="hidden"
-            onChange={(e) => e.target.files?.[0] && doExtract(e.target.files[0])}
+            onChange={(e) => doExtract(chosen(e.target)[0])}
           />
         </label>
 
@@ -168,13 +211,14 @@ export default function UploadPage() {
           <p className="mt-1 px-4 text-center text-xs text-mute">
             AI reads the data across the clip into a real dataset
           </p>
+          <p className="mt-1 text-[11px] text-faint">
+            {aiCost(account, takes?.ai_per_video)}
+          </p>
           <input
             type="file"
             accept=".mp4,.mov,.webm,.avi,.mkv"
             className="hidden"
-            onChange={(e) =>
-              e.target.files?.[0] && doExtractVideo(e.target.files[0])
-            }
+            onChange={(e) => doExtractVideo(chosen(e.target)[0])}
           />
         </label>
       </div>
@@ -252,11 +296,7 @@ export default function UploadPage() {
                 </button>
                 <button
                   title="Delete dataset"
-                  onClick={async () => {
-                    await apiDelete(`/api/datasets/${m.dataset_id}`)
-                    if (dataset?.dataset_id === m.dataset_id) setDataset(null)
-                    refresh()
-                  }}
+                  onClick={() => remove(m)}
                   className="ml-3 text-mute hover:text-rose"
                 >
                   <Trash2 className="h-4 w-4" />

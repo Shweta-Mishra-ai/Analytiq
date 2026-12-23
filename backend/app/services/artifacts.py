@@ -108,6 +108,13 @@ class ArtifactStore:
             self.blobs = build_store("artifacts")
         self.base_dir = getattr(self.blobs, "base_dir", "")
         self._lock = threading.RLock()
+        # Records already read, as bytes, by key. Going through all of an
+        # account's reports opens each one, and on a bucket that is a
+        # request each, on every visit to a page that says how many there
+        # are. Only used for that, and only for records the store still
+        # lists: serving a report or checking a link always reads the
+        # record itself.
+        self._known: Dict[str, bytes] = {}
 
     # ── paths ────────────────────────────────────────────
     def _prefix(self, owner: str, artifact_id: str = "") -> str:
@@ -141,14 +148,24 @@ class ArtifactStore:
             # decides an artifact exists — the reverse order would
             # publish a record whose file is not there yet.
             self.blobs.put(self._blob_key(owner, artifact_id), data)
-            self.blobs.put(self._meta_key(owner, artifact_id),
-                           json.dumps(asdict(art)).encode("utf-8"))
+            self._write_record(art)
         logger.info("artifact %s stored (%s, %.1f KB) for %s",
                     artifact_id, kind, len(data) / 1024, owner)
         return art
 
     # ── reading ──────────────────────────────────────────
-    def _load(self, owner: str, artifact_id: str) -> Optional[Artifact]:
+    def _record(self, owner: str, artifact_id: str,
+                known: bool = False) -> Optional[bytes]:
+        key = self._meta_key(owner, artifact_id)
+        if known and key in self._known:
+            return self._known[key]
+        raw = self.blobs.get(key)
+        if raw is not None:
+            self._known[key] = raw
+        return raw
+
+    def _load(self, owner: str, artifact_id: str,
+              known: bool = False) -> Optional[Artifact]:
         """The record as written, expired or not — for its owner only.
 
         The directory is not proof of ownership. _safe() folds two
@@ -157,7 +174,7 @@ class ArtifactStore:
         a neighbour of an existing customer and read their reports. The
         record says whose it is; this is where that is checked.
         """
-        raw = self.blobs.get(self._meta_key(owner, artifact_id))
+        raw = self._record(owner, artifact_id, known)
         if raw is None:
             return None
         try:
@@ -181,11 +198,12 @@ class ArtifactStore:
         return data
 
     def list(self, owner: str, dataset_id: str = "",
-             limit: int = 50) -> List[Artifact]:
+             limit: Optional[int] = 50) -> List[Artifact]:
+        """The newest first. A limit of None is all of them."""
         out: List[Artifact] = []
         for artifact_id in self._ids_for(owner):
-            art = self.get(owner, artifact_id)
-            if art is None:
+            art = self._load(owner, artifact_id, known=True)
+            if art is None or art.expired:
                 continue
             if dataset_id and art.dataset_id != dataset_id:
                 continue
@@ -202,15 +220,24 @@ class ArtifactStore:
         store is the only thing that should know where its metadata is.
         """
         with self._lock:
-            self.blobs.put(self._meta_key(art.owner, art.artifact_id),
-                           json.dumps(asdict(art)).encode("utf-8"))
+            self._write_record(art)
+
+    def _write_record(self, art: Artifact) -> None:
+        key = self._meta_key(art.owner, art.artifact_id)
+        raw = json.dumps(asdict(art)).encode("utf-8")
+        self.blobs.put(key, raw)
+        self._known[key] = raw
 
     # ── housekeeping ─────────────────────────────────────
     def delete(self, owner: str, artifact_id: str) -> bool:
         with self._lock:
             if self._load(owner, artifact_id) is None:
                 return False
-            return self.blobs.delete_prefix(self._prefix(owner, artifact_id))
+            return self._remove(owner, artifact_id)
+
+    def _remove(self, owner: str, artifact_id: str) -> bool:
+        self._known.pop(self._meta_key(owner, artifact_id), None)
+        return self.blobs.delete_prefix(self._prefix(owner, artifact_id))
 
     def holds_anything_for(self, owner: str) -> bool:
         return any(self._load(owner, artifact_id) is not None
@@ -235,7 +262,7 @@ class ArtifactStore:
         removed = 0
         for owner in self._owners():
             for artifact_id in self._ids_for(owner):
-                raw = self.blobs.get(self._meta_key(owner, artifact_id))
+                raw = self._record(owner, artifact_id, known=True)
                 try:
                     expires = json.loads(raw.decode("utf-8")).get(
                         "expires_at", 0)
@@ -257,7 +284,7 @@ class ArtifactStore:
                                  owner, artifact_id, exc_info=True)
                     expires = 1
                 if expires and time.time() > expires:
-                    self.blobs.delete_prefix(self._prefix(owner, artifact_id))
+                    self._remove(owner, artifact_id)
                     removed += 1
         if removed:
             logger.info("swept %d expired artifact(s)", removed)

@@ -34,7 +34,9 @@ from __future__ import annotations
 import logging
 import threading
 import time
+import zlib
 from collections import deque
+from contextlib import nullcontext
 from typing import Deque, Dict, Tuple
 
 # Imported at module level, not inside admit(): this module uses
@@ -104,6 +106,20 @@ class _Gate:
 # One gate for the whole process. Report building, deck building and
 # model training all draw on it, because they compete for the same CPU.
 heavy = _Gate()
+
+
+class Turns:
+    """One at a time for each key, without a lock kept for every key.
+
+    Held from asking whether something may be done to having done it.
+    Two requests that each ask first and act afterwards are both told yes.
+    """
+
+    def __init__(self) -> None:
+        self._locks = [threading.Lock() for _ in range(64)]
+
+    def __call__(self, key: str):
+        return self._locks[zlib.crc32(str(key).encode("utf-8")) % 64]
 
 
 class _RateLimiter:
@@ -198,55 +214,40 @@ def admit(what: str, metered: str = ""):
                      dependencies=[Depends(admit("report", "reports"))])
 
     `metered` names the monthly counter this endpoint spends, if any.
-    The check happens before the work and the count only after it
-    succeeded — billing a customer for a report that then failed to
-    build is the kind of thing they remember. The generator learns
-    whether the handler raised by watching for the exception FastAPI
-    throws back in, which is the only signal available here.
+    Room for one is set aside before the work and it is counted only
+    after it succeeded — billing a customer for a report that then
+    failed to build is the kind of thing they remember. The generator
+    learns whether the handler raised by watching for the exception
+    FastAPI throws back in, which is the only signal available here.
 
     Rate limit and plan ceiling answer different questions and both
     belong: the limiter stops one account monopolising the box in the
     next sixty seconds, the ceiling is what the account bought.
     """
     def dependency(request: Request):
+        from app.services import quota
         from app.services.auth import current_owner
 
         owner = current_owner(request)
         _within_limit(owner, what)
 
-        if metered:
-            from app.services.quota import QuotaExceeded, check_event
+        with quota.tab(owner, metered, 1) if metered else nullcontext():
             try:
-                check_event(owner, metered)
-            except QuotaExceeded as e:
-                # 402: the caller can act on this, and the action is a
-                # payment. 429 would tell them to wait, which is wrong —
-                # waiting a minute changes nothing about a monthly cap.
-                raise HTTPException(402, e.as_detail()) from None
-
-        try:
-            heavy.__enter__()
-        except Busy as e:
-            raise HTTPException(
-                503, str(e),
-                headers={"Retry-After": str(e.retry_after)}) from None
-        # The release stays in a `finally`. Narrowing it to `except
-        # Exception` looks equivalent and is not: a client that
-        # disconnects mid-report raises CancelledError, which derives
-        # from BaseException, so the slot would never come back. Two of
-        # those and every caller gets 503 until the process restarts —
-        # which is the exact failure this module exists to prevent.
-        succeeded = False
-        try:
-            yield
-            succeeded = True
-        finally:
-            heavy.__exit__(None, None, None)
-
-        # Only reached when the handler returned normally, so a report
-        # that failed to build is never charged for.
-        if metered and succeeded:
-            from app.services.quota import record
-            record(owner, metered)
+                heavy.__enter__()
+            except Busy as e:
+                raise HTTPException(
+                    503, str(e),
+                    headers={"Retry-After": str(e.retry_after)}) from None
+            # The release stays in a `finally`. Narrowing it to `except
+            # Exception` looks equivalent and is not: a client that
+            # disconnects mid-report raises CancelledError, which derives
+            # from BaseException, so the slot would never come back. Two
+            # of those and every caller gets 503 until the process
+            # restarts — which is the exact failure this module exists to
+            # prevent.
+            try:
+                yield
+            finally:
+                heavy.__exit__(None, None, None)
 
     return dependency

@@ -26,7 +26,8 @@ import {
   Trash2,
 } from 'lucide-react'
 import { apiBlob, apiDelete, apiGet, apiPost, downloadBlob } from '../api/client'
-import { Badge, Btn, EmptyState, ErrorBox, Panel } from './Ui'
+import { Link } from 'react-router-dom'
+import { Badge, Btn, EmptyState, ErrorBox, Notice, Panel } from './Ui'
 
 interface Artifact {
   artifact_id: string
@@ -48,8 +49,12 @@ interface Schedule {
   kind: string
   cadence: string
   hour: number
+  /** Whose clock the hour is on. Empty is the server's. */
+  timezone?: string
   recipients: string[]
   enabled: boolean
+  /** Why the plan is holding it back, or empty if it is not. */
+  paused?: string
   last_run_at: number
   last_status: string
   last_artifact_id: string
@@ -60,6 +65,23 @@ const KIND_LABEL: Record<string, string> = {
   report: 'Analysis report',
   'health-report': 'Health report',
   deck: 'Deck',
+}
+
+/** The day is part of the promise. "Every week" left people to find out
+ *  which one. */
+const CADENCE_LABEL: Record<string, string> = {
+  daily: 'every day',
+  weekly: 'every Monday',
+  monthly: 'on the 1st of the month',
+}
+
+/** Where this browser is: whose seven o'clock a schedule means. */
+const HERE = Intl.DateTimeFormat().resolvedOptions().timeZone
+
+function clockOf(s: Schedule): string {
+  const at = `${String(s.hour).padStart(2, '0')}:00`
+  if (s.timezone === HERE) return at
+  return `${at} (${s.timezone || 'server time'})`
 }
 
 /** "in 3 days" / "2 hours ago" — a bare timestamp makes the reader do
@@ -87,8 +109,13 @@ function size(bytes: number): string {
 export default function Delivery({ datasetId }: { datasetId: string }) {
   const [artifacts, setArtifacts] = useState<Artifact[] | null>(null)
   const [schedules, setSchedules] = useState<Schedule[]>([])
+  // Why this server cannot email anybody, or empty if it can.
+  const [cannotEmail, setCannotEmail] = useState('')
   const [busy, setBusy] = useState('')
-  const [error, setError] = useState('')
+  // What went wrong, and which half of the panel it belongs to. Shown at
+  // the top, a refused schedule was off the screen of whoever was at the
+  // bottom pressing the button.
+  const [error, setError] = useState({ about: '', message: '' })
   // The minted link, kept beside the report it belongs to so it is
   // obvious which one is on the clipboard.
   const [link, setLink] = useState<{ id: string; url: string; expires: number } | null>(null)
@@ -104,7 +131,9 @@ export default function Delivery({ datasetId }: { datasetId: string }) {
     try {
       const [a, s] = await Promise.all([
         apiGet<{ artifacts: Artifact[] }>(`/api/artifacts?dataset_id=${datasetId}`),
-        apiGet<{ schedules: Schedule[] }>('/api/schedules'),
+        apiGet<{ schedules: Schedule[]; cannot_email?: string }>(
+          '/api/schedules',
+        ),
       ])
       // Defensive against a response that is not the shape expected —
       // a proxy error page, a partial deploy. A delivery panel that
@@ -116,8 +145,12 @@ export default function Delivery({ datasetId }: { datasetId: string }) {
           ? s.schedules.filter((x) => x.dataset_id === datasetId)
           : [],
       )
+      setCannotEmail(s?.cannot_email ?? '')
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e))
+      setError({
+        about: 'reports',
+        message: e instanceof Error ? e.message : String(e),
+      })
       setArtifacts([])
     }
   }, [datasetId])
@@ -130,12 +163,15 @@ export default function Delivery({ datasetId }: { datasetId: string }) {
 
   const act = async (tag: string, fn: () => Promise<unknown>) => {
     setBusy(tag)
-    setError('')
+    setError({ about: '', message: '' })
     try {
       await fn()
       await load()
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e))
+      setError({
+        about: tag.startsWith('sched') ? 'schedules' : 'reports',
+        message: e instanceof Error ? e.message : String(e),
+      })
     } finally {
       setBusy('')
     }
@@ -181,6 +217,7 @@ export default function Delivery({ datasetId }: { datasetId: string }) {
         kind,
         cadence,
         hour,
+        timezone: HERE,
         recipients: recipients
           .split(',')
           .map((r) => r.trim())
@@ -194,9 +231,9 @@ export default function Delivery({ datasetId }: { datasetId: string }) {
 
   return (
     <>
-      {error && (
+      {error.about === 'reports' && (
         <div className="mb-4">
-          <ErrorBox message={error} />
+          <ErrorBox message={error.message} />
         </div>
       )}
 
@@ -331,6 +368,11 @@ export default function Delivery({ datasetId }: { datasetId: string }) {
         subtitle="A report that arrives on its own, without anyone opening the app."
         className="mt-5"
       >
+        {error.about === 'schedules' && (
+          <div className="mb-4">
+            <ErrorBox message={error.message} />
+          </div>
+        )}
         {schedules.length > 0 && (
           <ul className="mb-4 space-y-2">
             {schedules.map((s) => (
@@ -340,8 +382,8 @@ export default function Delivery({ datasetId }: { datasetId: string }) {
               >
                 <CalendarClock className="h-4 w-4 shrink-0 text-accent" />
                 <span className="text-sm text-ink">
-                  {KIND_LABEL[s.kind] ?? s.kind}, {s.cadence} at{' '}
-                  {String(s.hour).padStart(2, '0')}:00
+                  {KIND_LABEL[s.kind] ?? s.kind},{' '}
+                  {CADENCE_LABEL[s.cadence] ?? s.cadence} at {clockOf(s)}
                 </span>
                 {s.recipients.length > 0 ? (
                   <Badge tone="teal">
@@ -354,7 +396,12 @@ export default function Delivery({ datasetId }: { datasetId: string }) {
                   <Badge>waits here</Badge>
                 )}
                 <span className="ml-auto text-xs text-mute">
-                  next {when(s.next_run_at)}
+                  {s.paused
+                    ? 'paused'
+                    : // Late, and made as soon as the server gets to it.
+                      s.next_run_at * 1000 < Date.now() + 60_000
+                      ? 'next in a few minutes'
+                      : `next ${when(s.next_run_at)}`}
                   {s.last_status && ` · last: ${s.last_status}`}
                 </span>
                 <Btn
@@ -369,6 +416,19 @@ export default function Delivery({ datasetId }: { datasetId: string }) {
                 >
                   Remove
                 </Btn>
+                {s.paused && (
+                  <div className="w-full pt-1">
+                    <Notice>
+                      {s.paused}{' '}
+                      <Link
+                        to="/account"
+                        className="font-semibold text-accent hover:underline"
+                      >
+                        See plans
+                      </Link>
+                    </Notice>
+                  </div>
+                )}
               </li>
             ))}
           </ul>
@@ -400,8 +460,8 @@ export default function Delivery({ datasetId }: { datasetId: string }) {
               className={input}
             >
               <option value="daily">Every day</option>
-              <option value="weekly">Every week</option>
-              <option value="monthly">Every month</option>
+              <option value="weekly">Every Monday</option>
+              <option value="monthly">On the 1st of the month</option>
             </select>
           </div>
           <div>
@@ -438,9 +498,9 @@ export default function Delivery({ datasetId }: { datasetId: string }) {
           </Btn>
         </div>
         <p className="mt-2 text-xs text-mute">
-          Left without an address the report is still built on time and waits
-          here for you. Emailing needs SMTP configured on the server; until it
-          is, the schedule says so rather than quietly sending nothing.
+          {cannotEmail
+            ? `Reports cannot be emailed yet: ${cannotEmail}. They are still built on time and wait here for you.`
+            : 'Left without an address, the report is still built on time and waits here for you.'}
         </p>
       </Panel>
     </>

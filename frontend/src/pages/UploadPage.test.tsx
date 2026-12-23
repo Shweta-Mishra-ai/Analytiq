@@ -32,13 +32,37 @@ const preview: TableData = {
   truncated: true,
 }
 
-/** The page makes two different GETs — the recent list and the preview
- *  for whichever dataset is selected — so the stub answers by path. */
-function stubGet(datasets: DatasetMeta[] = []) {
+const account = {
+  plan_label: 'Free',
+  metered: true,
+  remaining: { ai_requests_per_month: 38 },
+  accepts: {
+    file_mb: 10,
+    media_mb: 10,
+    rows: 25000,
+    server_file_mb: 200,
+    server_media_mb: 100,
+    ai_per_photo: 1,
+    ai_per_video: 5,
+  },
+}
+
+/** The page makes different GETs — the recent list, the account, and the
+ *  preview for whichever dataset is selected — so the stub answers by
+ *  path. */
+function stubGet(datasets: DatasetMeta[] = [], who: unknown = account) {
   return vi.spyOn(client, 'apiGet').mockImplementation(async (path: string) => {
     if (path.includes('/preview')) return preview
+    if (path === '/api/account') return who
     return { datasets }
   })
+}
+
+/** A file that says it is this large without being it. */
+function sized(mb: number, name = 'export.csv', type = 'text/csv') {
+  const file = new File(['a,b'], name, { type })
+  Object.defineProperty(file, 'size', { value: mb * 1024 * 1024 })
+  return file
 }
 
 beforeEach(() => {
@@ -54,6 +78,111 @@ const csv = () =>
 function inputFor(accept: string) {
   return document.querySelector<HTMLInputElement>(`input[accept*="${accept}"]`)!
 }
+
+describe('the limits of whoever is uploading', () => {
+  it('states theirs, not the largest there is', async () => {
+    render(<UploadPage />)
+    expect(
+      await screen.findByText(/up to 10 MB and 25,000 rows/),
+    ).toBeInTheDocument()
+    expect(screen.queryByText(/200 MB/)).toBeNull()
+  })
+
+  it('refuses a file that is too large before sending it', async () => {
+    const upload = vi.spyOn(client, 'apiUpload')
+    render(<UploadPage />)
+    await screen.findByText(/up to 10 MB/)
+    await userEvent.upload(inputFor('.csv'), sized(12.3))
+
+    expect(
+      screen.getByText(/export.csv is 12.3 MB and the Free plan accepts/),
+    ).toBeInTheDocument()
+    expect(screen.getByRole('link', { name: 'See plans' })).toHaveAttribute(
+      'href',
+      '/account',
+    )
+    expect(upload).not.toHaveBeenCalled()
+  })
+
+  it('does not suggest a plan where the server is the limit', async () => {
+    stubGet([], {
+      ...account,
+      plan_label: 'Practice',
+      accepts: { ...account.accepts, file_mb: 200 },
+    })
+    render(<UploadPage />)
+    await screen.findByText(/up to 200 MB/)
+    await userEvent.upload(inputFor('.csv'), sized(201))
+
+    expect(screen.getByText(/this server accepts files up to 200 MB/))
+      .toBeInTheDocument()
+    expect(screen.queryByRole('link', { name: 'See plans' })).toBeNull()
+  })
+
+  it('says what a photo and a video will use before they are chosen', async () => {
+    render(<UploadPage />)
+    expect(
+      await screen.findByText('Uses 1 AI request · 38 left this month'),
+    ).toBeInTheDocument()
+    expect(
+      screen.getByText('Uses 5 AI requests · 38 left this month'),
+    ).toBeInTheDocument()
+  })
+
+  it('says nothing about counting where nobody counts', async () => {
+    stubGet([], {
+      ...account,
+      metered: false,
+      remaining: { ai_requests_per_month: null },
+    })
+    render(<UploadPage />)
+    await screen.findByText(/up to 10 MB/)
+    expect(screen.queryByText(/AI request/)).toBeNull()
+  })
+
+  it('takes the same file again after it failed', async () => {
+    const upload = vi
+      .spyOn(client, 'apiUpload')
+      .mockRejectedValueOnce(new Error('Could not reach the server.'))
+      .mockResolvedValueOnce({ meta: meta(), preview })
+    render(<UploadPage />)
+    const file = csv()
+    await userEvent.upload(inputFor('.csv'), file)
+    expect(await screen.findByText(/Could not reach/)).toBeInTheDocument()
+    expect(inputFor('.csv').value).toBe('')
+    await userEvent.upload(inputFor('.csv'), file)
+
+    expect(await screen.findByText('hr.csv')).toBeInTheDocument()
+    expect(upload).toHaveBeenCalledTimes(2)
+    expect(screen.queryByText(/Could not reach/)).toBeNull()
+  })
+})
+
+describe('deleting a dataset', () => {
+  it('asks first, and says what goes with it', async () => {
+    stubGet([meta()])
+    const del = vi.spyOn(client, 'apiDelete').mockResolvedValue({})
+    const ask = vi.spyOn(window, 'confirm').mockReturnValue(false)
+    render(<UploadPage />)
+    await userEvent.click(await screen.findByTitle('Delete dataset'))
+
+    expect(ask.mock.calls[0][0]).toMatch(/hr\.csv.*scheduled reports/)
+    expect(del).not.toHaveBeenCalled()
+
+    ask.mockReturnValue(true)
+    await userEvent.click(screen.getByTitle('Delete dataset'))
+    expect(del).toHaveBeenCalledWith('/api/datasets/ds1')
+  })
+
+  it('says so when it could not be deleted', async () => {
+    stubGet([meta()])
+    vi.spyOn(client, 'apiDelete').mockRejectedValue(new Error('Disk is full'))
+    vi.spyOn(window, 'confirm').mockReturnValue(true)
+    render(<UploadPage />)
+    await userEvent.click(await screen.findByTitle('Delete dataset'))
+    expect(await screen.findByText('Disk is full')).toBeInTheDocument()
+  })
+})
 
 describe('uploading a file', () => {
   it('selects the new dataset and shows its shape', async () => {

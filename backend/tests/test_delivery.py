@@ -366,6 +366,14 @@ def test_granting_and_withdrawing_access_both_reach_the_audit_trail(
 #  Arriving without being asked
 # ══════════════════════════════════════════════════════════
 
+def _next_window(owner="local"):
+    """The window each schedule was set up in is over: the next report
+    is owed."""
+    from app.services import schedules
+    for s in schedules.store.list(owner):
+        schedules.store.edit(owner, s.schedule_id, last_period="")
+
+
 def test_a_schedule_produces_exactly_one_report_per_window(client, dataset):
     """The tick records the PERIOD it produced, not the time it ran, so
     a restart or an overlapping tick cannot double-send — and a client
@@ -374,6 +382,7 @@ def test_a_schedule_produces_exactly_one_report_per_window(client, dataset):
     client.post("/api/schedules", json={
         "dataset_id": dataset, "kind": "health-report",
         "cadence": "weekly", "hour": 0})
+    _next_window()
 
     first = client.post("/api/schedules/tick").json()
     assert first["started"] == 1
@@ -392,6 +401,8 @@ def test_a_tick_from_one_account_leaves_another_accounts_window_alone(
 
     theirs = schedules.create("someone-else", dataset, "health-report",
                               "weekly", hour=0)
+    _next_window("someone-else")
+    theirs = schedules.store.get("someone-else", theirs.schedule_id)
     assert schedules.due(theirs), "this schedule should owe a report"
 
     client.post("/api/schedules/tick")
@@ -420,6 +431,7 @@ def test_delivery_without_email_configured_says_so(client, dataset):
         "dataset_id": dataset, "kind": "health-report",
         "cadence": "daily", "hour": 0,
         "recipients": ["cfo@example.com"]})
+    _next_window()
     client.post("/api/schedules/tick")
 
     deadline = time.time() + 120

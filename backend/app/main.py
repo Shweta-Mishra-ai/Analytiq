@@ -12,6 +12,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 
 from pydantic import BaseModel
 
@@ -22,6 +23,7 @@ from app.services.auth import AuthMiddleware
 from app.services import request_context
 from app.services.cleanup import cleanup_loop
 from app.services.page import serve_page
+from app.services.quota import QuotaExceeded
 from app.services.user_store import user_store
 
 logger = logging.getLogger(__name__)
@@ -61,15 +63,16 @@ async def schedule_loop():
     while True:
         try:
             await asyncio.sleep(SCHEDULE_TICK_SECONDS)
+            # A job a schedule started has nobody polling it, so a
+            # restart would leave it reading "queued" for ever and the
+            # schedule reporting that as its outcome. First, because a
+            # report a restart cut short is then owed again.
+            await asyncio.to_thread(reap_all)
             started = await asyncio.to_thread(run_due)
             if started:
                 logging.getLogger(__name__).info(
                     "%d scheduled report(s) started", started)
             await asyncio.to_thread(artifacts.sweep)
-            # A job a schedule started has nobody polling it, so a
-            # restart would leave it reading "queued" for ever and the
-            # schedule reporting that as its outcome.
-            await asyncio.to_thread(reap_all)
             if time.monotonic() >= next_billing_check:
                 # Put off first, so that a check which raises is not one
                 # that runs again at every tick.
@@ -166,6 +169,12 @@ async def login(req: LoginRequest):
         raise HTTPException(401, "Wrong username or password")
     return {"token": issue_token(user.username), "username": user.username,
             "is_admin": user.is_admin}
+
+
+@app.exception_handler(QuotaExceeded)
+async def over_quota(request, refused: QuotaExceeded):
+    return JSONResponse({"detail": refused.as_detail()}, status_code=402)
+
 
 app.include_router(accounts.router)
 app.include_router(billing.router)

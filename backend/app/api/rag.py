@@ -11,38 +11,19 @@ import time
 
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from app.config import config
 from app.rag import service
 from app.rag.vector_store import rag_store
+from app.services import quota
 from app.services.auth import current_owner
 from app.services.serialize import to_jsonable
+from app.services.upload_limits import receive
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/rag", tags=["rag"])
-
-
-
-async def _read_upload(file, media: bool = False):
-    """Read an upload against the configured cap.
-
-    This used to be a bare `await file.read()`, so the size limit was
-    checked after the whole body was already in memory — a 79 MB CSV
-    took the process from 203 MB to 1,704 MB of RSS, which is the
-    container gone on the tiers this deploys to.
-    """
-    from fastapi import HTTPException
-
-    from app.config import config
-    from app.services.upload_limits import UploadTooLarge, read_capped
-
-    limit = config.max_media_mb if media else config.max_file_mb
-    try:
-        return await read_capped(file, limit)
-    except UploadTooLarge as e:
-        raise HTTPException(413, str(e)) from None
 
 
 class KbCreate(BaseModel):
@@ -55,8 +36,15 @@ class QueryRequest(BaseModel):
 
 
 class ReportRequest(BaseModel):
-    title: str = "Knowledge Base Report"
-    focus: str = ""
+    title: str = Field("Knowledge Base Report", max_length=300)
+    focus: str = Field("", max_length=1000)
+
+
+class ReportPdfRequest(ReportRequest):
+    # The report as it was read on screen. Without it the PDF was written
+    # afresh: a different text from the one just approved, and a second
+    # report off the month's allowance.
+    markdown: str = Field("", max_length=200_000)
 
 
 def _kb_or_404(owner: str, kb_id: str):
@@ -97,20 +85,19 @@ def delete_kb(kb_id: str, owner: str = Depends(current_owner)):
     return {"deleted": kb_id}
 
 
-def _process_kb_upload(kb, name: str, data: bytes) -> dict:
+def _process_kb_upload(owner: str, kb, name: str, data: bytes) -> dict:
     """Heavy extraction/embedding — runs in the threadpool."""
-    kind = service.file_kind(name)
-    if kind in ("image", "video") and not config.gemini_api_key:
-        raise HTTPException(
-            503, "GEMINI_API_KEY must be configured to analyze images/video")
-    try:
-        result = service.ingest_file(kb, name, data)
-    except service.KbLimitError as e:
-        raise HTTPException(413, str(e))
-    except ValueError as e:
-        raise HTTPException(422, str(e))
-    except RuntimeError as e:
-        raise HTTPException(503, str(e))
+    with quota.tab(owner, "ai_requests") as bill:
+        try:
+            result = service.ingest_file(kb, name, data, bill)
+        except service.KbLimitError as e:
+            raise HTTPException(413, str(e))
+        except ValueError as e:
+            raise HTTPException(422, str(e))
+        except RuntimeError as e:
+            # Nothing here can read a picture or a video. The message
+            # says which, and it is not always one vendor's key.
+            raise HTTPException(503, str(e))
     return to_jsonable(result)
 
 
@@ -119,44 +106,43 @@ async def upload_file(kb_id: str, file: UploadFile = File(...),
                        owner: str = Depends(current_owner)):
     from starlette.concurrency import run_in_threadpool
     kb = _kb_or_404(owner, kb_id)
-    data = await _read_upload(file, media=True)
-    limit = config.max_media_mb * 1024 * 1024
-    if len(data) > limit:
-        raise HTTPException(413, f"File exceeds {config.max_media_mb} MB limit")
+    data = await receive(file, owner, media=True)
     name = file.filename or f"upload-{int(time.time())}"
-    return await run_in_threadpool(_process_kb_upload, kb, name, data)
+    return await run_in_threadpool(_process_kb_upload, owner, kb, name, data)
 
 
 @router.post("/kb/{kb_id}/query")
 def query(kb_id: str, req: QueryRequest, owner: str = Depends(current_owner)):
     kb = _kb_or_404(owner, kb_id)
-    try:
-        return to_jsonable(service.answer_question(kb, req.question, req.k))
-    except RuntimeError as e:
-        raise HTTPException(503, str(e))
+    with quota.tab(owner, "ai_requests") as bill:
+        return to_jsonable(
+            service.answer_question(kb, req.question, req.k, bill))
+
+
+def _write_report(owner: str, kb_id: str, req: ReportRequest) -> dict:
+    """A report like any other, and counted as one."""
+    kb = _kb_or_404(owner, kb_id)
+    with quota.tab(owner, "reports", 1):
+        try:
+            return service.generate_report(kb, req.title, req.focus)
+        except ValueError as e:
+            raise HTTPException(422, str(e))
+        except RuntimeError as e:
+            raise HTTPException(503, str(e))
 
 
 @router.post("/kb/{kb_id}/report")
 def report(kb_id: str, req: ReportRequest, owner: str = Depends(current_owner)):
-    kb = _kb_or_404(owner, kb_id)
-    try:
-        return to_jsonable(service.generate_report(kb, req.title, req.focus))
-    except ValueError as e:
-        raise HTTPException(422, str(e))
-    except RuntimeError as e:
-        raise HTTPException(503, str(e))
+    return to_jsonable(_write_report(owner, kb_id, req))
 
 
 @router.post("/kb/{kb_id}/report/pdf")
-def report_as_pdf(kb_id: str, req: ReportRequest, owner: str = Depends(current_owner)):
-    kb = _kb_or_404(owner, kb_id)
-    try:
-        result = service.generate_report(kb, req.title, req.focus)
-    except ValueError as e:
-        raise HTTPException(422, str(e))
-    except RuntimeError as e:
-        raise HTTPException(503, str(e))
-    pdf = service.report_pdf(result["markdown"], req.title)
+def report_as_pdf(kb_id: str, req: ReportPdfRequest,
+                  owner: str = Depends(current_owner)):
+    _kb_or_404(owner, kb_id)
+    text = (req.markdown.strip()
+            or _write_report(owner, kb_id, req)["markdown"])
+    pdf = service.report_pdf(text, req.title)
     return StreamingResponse(
         io.BytesIO(pdf), media_type="application/pdf",
         headers={"Content-Disposition": "attachment; filename=rag_report.pdf"})

@@ -4,12 +4,14 @@ Mirrors pages 1 (Upload) and 2 (Data Quality) of the Streamlit app.
 Every dataset is scoped to the authenticated client (`owner`).
 """
 from __future__ import annotations
-import logging
 
 import io
+import logging
+import os
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
 from pydantic import BaseModel
+from starlette.concurrency import run_in_threadpool
 
 from app.config import config
 from app.engines.data_cleaner import (DIALECTS, CleaningPolicy,
@@ -19,37 +21,38 @@ from app.engines.data_loader import load_file
 from app.engines.data_profiler import profile_dataset
 from app.engines.readiness import assess_readiness, readiness_payload
 from app.engines.data_validator import validate_dataframe, validate_file_size
+from app.services import quota
 from app.services.auth import current_owner
 from app.services.dataset_store import store
 from app.services.integrity import bytes_digest
+from app.services.load_control import Turns, admit
 from app.services.serialize import df_records, to_jsonable
+from app.services.upload_limits import MB, receive
 
 logger = logging.getLogger(__name__)
 
-from app.services.load_control import admit
-
 router = APIRouter(prefix="/api/datasets", tags=["datasets"])
 
+# Two files sent together would each find the last place on the plan free.
+_adding = Turns()
 
 
-async def _read_upload(file, media: bool = False):
-    """Read an upload against the configured cap.
+def _add_dataset(owner: str, df, name: str, *, size_mb: float,
+                 warnings: list, unusable: str = "", **about):
+    """Every dataset an account gets starts here, wherever it came from.
 
-    This used to be a bare `await file.read()`, so the size limit was
-    checked after the whole body was already in memory — a 79 MB CSV
-    took the process from 203 MB to 1,704 MB of RSS, which is the
-    container gone on the tiers this deploys to.
+    A photograph, a video and a database query used to be stored without
+    asking what the plan allows, so the limits held for whoever uploaded
+    a file and for nobody else.
     """
-    from fastapi import HTTPException
-
-    from app.config import config
-    from app.services.upload_limits import UploadTooLarge, read_capped
-
-    limit = config.max_media_mb if media else config.max_file_mb
-    try:
-        return await read_capped(file, limit)
-    except UploadTooLarge as e:
-        raise HTTPException(413, str(e)) from None
+    validation = validate_dataframe(df)
+    if not validation.is_valid:
+        raise HTTPException(422, unusable + "; ".join(validation.errors))
+    with _adding(owner):
+        quota.check_new_dataset(owner, rows=len(df))
+        return store.create(
+            owner, df, name, size_mb=size_mb,
+            warnings=warnings + (validation.warnings or []), **about)
 
 
 class _UploadShim:
@@ -71,20 +74,11 @@ class _UploadShim:
         return getattr(self._buf, item)
 
 
-def _enforce_upload_quota(owner: str, *, rows: int, size_mb: float) -> None:
-    """Refuse an upload that would cross this account's plan ceiling."""
-    from app.services.quota import QuotaExceeded, check_new_dataset
-    try:
-        check_new_dataset(owner, rows=rows, size_mb=size_mb)
-    except QuotaExceeded as e:
-        # 402 rather than 403: the client can do something about this,
-        # and the something is a payment. The body names the ceiling,
-        # what was used and where to change plan.
-        raise HTTPException(402, e.as_detail()) from None
-
-
 def _process_upload(owner: str, filename: str, data: bytes, sheet: str) -> dict:
     """Heavy parsing/validation — runs in the threadpool, off the event loop."""
+    # Asked again once the rows are counted. Asking first as well saves
+    # somebody with no room from waiting for the whole file to be read.
+    quota.check_new_dataset(owner)
     ok, msg = validate_file_size(len(data))
     if not ok:
         raise HTTPException(413, msg)
@@ -95,63 +89,62 @@ def _process_upload(owner: str, filename: str, data: bytes, sheet: str) -> dict:
     if not result.success or result.df is None:
         raise HTTPException(422, result.error or "Could not parse file.")
 
-    df = result.df
-    validation = validate_dataframe(df)
-    if not validation.is_valid:
-        raise HTTPException(422, "; ".join(validation.errors))
-
-    # Checked after parsing, because the row count is the ceiling that
-    # matters and only parsing knows it. On an unmetered deployment this
-    # resolves to the unlimited plan and costs one dictionary lookup.
-    _enforce_upload_quota(owner, rows=len(df),
-                          size_mb=len(data) / (1024 * 1024))
-
     # Hashed from the bytes as received, before parsing — so the record
     # is of the file the client actually sent, not of our reading of it.
-    meta = store.create(
-        owner, df, filename,
-        size_mb=len(data) / (1024 * 1024),
+    meta = _add_dataset(
+        owner, result.df, filename, size_mb=len(data) / MB,
+        warnings=list(result.warnings or []),
         sheet_names=getattr(result, "sheet_names", None) or [],
-        warnings=(result.warnings or []) + (validation.warnings or []),
-        source_bytes=len(data),
-        source_sha256=bytes_digest(data),
-    )
-    return {"meta": to_jsonable(meta), "preview": df_records(df, 100)}
+        source_bytes=len(data), source_sha256=bytes_digest(data))
+    return {"meta": to_jsonable(meta), "preview": df_records(result.df, 100)}
 
 
 @router.post("/upload",
              dependencies=[Depends(admit("upload"))])
 async def upload_dataset(file: UploadFile = File(...), sheet: str = Query("0"),
                           owner: str = Depends(current_owner)):
-    from starlette.concurrency import run_in_threadpool
-    data = await _read_upload(file)
+    data = await receive(file, owner)
     return await run_in_threadpool(
         _process_upload, owner, file.filename or "upload.csv", data, sheet)
 
 
-def _process_image_extract(owner: str, filename: str, data: bytes) -> dict:
-    from app.services.table_extractor import (ExtractionError,
-                                              extract_table_from_image)
-    try:
-        df, extraction_warnings = extract_table_from_image(filename, data)
-    except ExtractionError as e:
-        raise HTTPException(422 if "GEMINI" not in str(e) else 503, str(e))
+def _process_extract(owner: str, filename: str, data: bytes,
+                     source: str) -> dict:
+    """The table in a photo or a video, as a dataset like any other."""
+    from app.services import table_extractor as tables
 
-    validation = validate_dataframe(df)
-    if not validation.is_valid:
-        raise HTTPException(422, "Extracted table is not usable: "
-                            + "; ".join(validation.errors))
+    ext = os.path.splitext(filename.lower())[1]
+    if source == "video" and ext not in _VIDEO_EXTS:
+        raise HTTPException(422, f"Unsupported video type '{ext}'. "
+                             f"Use one of: {', '.join(sorted(_VIDEO_EXTS))}")
 
-    meta = store.create(
-        owner, df, f"{filename} (extracted)",
-        size_mb=len(data) / (1024 * 1024),
-        source_bytes=len(data),
-        source_sha256=bytes_digest(data),
-        warnings=["Values were transcribed from an image by AI — "
-                  "spot-check critical numbers against the original."]
-        + extraction_warnings + (validation.warnings or []),
-    )
+    # Before a model is asked, not after: a refusal must not cost the
+    # account the request it took to reach it.
+    quota.check_new_dataset(owner)
+    with quota.tab(owner, "ai_requests") as bill:
+        try:
+            df, extraction_warnings = (
+                tables.extract_table_from_video(filename, data, ext, bill)
+                if source == "video" else
+                tables.extract_table_from_image(filename, data, bill))
+        except tables.NothingCanReadIt as e:
+            raise HTTPException(503, str(e))
+        except tables.ExtractionError as e:
+            raise HTTPException(422, str(e))
+
+        meta = _add_dataset(
+            owner, df, f"{filename} (extracted)", size_mb=len(data) / MB,
+            warnings=[f"Values were transcribed from {_A_SOURCE[source]} by "
+                      "AI — spot-check critical numbers against the "
+                      "original."] + extraction_warnings,
+            unusable="Extracted table is not usable: ",
+            source_bytes=len(data), source_sha256=bytes_digest(data))
     return {"meta": to_jsonable(meta), "preview": df_records(df, 100)}
+
+
+_A_SOURCE = {"image": "an image", "video": "a video"}
+
+_VIDEO_EXTS = {".mp4", ".mov", ".webm", ".avi", ".mkv"}
 
 
 @router.post("/extract-from-image",
@@ -159,45 +152,9 @@ def _process_image_extract(owner: str, filename: str, data: bytes) -> dict:
 async def extract_from_image(file: UploadFile = File(...),
                               owner: str = Depends(current_owner)):
     """Photo/screenshot of a table → real dataset (full pipeline works)."""
-    from starlette.concurrency import run_in_threadpool
-    data = await _read_upload(file, media=True)
-    if len(data) > config.max_media_mb * 1024 * 1024:
-        raise HTTPException(413, f"Image exceeds {config.max_media_mb} MB")
+    data = await receive(file, owner, media=True)
     return await run_in_threadpool(
-        _process_image_extract, owner, file.filename or "image.png", data)
-
-
-_VIDEO_EXTS = {".mp4", ".mov", ".webm", ".avi", ".mkv"}
-
-
-def _process_video_extract(owner: str, filename: str, data: bytes) -> dict:
-    import os as _os
-    from app.services.table_extractor import (ExtractionError,
-                                              extract_table_from_video)
-    ext = _os.path.splitext(filename.lower())[1]
-    if ext not in _VIDEO_EXTS:
-        raise HTTPException(422, f"Unsupported video type '{ext}'. "
-                             f"Use one of: {', '.join(sorted(_VIDEO_EXTS))}")
-    try:
-        df, extraction_warnings = extract_table_from_video(filename, data, ext)
-    except ExtractionError as e:
-        raise HTTPException(422 if "GEMINI" not in str(e) else 503, str(e))
-
-    validation = validate_dataframe(df)
-    if not validation.is_valid:
-        raise HTTPException(422, "Extracted table is not usable: "
-                            + "; ".join(validation.errors))
-
-    meta = store.create(
-        owner, df, f"{filename} (extracted)",
-        size_mb=len(data) / (1024 * 1024),
-        source_bytes=len(data),
-        source_sha256=bytes_digest(data),
-        warnings=["Values were transcribed from a video by AI — "
-                  "spot-check critical numbers against the original."]
-        + extraction_warnings + (validation.warnings or []),
-    )
-    return {"meta": to_jsonable(meta), "preview": df_records(df, 100)}
+        _process_extract, owner, file.filename or "image.png", data, "image")
 
 
 @router.post("/extract-from-video",
@@ -205,14 +162,11 @@ def _process_video_extract(owner: str, filename: str, data: bytes) -> dict:
 async def extract_from_video(file: UploadFile = File(...),
                               owner: str = Depends(current_owner)):
     """Video showing a table/spreadsheet/dashboard → real dataset.
-    Slower than image extraction (Gemini File API processing + upload),
-    so this route can take up to a few minutes for longer clips."""
-    from starlette.concurrency import run_in_threadpool
-    data = await _read_upload(file, media=True)
-    if len(data) > config.max_media_mb * 1024 * 1024:
-        raise HTTPException(413, f"Video exceeds {config.max_media_mb} MB")
+    Slower than image extraction: several stills are read, one after
+    another, so this route can take up to a few minutes."""
+    data = await receive(file, owner, media=True)
     return await run_in_threadpool(
-        _process_video_extract, owner, file.filename or "video.mp4", data)
+        _process_extract, owner, file.filename or "video.mp4", data, "video")
 
 
 @router.get("")
@@ -232,7 +186,11 @@ def get_dataset(ds_id: str, owner: str = Depends(current_owner)):
 def delete_dataset(ds_id: str, owner: str = Depends(current_owner)):
     if not store.delete(owner, ds_id):
         raise HTTPException(404, "Dataset not found")
-    return {"deleted": ds_id}
+    # A schedule on it could only fail from now on, and would hold one of
+    # the places the plan has for them.
+    from app.services.schedules import store as schedules
+    return {"deleted": ds_id,
+            "schedules_removed": schedules.delete_all(owner, ds_id)}
 
 
 @router.get("/{ds_id}/preview")
@@ -474,23 +432,31 @@ def warehouse_import(body: WarehouseQuery, owner: str = Depends(current_owner)):
     says: the source is a query against a named database, not a file.
     """
     from app.services import warehouse
+
+    # The database is asked for what the plan can hold and no more. It
+    # can say where to stop; a file cannot, which is why one that is too
+    # long is refused instead.
+    quota.check_new_dataset(owner)
+    plan = quota.plan_for(owner)
+    room = plan.rows_per_dataset
+    limit = body.limit if room is None else min(body.limit or room, room)
     try:
         result = (warehouse.preview_table(body.url, body.table,
-                                          body.schema_name, limit=body.limit)
+                                          body.schema_name, limit=limit)
                   if body.table else
-                  warehouse.run_query(body.url, body.sql, limit=body.limit))
+                  warehouse.run_query(body.url, body.sql, limit=limit))
     except warehouse.WarehouseError as e:
         raise HTTPException(422, str(e))
-
-    validation = validate_dataframe(result.df)
-    if not validation.is_valid:
-        raise HTTPException(422, "; ".join(validation.errors))
+    if result.truncated and limit < body.limit:
+        result.warnings.append(
+            "The {} plan analyses up to {:,} rows in one dataset, which is "
+            "why it stopped there.".format(plan.label, room))
 
     label = body.name.strip() or _warehouse_label(body, result)
-    meta = store.create(
+    meta = _add_dataset(
         owner, result.df, label,
-        size_mb=float(result.df.memory_usage(deep=True).sum()) / (1024 * 1024),
-        warnings=result.warnings + (validation.warnings or []),
+        size_mb=float(result.df.memory_usage(deep=True).sum()) / MB,
+        warnings=result.warnings,
         # There is no uploaded file to hash. The digest of the query text
         # takes its place: it identifies the statement that produced this
         # data, which is the closest thing a warehouse pull has to a

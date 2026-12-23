@@ -68,7 +68,9 @@ def app_client(monkeypatch, tmp_path):
     monkeypatch.setattr(schedules.store, "base_dir",
                         str(tmp_path / "schedules"))
     limiter.reset()
-    yield TestClient(main.app, raise_server_exceptions=False)
+    client = TestClient(main.app, raise_server_exceptions=False)
+    client.users = store
+    yield client
     limiter.reset()
 
 
@@ -79,11 +81,13 @@ def _login(client, name):
     return {"Authorization": "Bearer " + r.json()["token"]}
 
 
-def _account(client, name):
+def _account(client, name, plan=""):
     """An account made by an operator, who may use any name at all."""
     r = client.post("/api/admin/users", headers=ADMIN,
                     json={"username": name, "password": PASSWORD})
     assert r.status_code == 200, r.text
+    if plan:
+        client.users.grant_plan(name, plan)
     return _login(client, name)
 
 
@@ -100,7 +104,8 @@ def test_a_neighbouring_name_opens_nothing(app_client):
     """The report folder drops a trailing dot, so these two accounts are
     filed in the same place. Being in the right place is not proof of
     ownership."""
-    amy, neighbour = _account(app_client, "amy"), _account(app_client, "amy.")
+    amy, neighbour = (_account(app_client, "amy", "solo"),
+                      _account(app_client, "amy."))
     art = _report("amy")
     schedule = schedules.create("amy", "ds1", recipients=["cfo@client.com"])
     job = jobs.Job(job_id="j1", owner="amy", kind="report", dataset_id="ds1",
@@ -130,7 +135,7 @@ def test_a_neighbouring_name_opens_nothing(app_client):
 
 
 def test_closing_a_neighbours_account_leaves_yours_alone(app_client):
-    amy = _account(app_client, "amy")
+    amy = _account(app_client, "amy", "solo")
     _account(app_client, "amy.")
     art = _report("amy")
     schedules.create("amy", "ds1")
@@ -152,7 +157,9 @@ def test_a_schedule_runs_whatever_its_owner_is_called(app_client,
     monkeypatch.setattr(jobs, "submit",
                         lambda owner, *a, **k: started.append(owner) or
                         jobs.Job("j", owner, "health-report", "ds1"))
-    schedules.create("amy@example.com", "ds1", hour=0)
+    _account(app_client, "amy@example.com", "solo")
+    s = schedules.create("amy@example.com", "ds1", hour=0)
+    schedules.store.edit(s.owner, s.schedule_id, last_period="")
 
     schedules.run_due()
 

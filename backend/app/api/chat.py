@@ -13,11 +13,13 @@ import plotly.io as pio
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
+from app.ai import intent_parser
 from app.ai.llm_client import get_client
 from app.ai.prompt_builder import build_chat_system_prompt
 from app.ai.response_parser import parse_tool_call
 from app.ai.tool_dispatcher import dispatch
 from app.config import config
+from app.services import quota
 from app.services.auth import current_owner
 from app.services.dataset_store import store
 from app.services.serialize import df_records
@@ -50,8 +52,6 @@ def chat(ds_id: str, req: ChatRequest, owner: str = Depends(current_owner)):
     # This is also what the page promises: it offers four generated
     # questions as buttons, and before this those buttons produced a 503
     # whenever no API key was set.
-    from app.ai import intent_parser
-
     local = intent_parser.parse(req.message, df)
     if local:
         return _respond(df, local)
@@ -62,16 +62,15 @@ def chat(ds_id: str, req: ChatRequest, owner: str = Depends(current_owner)):
     # can do this job instead of interrogating one vendor's key.
     from app.ai.routing import resolve_models
     if not resolve_models("tool_call"):
-        examples = intent_parser.answerable_examples(df)
-        suggestion = ("\n\nWithout one, these still work on this file:\n"
-                      + "\n".join("- " + e for e in examples)) if examples else ""
-        return {
-            "text": "That question needs a language model to interpret, and "
-                    "none is configured. Assign one on the System page, or "
-                    "set GROQ_API_KEY, OPENROUTER_API_KEY, CEREBRAS_API_KEY, "
-                    "TOGETHER_API_KEY or GEMINI_API_KEY." + suggestion,
-            "figure": None, "table": None, "tool": "none",
-        }
+        # A customer has no System page and no environment to set.
+        return _unread(df, "That question needs a language model to "
+                           "interpret, and " + (
+                               "this service has none set up."
+                               if config.is_metered else
+                               "none is configured. Assign one on the System "
+                               "page, or set GROQ_API_KEY, "
+                               "OPENROUTER_API_KEY, CEREBRAS_API_KEY, "
+                               "TOGETHER_API_KEY or GEMINI_API_KEY."))
 
     client = get_client(config.groq_api_key)
     system = build_chat_system_prompt(df)
@@ -86,21 +85,34 @@ def chat(ds_id: str, req: ChatRequest, owner: str = Depends(current_owner)):
     ]
     messages = history_msgs + [{"role": "user", "content": req.message}]
 
-    # The fallback is this dispatcher's own protocol, so it belongs
-    # here rather than as a default buried in the LLM client: parse_tool_call
-    # below needs something parseable more than it needs the truth about
-    # why a model was unreachable.
-    raw = client.chat(
-        messages=messages,
-        system=system,
-        fallback='{"tool":"none","params":{},"explanation":"Unable to process."}',
-    )
+    # Counted when a model has answered, and only then. A question the
+    # rules above could read has cost nobody anything, and neither has
+    # one that no provider picked up.
+    try:
+        with quota.tab(owner, "ai_requests", 1):
+            raw = client.chat(messages=messages, system=system)
+    except quota.QuotaExceeded as e:
+        return _unread(df, str(e))
+    except Exception as e:                         # noqa: BLE001
+        logger.error("no model answered a question: %s", e)
+        return _unread(df, "The language model did not answer just now. Try "
+                           "again in a minute — this one was not counted.")
     parsed = parse_tool_call(raw)
     if not parsed:
-        return {"text": "Couldn't understand. Try: 'Show sales by region as bar chart'",
-                "figure": None, "table": None}
+        return _unread(df, "That could not be turned into something to work "
+                           "out from this file. Try asking it another way.")
 
     return _respond(df, parsed)
+
+
+def _unread(df, why: str) -> dict:
+    """The reply when a question got no answer: why, and what this file
+    can be asked without needing a model."""
+    examples = intent_parser.answerable_examples(df)
+    if examples:
+        why += ("\n\nThese always work on this file:\n"
+                + "\n".join("- " + e for e in examples))
+    return {"text": why, "figure": None, "table": None, "tool": "none"}
 
 
 def _respond(df, parsed: dict) -> dict:

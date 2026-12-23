@@ -31,13 +31,12 @@ before anybody is sent to pay, and on a timer for everyone subscribed.
 from __future__ import annotations
 
 import logging
-import threading
-import zlib
 from dataclasses import dataclass, field
 from typing import Iterator, List, Optional
 
 from app.config import config
 from app.services import plans
+from app.services.load_control import Turns
 from app.services.user_store import ENDED, LIVE, PAST_DUE, SUSPENDED
 
 logger = logging.getLogger(__name__)
@@ -166,24 +165,14 @@ def _call(method, *args, **params) -> dict:
         raise CannotAsk(str(e)) from e
 
 
-class _Turns:
-    """One at a time for each key, without a lock kept for every key."""
-
-    def __init__(self) -> None:
-        self._locks = [threading.Lock() for _ in range(64)]
-
-    def __call__(self, key: str):
-        return self._locks[zlib.crc32(str(key).encode("utf-8")) % 64]
-
-
 # Held while an account's checkout is decided, so that two tabs cannot
 # each be told that the other does not exist.
-checkout_turn = _Turns()
+checkout_turn = Turns()
 
 # Held from asking about a subscription to writing down the answer, so
 # that the answer written last is the one that was given last. Always
 # taken after checkout_turn, never before it.
-_subscription_turn = _Turns()
+_subscription_turn = Turns()
 
 
 # ── reading what an object is about ──────────────────────

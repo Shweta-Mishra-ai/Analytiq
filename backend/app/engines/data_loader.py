@@ -3,7 +3,7 @@ core/data_loader.py
 ===================
 Production-grade file loader.
 Handles ALL dirty data — original files, not just clean ones.
-Supports: CSV, Excel (multi-sheet), JSON up to 200MB.
+Supports: CSV, Excel (multi-sheet), JSON up to config.max_file_mb.
 NO Streamlit imports. Always returns LoadResult.
 """
 import logging
@@ -12,10 +12,10 @@ import numpy as np
 from dataclasses import dataclass, field
 from typing import Optional, List
 
-logger = logging.getLogger(__name__)
-
-
+from app.config import config
 from app.services.dtypes import text_columns
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -33,15 +33,6 @@ class LoadResult:
     original_rows:  int            = 0
 
 
-MAX_FILE_MB       = 200
-MAX_ROWS_FULL     = 500_000   # keep full data up to 500k rows
-
-# The hard stop while READING. data_validator rejects anything past its
-# own MAX_ROWS afterwards; this exists so the frame that gets rejected
-# was never built at full size in the first place. One row of headroom
-# so "exactly at the limit" is still accepted and "one over" is still
-# detectable.
-ROW_CEILING       = 1_000_000
 SAMPLE_THRESHOLD  = 100_000   # sample for heavy analysis above this
 
 
@@ -55,11 +46,11 @@ def load_file(uploaded_file, sheet_name=0) -> LoadResult:
     try:
         # ── Size check ─────────────────────────────────────
         size_mb = uploaded_file.size / (1024 * 1024)
-        if size_mb > MAX_FILE_MB:
+        if size_mb > config.max_file_mb:
             return LoadResult(
                 df=None, success=False,
                 error="File is {:.1f} MB. Maximum allowed is {} MB.".format(
-                    size_mb, MAX_FILE_MB))
+                    size_mb, config.max_file_mb))
 
         fname  = uploaded_file.name.lower()
         sheets = []
@@ -206,7 +197,7 @@ def _load_csv(f, warnings: list) -> Optional[pd.DataFrame]:
                     # THEN rejected for having too many rows. Reading
                     # the file is what has to be bounded, not the
                     # verdict on it.
-                    nrows=ROW_CEILING + 1,
+                    nrows=config.max_rows + 1,
                 )
                 if df.shape[1] >= 2:  # at least 2 columns = real CSV
                     if enc != "utf-8":
@@ -222,7 +213,7 @@ def _load_csv(f, warnings: list) -> Optional[pd.DataFrame]:
     # Last resort — no separator detection
     f.seek(0)
     return pd.read_csv(f, encoding_errors="replace", low_memory=False,
-                       nrows=ROW_CEILING + 1)
+                       nrows=config.max_rows + 1)
 
 
 # ══════════════════════════════════════════════════════════

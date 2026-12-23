@@ -24,7 +24,7 @@ from app.services.artifacts import store as artifacts
 from app.services.auth import current_owner
 from app.services.dataset_store import store as datasets
 from app.services import load_control
-from app.services.load_control import admit
+from app.services.load_control import limited
 
 logger = logging.getLogger(__name__)
 
@@ -44,7 +44,9 @@ class JobRequest(BaseModel):
 
 # ── asking ───────────────────────────────────────────────
 
-@router.post("/jobs", dependencies=[Depends(admit("report"))])
+# limited(), not admit(): this only writes the request down. The work
+# waits for one of the job pool's own places, not for one of these.
+@router.post("/jobs", dependencies=[Depends(limited("report"))])
 def create_job(req: JobRequest, owner: str = Depends(current_owner)):
     """Start a report and come back for it.
 
@@ -58,8 +60,11 @@ def create_job(req: JobRequest, owner: str = Depends(current_owner)):
     if datasets.get_meta(owner, req.dataset_id) is None:
         raise HTTPException(404, "Dataset not found")
 
+    # An underscore marks what the server itself says about a run, such as
+    # the schedule it is for, whose recipients it then emails.
+    params = {k: v for k, v in req.params.items() if not k.startswith("_")}
     try:
-        job = submit(owner, req.kind, req.dataset_id, req.params)
+        job = submit(owner, req.kind, req.dataset_id, params)
     except ValueError as e:
         raise HTTPException(422, str(e)) from None
     return _job_json(job)
@@ -130,16 +135,11 @@ def share_artifact(artifact_id: str, req: ShareRequest,
     """A link that works without an account, for this report only."""
     from app.services import sharing
 
-    art = artifacts.get(owner, artifact_id)
-    if art is None:
-        raise HTTPException(404, "That report is not available.")
-
-    token, expires = sharing.mint(owner, artifact_id, req.ttl_days)
-    sharing.record_share(owner, artifact_id, expires, req.note)
-    datasets.record_event(owner, art.dataset_id, "share", {
-        "artifact_id": artifact_id, "expires_at": expires,
-        "note": req.note[:120],
-    })
+    try:
+        token, expires = sharing.share(owner, artifact_id, req.ttl_days,
+                                       req.note)
+    except LookupError as e:
+        raise HTTPException(404, str(e)) from None
     return {"url": "{}/api/shared/{}".format(_public_base(request), token),
             "token": token, "expires_at": expires}
 
@@ -270,25 +270,37 @@ class ScheduleRequest(BaseModel):
     kind: str = "health-report"
     cadence: str = "weekly"
     hour: int = 7
+    # Whose seven o'clock: "Asia/Kolkata", as the browser gives it.
+    timezone: str = ""
     recipients: list = []
     params: dict = {}
 
 
 @router.get("/schedules")
 def list_schedules(owner: str = Depends(current_owner)):
-    from app.services.schedules import next_run, store as schedules
+    from app.services import schedules
 
+    mine = schedules.store.list(owner)
+    paused = schedules.paused(owner, mine)
     out = []
-    for s in schedules.list(owner):
+    for s in mine:
         out.append({
             "schedule_id": s.schedule_id, "dataset_id": s.dataset_id,
             "kind": s.kind, "cadence": s.cadence, "hour": s.hour,
+            "timezone": s.timezone,
             "recipients": s.recipients, "enabled": s.enabled,
             "last_run_at": s.last_run_at, "last_status": s.last_status,
             "last_artifact_id": s.last_artifact_id,
-            "next_run_at": next_run(s).timestamp(),
+            # Why it is not running, if the plan has no room for it. It
+            # has no next run then either, and must not claim one.
+            "paused": paused.get(s.schedule_id, ""),
+            "next_run_at": (0.0 if s.schedule_id in paused
+                            else schedules.next_run(s).timestamp()),
         })
-    return {"schedules": out}
+    return {"schedules": out,
+            # Said before anybody types an address, not after the first
+            # report has failed to arrive.
+            "cannot_email": schedules.cannot_email()}
 
 
 @router.post("/schedules")
@@ -299,7 +311,7 @@ def create_schedule(req: ScheduleRequest, owner: str = Depends(current_owner)):
         raise HTTPException(404, "Dataset not found")
     try:
         s = create(owner, req.dataset_id, req.kind, req.cadence, req.hour,
-                   req.recipients, req.params)
+                   req.recipients, req.params, req.timezone)
     except ValueError as e:
         raise HTTPException(422, str(e)) from None
     return {"schedule_id": s.schedule_id, "cadence": s.cadence}
@@ -314,7 +326,7 @@ def delete_schedule(schedule_id: str, owner: str = Depends(current_owner)):
     return {"deleted": schedule_id}
 
 
-@router.post("/schedules/tick")
+@router.post("/schedules/tick", dependencies=[Depends(limited("report"))])
 def tick(owner: str = Depends(current_owner)):
     """Run whatever is due now, for this account.
 

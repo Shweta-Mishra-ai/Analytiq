@@ -9,19 +9,17 @@ import numpy as np
 from dataclasses import dataclass, field
 from typing import List, Tuple
 
+from app.config import config
+from app.services.dtypes import text_columns
+
 logger = logging.getLogger(__name__)
 
 
 # ── Config ────────────────────────────────────────────────
-MAX_FILE_MB       = 200
-MAX_ROWS          = 1_000_000
 MIN_ROWS          = 2
 MIN_COLS          = 1
 MAX_COLS          = 500
 SAMPLE_THRESHOLD  = 100_000   # rows above this → auto-sample for heavy ops
-
-
-from app.services.dtypes import text_columns
 
 
 @dataclass
@@ -38,9 +36,9 @@ class ValidationResult:
 def validate_file_size(size_bytes: int) -> Tuple[bool, str]:
     """Check file size before reading."""
     size_mb = size_bytes / (1024 * 1024)
-    if size_mb > MAX_FILE_MB:
+    if size_mb > config.max_file_mb:
         return False, "File too large ({:.1f} MB). Maximum allowed: {} MB.".format(
-            size_mb, MAX_FILE_MB)
+            size_mb, config.max_file_mb)
     return True, ""
 
 
@@ -86,12 +84,12 @@ def validate_dataframe(df: pd.DataFrame) -> ValidationResult:
                 len(df.columns), MAX_COLS))
 
     # Too many rows
-    if len(df) > MAX_ROWS:
+    if len(df) > config.max_rows:
         result.is_valid = False
         result.errors.append(
             "Dataset has {:,} rows — maximum allowed is {:,}. "
             "Please sample your data before uploading.".format(
-                len(df), MAX_ROWS))
+                len(df), config.max_rows))
 
     # All columns are empty
     non_empty = [c for c in df.columns if df[c].notna().any()]

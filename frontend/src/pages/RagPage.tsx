@@ -27,6 +27,7 @@ import {
   downloadBlob,
 } from '../api/client'
 import { Btn, ErrorBox, PageHeader, Panel, Spinner } from '../components/Ui'
+import { chosen, tooLarge, useAccount } from '../lib/useAccount'
 
 interface Kb {
   kb_id: string
@@ -80,6 +81,7 @@ export default function RagPage() {
   const [report, setReport] = useState('')
   const [reporting, setReporting] = useState(false)
   const fileInput = useRef<HTMLInputElement>(null)
+  const { account } = useAccount()
 
   const refresh = useCallback(() => {
     apiGet<{ knowledge_bases: Kb[] }>('/api/rag/kb')
@@ -88,12 +90,16 @@ export default function RagPage() {
   }, [])
   useEffect(refresh, [refresh])
 
-  const open = (kbId: string) => {
-    setQa([])
-    setReport('')
+  const load = (kbId: string) =>
     apiGet<KbDetail>(`/api/rag/kb/${kbId}`)
       .then(setActive)
       .catch((e) => setError(e.message))
+
+  const open = (kbId: string) => {
+    setQa([])
+    setReport('')
+    setError('')
+    void load(kbId)
   }
 
   const create = async () => {
@@ -108,21 +114,32 @@ export default function RagPage() {
     }
   }
 
-  const upload = async (files: FileList | null) => {
-    if (!files || !active) return
+  const upload = async (files: File[]) => {
+    if (!files.length || !active) return
     setUploading(true)
     setError('')
-    try {
-      for (const f of Array.from(files)) {
-        await apiUpload(`/api/rag/kb/${active.kb_id}/files`, f)
+    // One that cannot be read must not cost the others their place, and
+    // each says for itself what was wrong with it.
+    const failed: string[] = []
+    for (const f of files) {
+      const why = tooLarge(f, account, true)
+      if (why) {
+        failed.push(why)
+        continue
       }
-      open(active.kb_id)
-      refresh()
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e))
-    } finally {
-      setUploading(false)
+      try {
+        await apiUpload(`/api/rag/kb/${active.kb_id}/files`, f)
+      } catch (e) {
+        const said = e instanceof Error ? e.message : String(e)
+        failed.push(files.length > 1 ? `${f.name}: ${said}` : said)
+      }
     }
+    setError(failed.join(' '))
+    setUploading(false)
+    // The files, and not the page: adding one used to clear the answers
+    // and the report already on screen.
+    void load(active.kb_id)
+    refresh()
   }
 
   const ask = async () => {
@@ -169,10 +186,36 @@ export default function RagPage() {
 
   const downloadPdf = async () => {
     if (!active) return
-    const blob = await apiBlob(`/api/rag/kb/${active.kb_id}/report/pdf`, 'POST', {
-      title: `${active.name} — Analysis Report`,
-    })
-    downloadBlob(blob, 'rag_report.pdf')
+    setError('')
+    try {
+      const blob = await apiBlob(`/api/rag/kb/${active.kb_id}/report/pdf`, 'POST', {
+        title: `${active.name} — Analysis Report`,
+        // The report that has been read, not a second one in other words.
+        markdown: report,
+      })
+      downloadBlob(blob, 'rag_report.pdf')
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e))
+    }
+  }
+
+  const remove = async (kb: Kb) => {
+    if (
+      !window.confirm(
+        `Delete “${kb.name}” and the ${kb.files} ${
+          kb.files === 1 ? 'file' : 'files'
+        } in it? This cannot be undone.`,
+      )
+    )
+      return
+    setError('')
+    try {
+      await apiDelete(`/api/rag/kb/${kb.kb_id}`)
+      if (active?.kb_id === kb.kb_id) setActive(null)
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e))
+    }
+    refresh()
   }
 
   return (
@@ -215,11 +258,7 @@ export default function RagPage() {
                 </div>
               </button>
               <button
-                onClick={async () => {
-                  await apiDelete(`/api/rag/kb/${kb.kb_id}`)
-                  if (active?.kb_id === kb.kb_id) setActive(null)
-                  refresh()
-                }}
+                onClick={() => remove(kb)}
                 className="hidden text-mute group-hover:block hover:text-rose"
                 title="Delete"
               >
@@ -323,9 +362,16 @@ export default function RagPage() {
                   multiple
                   className="hidden"
                   accept=".pdf,.docx,.txt,.md,.log,.csv,.tsv,.xlsx,.xlsm,.xls,.png,.jpg,.jpeg,.webp,.gif,.bmp,.mp4,.mov,.webm,.avi,.mkv"
-                  onChange={(e) => upload(e.target.files)}
+                  onChange={(e) => upload(chosen(e.target))}
                 />
               </div>
+              {account?.metered && account.accepts && (
+                <p className="mb-3 text-center text-[11px] text-faint">
+                  Text costs nothing to add. A photo or a scanned page uses{' '}
+                  {account.accepts.ai_per_photo} AI request, a video{' '}
+                  {account.accepts.ai_per_video}.
+                </p>
+              )}
               {uploading && <Spinner label="Ingesting… media analysis can take a minute" />}
               <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
                 {active.files.map((f, i) => {

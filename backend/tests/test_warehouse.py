@@ -227,7 +227,8 @@ def test_the_row_cap_is_enforced_and_reported(db):
 
 def test_the_cap_cannot_be_raised_past_the_hard_maximum(db):
     result = W.run_query(db, "SELECT * FROM employees", limit=10**9)
-    assert result.limit == W.MAX_ROWS
+    from app.config import config
+    assert result.limit == config.max_rows
 
 
 def test_an_empty_result_is_an_error_not_an_empty_dataset(db):

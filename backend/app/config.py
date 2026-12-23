@@ -108,8 +108,13 @@ class AppConfig(BaseSettings):
     # visible immediately instead of showing up as slightly worse prose.
     llm_privacy_mode: bool = Field(default=False, alias="LLM_PRIVACY_MODE")
 
-    # ── Upload limits ────────────────────────────────────
-    max_file_mb: int = 200
+    # ── What this server can take ────────────────────────
+    # The largest file it reads and the longest table it holds. Plans
+    # are cut to fit these, so nobody is sold more than the machine can
+    # do (plans.as_served). Raise them together with its memory: a table
+    # takes many times the size of the file it came from.
+    max_file_mb: int = Field(default=200, ge=1)
+    max_rows: int = Field(default=1_000_000, ge=1000)
     max_media_mb: int = 100          # images / video / documents for RAG
 
     # ── Knowledge base limits ────────────────────────────

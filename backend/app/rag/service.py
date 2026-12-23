@@ -6,11 +6,12 @@ from __future__ import annotations
 
 import logging
 import os
-from typing import List
+from typing import List, Optional
 
 from app.config import config
 from app.rag.extractors import IMAGE_EXTS, VIDEO_EXTS, extract
 from app.rag.vector_store import KnowledgeBase
+from app.services import quota
 
 logger = logging.getLogger(__name__)
 
@@ -85,8 +86,12 @@ def check_ingest_limits(kb: KnowledgeBase, new_chunks: int) -> None:
             f"start a new knowledge base — nothing was added.")
 
 
-def ingest_file(kb: KnowledgeBase, filename: str, data: bytes) -> dict:
-    passages = extract(filename, data)
+def ingest_file(kb: KnowledgeBase, filename: str, data: bytes,
+                bill: Optional[quota.Tab] = None) -> dict:
+    # A set with no room at all is refused before a model is paid to read
+    # something that cannot be kept.
+    check_ingest_limits(kb, 1)
+    passages = extract(filename, data, bill)
     if not passages:
         raise ValueError(f"No text could be extracted from {filename}")
     chunks = chunk_passages(passages)
@@ -119,7 +124,7 @@ def _generate(system: str, user: str, task: str = "rag_answer",
     variable. A knowledge base holds the client's contracts and
     policies; where a model on their own hardware can answer, it does.
     """
-    from app.ai import local_llm
+    from app.ai import local_llm, routing
     from app.ai.llm_client import get_client
 
     text = get_client().chat_task(system=system, user=user, task=task,
@@ -133,6 +138,13 @@ def _generate(system: str, user: str, task: str = "rag_answer",
             "LOCAL_LLM_URL and LOCAL_LLM_MODEL (any OpenAI-compatible "
             "server: Ollama, llama.cpp, vLLM, LM Studio). No data was "
             "sent anywhere.")
+    if routing.resolve_models(task):
+        raise RuntimeError(
+            "The language model did not answer just now. Try again in a "
+            "minute — this one was not counted.")
+    if config.is_metered:
+        # Whoever reads this has no System page and no environment to set.
+        raise RuntimeError("This service has no language model set up.")
     raise RuntimeError(
         "No model is configured that can answer from a knowledge base. "
         "Assign one on the System page, or set LOCAL_LLM_URL, "
@@ -231,13 +243,19 @@ def _citation_count(answer: str) -> int:
     return len(set(re.findall(r"\[(\d+)\]", answer or "")))
 
 
-def answer_question(kb: KnowledgeBase, question: str, k: int = 6) -> dict:
+def answer_question(kb: KnowledgeBase, question: str, k: int = 6,
+                    bill: Optional[quota.Tab] = None) -> dict:
     """Answer from the client's documents, or say that they do not cover it.
 
     Returns `grounded` so the caller can distinguish "here is the answer"
     from "your documents do not contain this" — a distinction that
     matters more than the wording of either.
+
+    `bill` is charged only for an answer a model wrote. An account with
+    none left still gets the passages, which are most of the value and
+    cost nobody anything.
     """
+    bill = bill or quota.Free()
     if not kb.chunks:
         return {"answer": "This knowledge base is empty — upload files first.",
                 "sources": [], "grounded": False}
@@ -262,21 +280,26 @@ def answer_question(kb: KnowledgeBase, question: str, k: int = 6) -> dict:
     # and then generating are two sources of truth that disagree the
     # moment anything answers that the router did not predict.
     try:
+        bill.take()
         answer = _generate(
             QA_SYSTEM,
             f"CONTEXT:\n{_context_block(hits)}\n\nQUESTION: {question}",
             task="rag_answer", max_tokens=1024)
-    except RuntimeError as exc:
+    except (RuntimeError, quota.QuotaExceeded) as exc:
+        bill.give_back()
         logger.info("no model wrote an answer, returning the passages: %s", exc)
         return {
             "answer": (
-                "No model is available to write an answer, so this is the "
-                "passage search instead. {}, ranked, each with the file and "
+                "{}, so this is the passage search instead. {} the file and "
                 "the place it came from.\n\n{}"
             ).format(
-                "One extract below matches your question" if len(hits) == 1
-                else "The {} extracts below match your question".format(
-                    len(hits)),
+                "Your AI requests for this month are used up"
+                if isinstance(exc, quota.QuotaExceeded)
+                else "No model is available to write an answer",
+                "One extract below matches your question, with"
+                if len(hits) == 1 else
+                "The {} extracts below match your question, best first, each "
+                "with".format(len(hits)),
                 exc),
             "grounded": True,
             "retrieval_only": True,

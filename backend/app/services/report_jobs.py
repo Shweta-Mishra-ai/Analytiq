@@ -41,6 +41,7 @@ def build_report(job):
     """The full analysis report."""
     from app.api.reports import PdfRequest, _generate_pdf
 
+    _dataset(job)      # says it better than the endpoint's 404 does
     req = PdfRequest(**{k: v for k, v in job.params.items()
                         if k in PdfRequest.model_fields})
     response = _generate_pdf(job.dataset_id, req, job.owner)

@@ -88,7 +88,7 @@ def test_an_unknown_event_is_not_counted():
     import os
     store = UsageStore(os.path.join(tempfile.mkdtemp(), "usage.json"))
     assert store.record("amy", "not-a-thing") == 0
-    assert store.snapshot("amy") == {"reports": 0, "models": 0}
+    assert not any(store.snapshot("amy").values())
 
 
 def test_an_unreadable_usage_file_does_not_stop_the_app():
@@ -99,7 +99,7 @@ def test_an_unreadable_usage_file_does_not_stop_the_app():
     path = os.path.join(tempfile.mkdtemp(), "usage.json")
     with open(path, "w") as f:
         f.write("{ this is not json")
-    assert UsageStore(path).snapshot("amy") == {"reports": 0, "models": 0}
+    assert not any(UsageStore(path).snapshot("amy").values())
 
 
 # ── the account file across a deploy ──────────────────────
@@ -421,15 +421,19 @@ def test_a_cancelled_request_still_returns_its_slot(monkeypatch):
     assert _free_slots(load_control.heavy) == before, "the slot leaked"
 
 
-def test_a_failed_handler_returns_its_slot_and_is_not_charged(monkeypatch):
-    from app.services import load_control
-    import app.services.quota as quota
+@pytest.fixture()
+def charged(monkeypatch, tmp_path):
+    """How many reports have been counted, read off a counter of our own."""
+    from app.services import load_control, quota, usage
 
     monkeypatch.setattr(load_control, "guard", lambda *a, **k: None)
-    charged = []
-    monkeypatch.setattr(quota, "record",
-                        lambda owner, event, n=1: charged.append(event))
-    monkeypatch.setattr(quota, "check_event", lambda *a, **k: None)
+    store = usage.UsageStore(str(tmp_path / "usage.json"))
+    monkeypatch.setattr(quota, "usage_store", store)
+    return lambda: store.used("local", "reports")
+
+
+def test_a_failed_handler_returns_its_slot_and_is_not_charged(charged):
+    from app.services import load_control
 
     before = _free_slots(load_control.heavy)
     gen = load_control.admit("report", "reports")(_admit_request())
@@ -437,18 +441,11 @@ def test_a_failed_handler_returns_its_slot_and_is_not_charged(monkeypatch):
     with pytest.raises(RuntimeError):
         gen.throw(RuntimeError("the report failed to build"))
     assert _free_slots(load_control.heavy) == before, "the slot leaked"
-    assert charged == [], "a report that failed was still charged for"
+    assert charged() == 0, "a report that failed was still charged for"
 
 
-def test_a_successful_handler_is_charged_exactly_once(monkeypatch):
+def test_a_successful_handler_is_charged_exactly_once(charged):
     from app.services import load_control
-    import app.services.quota as quota
-
-    monkeypatch.setattr(load_control, "guard", lambda *a, **k: None)
-    charged = []
-    monkeypatch.setattr(quota, "record",
-                        lambda owner, event, n=1: charged.append(event))
-    monkeypatch.setattr(quota, "check_event", lambda *a, **k: None)
 
     before = _free_slots(load_control.heavy)
     gen = load_control.admit("report", "reports")(_admit_request())
@@ -456,4 +453,4 @@ def test_a_successful_handler_is_charged_exactly_once(monkeypatch):
     with pytest.raises(StopIteration):
         next(gen)
     assert _free_slots(load_control.heavy) == before
-    assert charged == ["reports"]
+    assert charged() == 1

@@ -156,11 +156,12 @@ The application remains fully functional locally without keys (AI modules degrad
 | `LLM_PRIVACY_MODE` | you choose | `1` refuses every cloud call outright. Only a local model may be used. Reports still build — the engines write their own findings |
 | `APP_ADMIN_KEY` | you choose | Master key for account management (`/api/admin/*`). Unset + zero accounts created = open/no-auth (local dev only). `APP_PASSWORD` also works as a fallback name. |
 | `DATA_TTL_DAYS` | you choose | Days before an uploaded dataset or RAG knowledge base is auto-deleted. Default `30`. Set `0` to disable expiry entirely. |
+| `MAX_FILE_MB`, `MAX_ROWS` | you choose | The largest file this server reads (default `200`) and the longest table it holds (default `1000000` rows). A plan designed for more is shown, sold and enforced at these, so nobody buys what the machine cannot do. A table takes many times the memory of the file it came from: raise them together with the server's. `MAX_MEDIA_MB` (default `100`) is the same for photos, videos and documents. |
 | `CLEANUP_INTERVAL_HOURS` | you choose | How often the expiry sweep runs in the background. Default `6`. A sweep also runs once at startup, and can be triggered manually via `POST /api/admin/cleanup`. |
 | `APP_SECRET` | you choose | Signs client login tokens. Optional — auto-generated and persisted to `DATA_DIR/.secret_key` if unset. Set explicitly if you run multiple backend instances behind a load balancer, so they all validate the same tokens. |
 | `TOKEN_TTL_DAYS` | you choose | How long a client's login session lasts before they must sign in again. Default `30`. |
 | `PUBLIC_BASE_URL` | you choose | The address clients reach the app on, e.g. `https://analytiq.example.com`. Behind a reverse proxy the request's own base URL is the container's internal one, so a share link built from it is dead on arrival — set this and every link, emailed or copied, points at the right place. |
-| `SMTP_HOST` | you choose | Where scheduled reports are emailed from. Unset, a schedule still builds its report on time and it waits on the Reports page, and the schedule says exactly that rather than implying something was sent. `SMTP_PORT` (default `587`), `SMTP_USER`, `SMTP_PASSWORD`, `SMTP_FROM` and `SMTP_STARTTLS` (default `1`) go with it. |
+| `SMTP_HOST` | you choose | Where scheduled reports are emailed from. Needs `PUBLIC_BASE_URL` as well, because all the email says is where the report is. Without both, a schedule still builds its report on time and it waits on the Reports page, and the schedule says exactly that rather than implying something was sent. `SMTP_PORT` (default `587`), `SMTP_USER`, `SMTP_PASSWORD`, `SMTP_FROM` and `SMTP_STARTTLS` (default `1`) go with it. |
 
 ### 🎬 Video-to-dataset extraction
 
@@ -313,14 +314,17 @@ schedule has nowhere to leave what it made.
   is inside the signature, so it cannot be extended by editing the link,
   and it can be withdrawn before it lapses. Minting one and following one
   are both audit events.
-- **`POST /api/schedules`** makes it arrive on its own — daily, weekly or
-  monthly. The tick records the *period* it produced rather than the time
-  it ran, so a restart or an overlapping tick still produces exactly one
-  report per window. Missed windows are not backfilled: a server down for
-  a week does not wake up and send seven reports.
+- **`POST /api/schedules`** makes it arrive on its own — every day, every
+  Monday or on the 1st of the month, at an hour on the customer's own
+  clock (`timezone`, as their browser gives it). The first one waits for
+  its time as well. The tick records the *period* it produced rather than
+  the time it ran, so a restart or an overlapping tick still produces
+  exactly one report per window, and a report that failed is tried once
+  more. Missed windows are not backfilled: a server down for a week does
+  not wake up and send seven reports.
 
 Set `PUBLIC_BASE_URL` so links point at the address your clients reach,
-and `SMTP_HOST` to have scheduled reports emailed. Without SMTP a
+and `SMTP_HOST` as well to have scheduled reports emailed. Without both a
 schedule still builds on time and the report waits on the Reports page —
 and says so, rather than quietly producing nothing.
 
