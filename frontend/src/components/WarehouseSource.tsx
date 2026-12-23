@@ -39,7 +39,11 @@ interface PreviewResult {
 
 export default function WarehouseSource({
   onImported,
+  customer = false,
 }: {
+  /** Somebody using a server that is not theirs. They can install
+   *  nothing on it, so they are shown what it reads and no more. */
+  customer?: boolean
   onImported: (meta: DatasetMeta) => void
 }) {
   const [backends, setBackends] = useState<Backend[]>([])
@@ -91,7 +95,7 @@ export default function WarehouseSource({
         { url },
       )
       setTables(r.tables)
-      setNote(`${fmt.count(r.tables.length)} table(s) and view(s) found.`)
+      setNote(`${fmt.count(r.tables.length)} ${r.tables.length === 1 ? 'table or view' : 'tables and views'} found.`)
     })
 
   const doPreview = () =>
@@ -114,15 +118,21 @@ export default function WarehouseSource({
       setNote(`Imported ${fmt.count(r.meta.rows)} rows.`)
     })
 
-  const unavailable = backends.filter((b) => !b.available && b.install)
+  const readable = backends.filter((b) => b.available)
+  const unavailable = customer
+    ? []
+    : backends.filter((b) => !b.available && b.install)
+  if (customer && !readable.length) return null
 
   return (
     <Panel
       title="Import from a database"
-      subtitle="Read straight from Postgres, MySQL, Snowflake, BigQuery or SQL Server instead of exporting a CSV first"
+      subtitle={`Read straight from ${
+        fmt.joinAnd(readable.map((b) => b.label), 6) || 'your database'
+      } instead of exporting a CSV first`}
     >
       <div className="mb-3 flex flex-wrap gap-1.5">
-        {backends.map((b) => (
+        {(customer ? readable : backends).map((b) => (
           <Badge key={b.key} tone={b.available ? 'teal' : 'neutral'}>
             {b.label}
           </Badge>

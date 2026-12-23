@@ -80,3 +80,22 @@ describe('WarehouseSource', () => {
     expect(await screen.findByLabelText(/connection url/i)).toBeInTheDocument()
   })
 })
+
+describe('for a customer of somebody else’s server', () => {
+  it('names what it reads and nothing to install', async () => {
+    vi.spyOn(client, 'apiGet').mockResolvedValue(backends)
+    render(<WarehouseSource customer onImported={() => {}} />)
+    expect(await screen.findByText('PostgreSQL')).toBeInTheDocument()
+    expect(screen.queryByText('Snowflake')).toBeNull()
+    expect(document.body.textContent).not.toContain('pip install')
+  })
+
+  it('is not there where no database can be read', async () => {
+    const asked = vi
+      .spyOn(client, 'apiGet')
+      .mockResolvedValue({ backends: [backends.backends[1]] })
+    render(<WarehouseSource customer onImported={() => {}} />)
+    await waitFor(() => expect(asked).toHaveBeenCalled())
+    expect(screen.queryByText(/import from a database/i)).toBeNull()
+  })
+})

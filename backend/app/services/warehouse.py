@@ -691,6 +691,14 @@ def _session(url: str):
 
 
 def _missing_driver_message(read, error: Exception) -> str:
+    # A customer can install nothing here, and was told to run pip.
+    from app.config import config
+    if config.is_metered:
+        name = next((spec["label"] for spec in BACKENDS.values()
+                     if read.drivername == spec["prefix"].split("://")[0]),
+                    "that kind of database")
+        return (f"This server cannot read {name}. Export the table as CSV "
+                "or Excel and upload that instead.")
     for spec in BACKENDS.values():
         if read.drivername == spec["prefix"].split("://")[0] and spec["driver"]:
             return (f"The driver for {spec['label']} is not installed on "

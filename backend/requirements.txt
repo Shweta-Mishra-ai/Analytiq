@@ -33,12 +33,14 @@ python-docx>=1.1.0
 # ── PowerPoint export ──
 python-pptx>=1.0.0
 # ── Warehouse sources ──
-# One dependency covers every SQL backend; each database's own driver
-# (psycopg[binary], pymysql, snowflake-sqlalchemy, sqlalchemy-bigquery,
-# pyodbc) stays optional and is installed only where it is needed. The
-# app reports which are present and names the package for the rest, so a
-# missing driver is a message rather than an ImportError.
+# One dependency covers every SQL backend. The drivers for Postgres and
+# MySQL come with it: the import page offers both, and the image installs
+# this file and nothing else. The larger ones (snowflake-sqlalchemy,
+# sqlalchemy-bigquery, pyodbc) are installed only where they are needed;
+# the app reports which are present.
 sqlalchemy>=2.0.0
+psycopg[binary]>=3.1.0
+pymysql>=1.1.0
 
 # Semantic retrieval for the knowledge base is an optional extra, because
 # it pulls in torch: see requirements-rag.txt. Retrieval degrades to BM25

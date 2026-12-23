@@ -2,7 +2,7 @@
 FROM node:22-slim AS frontend
 WORKDIR /fe
 COPY frontend/package.json frontend/package-lock.json ./
-RUN npm install
+RUN npm ci
 COPY frontend/ ./
 RUN npm run build
 
@@ -22,6 +22,9 @@ COPY backend/requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY backend/app ./app
+# The typefaces of the reports. Without them every PDF and chart falls back
+# to other fonts, and is laid out for widths it does not have.
+COPY backend/assets ./assets
 COPY --from=frontend /fe/dist ./static
 
 ENV DATA_DIR=/srv/data \
