@@ -122,6 +122,23 @@ PLANS: Dict[str, Plan] = {
 PUBLIC_PLANS: Tuple[str, ...] = ("free", "solo", "practice")
 
 
+def rank(key: str) -> int:
+    """How much a plan includes, relative to the others. -1 if unknown.
+
+    The order PLANS lists them in, not their price: unlimited costs
+    nothing and includes everything.
+    """
+    keys = list(PLANS)
+    key = str(key or "").strip().lower()
+    return keys.index(key) if key in keys else -1
+
+
+def best(keys) -> str:
+    """The most generous of several plans, or "" if none is a real one."""
+    known = [k for k in keys if rank(k) >= 0]
+    return max(known, key=rank) if known else ""
+
+
 def get(key: str) -> Plan:
     """The named plan, falling back rather than raising.
 
@@ -130,6 +147,10 @@ def get(key: str) -> Plan:
     out of its own data.
     """
     resolved = str(key or "").strip().lower()
+    if not resolved:
+        # An account an operator created before plans existed. Ordinary,
+        # and asked about on every request it makes — not a warning.
+        return PLANS[FALLBACK_PLAN]
     plan = PLANS.get(resolved)
     if plan is None:
         logger.warning("unknown plan %r — falling back to %s",

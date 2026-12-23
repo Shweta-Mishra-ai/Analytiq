@@ -148,6 +148,9 @@ LIMITS = {
     "train":   (10, 60),
     "upload":  (30, 60),
     "analyse": (120, 60),
+    # Each one is a question to the payment processor. A page waiting for
+    # a payment to clear asks every few seconds.
+    "billing": (30, 60),
 }
 
 
@@ -158,6 +161,30 @@ def guard(account: str, what: str) -> None:
 
 
 # ── FastAPI wiring ────────────────────────────────────────
+
+def _within_limit(account: str, what: str) -> None:
+    try:
+        guard(account, what)
+    except RateLimited as e:
+        raise HTTPException(
+            429, str(e),
+            headers={"Retry-After": str(e.retry_after)}) from None
+
+
+def limited(what: str):
+    """A dependency that rate-limits and nothing more.
+
+    For requests that wait on something instead of computing it. Taking
+    a heavy slot for one means that two customers at the till stop every
+    report, and that two reports stop a customer from paying.
+    """
+    def dependency(request: Request):
+        from app.services.auth import current_owner
+
+        _within_limit(current_owner(request), what)
+
+    return dependency
+
 
 def admit(what: str, metered: str = ""):
     """A dependency that rate-limits, meters, and holds a heavy-work slot.
@@ -185,12 +212,7 @@ def admit(what: str, metered: str = ""):
         from app.services.auth import current_owner
 
         owner = current_owner(request)
-        try:
-            guard(owner, what)
-        except RateLimited as e:
-            raise HTTPException(
-                429, str(e),
-                headers={"Retry-After": str(e.retry_after)}) from None
+        _within_limit(owner, what)
 
         if metered:
             from app.services.quota import QuotaExceeded, check_event

@@ -1,5 +1,5 @@
 import type { ReactNode } from 'react'
-import { AlertTriangle, Loader2, Upload } from 'lucide-react'
+import { AlertTriangle, CheckCircle2, Loader2, Upload } from 'lucide-react'
 import { Link } from 'react-router-dom'
 
 export function PageHeader({
@@ -104,6 +104,35 @@ export function Spinner({ label = 'Working…' }: { label?: string }) {
     <div className="flex items-start gap-2.5 rounded-xl border border-rose/30 bg-rose/8 px-4 py-3 text-sm text-rose">
       <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
       <span className="leading-relaxed">{message}</span>
+    </div>
+  )
+}
+
+/** Something the reader should know that is not an error. */
+export function Notice({
+  tone = 'amber',
+  busy = false,
+  children,
+}: {
+  tone?: 'amber' | 'teal'
+  busy?: boolean
+  children: ReactNode
+}) {
+  const Icon = busy ? Loader2 : tone === 'teal' ? CheckCircle2 : AlertTriangle
+  const [box, icon] =
+    tone === 'teal'
+      ? ['border-teal/25 bg-teal/[0.06]', 'text-teal']
+      : ['border-amber/25 bg-amber/[0.06]', 'text-amber']
+  return (
+    <div
+      role="status"
+      className={`flex items-start gap-2 rounded-lg border px-3 py-2.5 text-xs leading-relaxed text-ink2 ${box}`}
+    >
+      <Icon
+        size={14}
+        className={`mt-0.5 shrink-0 ${icon} ${busy ? 'animate-spin' : ''}`}
+      />
+      <div>{children}</div>
     </div>
   )
 }

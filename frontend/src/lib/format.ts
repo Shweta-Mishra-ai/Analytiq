@@ -8,6 +8,15 @@
  * dataset, described two different ways, by one product.
  */
 
+/** A day, from the seconds the server counts in, as the reader writes it. */
+export function day(seconds: number): string {
+  return new Date(seconds * 1000).toLocaleDateString(undefined, {
+    day: 'numeric',
+    month: 'long',
+    year: 'numeric',
+  })
+}
+
 /** Acronyms a title-caser would otherwise mangle into "Mrr" or "Id". */
 const ACRONYMS = new Set([
   'id', 'kpi', 'mrr', 'arr', 'arpu', 'roi', 'roas', 'ctr', 'cpc', 'cpa',

@@ -45,3 +45,9 @@ sqlalchemy>=2.0.0
 # Backblaze, MinIO). Only imported when S3_BUCKET is set; without
 # it artifacts stay on local disk exactly as before.
 boto3>=1.34
+
+# ── Payments ──
+# Imported only when STRIPE_SECRET_KEY is set, and listed anyway: the
+# image installs this file and nothing else, so while it was missing a
+# deployment with every key in place still could not sell anything.
+stripe>=8.0.0

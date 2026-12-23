@@ -225,6 +225,11 @@ class AppConfig(BaseSettings):
         return bool(self.stripe_secret_key and self.stripe_price_map)
 
     @property
+    def stripe_live(self) -> bool:
+        """Whether the key in use charges real cards. (sk_live_, rk_live_)"""
+        return "_live_" in self.stripe_secret_key
+
+    @property
     def stripe_price_map(self) -> dict:
         """{plan_key: stripe_price_id} parsed from STRIPE_PRICES."""
         out = {}

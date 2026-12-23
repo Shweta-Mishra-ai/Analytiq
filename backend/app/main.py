@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import time
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
@@ -34,6 +35,13 @@ logging.basicConfig(level=logging.INFO)
 # near 07:00, not at whatever moment a coarse timer happens to land on.
 SCHEDULE_TICK_SECONDS = 300
 
+# How often every subscription is checked against Stripe, webhooks or no
+# webhooks. The first time is at the first tick, because the service has
+# just been down and that is when one goes missing. If Stripe does not
+# answer it is asked again sooner.
+BILLING_CHECK_SECONDS = 6 * 3600
+BILLING_RETRY_SECONDS = 900
+
 
 async def schedule_loop():
     """Produce what is due, and sweep what has expired.
@@ -47,7 +55,9 @@ async def schedule_loop():
     from app.services.artifacts import store as artifacts
     from app.services.jobs import reap_all
     from app.services.schedules import run_due
+    from app.services.stripe_billing import sync_all
 
+    next_billing_check = 0.0
     while True:
         try:
             await asyncio.sleep(SCHEDULE_TICK_SECONDS)
@@ -60,6 +70,13 @@ async def schedule_loop():
             # restart would leave it reading "queued" for ever and the
             # schedule reporting that as its outcome.
             await asyncio.to_thread(reap_all)
+            if time.monotonic() >= next_billing_check:
+                # Put off first, so that a check which raises is not one
+                # that runs again at every tick.
+                next_billing_check = time.monotonic() + BILLING_RETRY_SECONDS
+                if await asyncio.to_thread(sync_all):
+                    next_billing_check = (time.monotonic()
+                                          + BILLING_CHECK_SECONDS)
         except asyncio.CancelledError:
             raise
         except Exception:

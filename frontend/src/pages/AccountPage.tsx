@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
 import {
-  AlertTriangle,
   CheckCircle2,
   CreditCard,
   Infinity as InfinityIcon,
@@ -9,8 +8,16 @@ import {
   UserCircle2,
 } from 'lucide-react'
 import { apiGet, apiPost } from '../api/client'
-import { Badge, Btn, ErrorBox, PageHeader, Panel } from '../components/Ui'
+import {
+  Badge,
+  Btn,
+  ErrorBox,
+  Notice,
+  PageHeader,
+  Panel,
+} from '../components/Ui'
 import * as fmt from '../lib/format'
+import { useSubscription } from '../lib/useSubscription'
 
 /**
  * What this account is on, what it has used, and how to move.
@@ -149,6 +156,17 @@ export default function AccountPage() {
   }, [])
 
   useEffect(load, [load])
+  const { sub, outcome } = useSubscription(load)
+
+  // Coming back with the browser's Back button can restore this page as
+  // it was left: every button dead, still "Opening checkout…".
+  useEffect(() => {
+    const restored = (e: PageTransitionEvent) => {
+      if (e.persisted) setMoving('')
+    }
+    window.addEventListener('pageshow', restored)
+    return () => window.removeEventListener('pageshow', restored)
+  }, [])
 
   async function upgrade(planKey: string) {
     setMoving(planKey)
@@ -157,6 +175,18 @@ export default function AccountPage() {
       const res = await apiPost<{ url: string }>('/api/billing/checkout', {
         plan: planKey,
       })
+      window.location.href = res.url
+    } catch (e) {
+      setError((e as Error).message)
+      setMoving('')
+    }
+  }
+
+  async function manageBilling() {
+    setMoving('portal')
+    setError('')
+    try {
+      const res = await apiPost<{ url: string }>('/api/billing/portal', {})
       window.location.href = res.url
     } catch (e) {
       setError((e as Error).message)
@@ -195,6 +225,26 @@ export default function AccountPage() {
 
   const current_plan = account.plan
   const canBuy = catalogue?.checkout_available ?? false
+  const subscribed = sub?.subscribed ?? false
+  const canManage = sub?.portal_available ?? false
+  const ends = sub?.cancels_at || sub?.until || 0
+  // The catalogue runs from the smallest plan to the largest. A plan that
+  // is not in it is one only an operator can give, and includes them all.
+  const position = (key: string) =>
+    catalogue?.plans.findIndex((p) => p.key === key) ?? -1
+  const isStepUp = (key: string) =>
+    position(current_plan) >= 0 && position(key) > position(current_plan)
+
+  const toBilling = (label: string) => (
+    <button
+      type="button"
+      className="font-semibold text-accent hover:underline"
+      disabled={moving === 'portal'}
+      onClick={manageBilling}
+    >
+      {label}
+    </button>
+  )
 
   return (
     <div className="p-8">
@@ -214,6 +264,53 @@ export default function AccountPage() {
         </div>
       )}
 
+      <div className="mb-5 space-y-2 empty:hidden">
+        {outcome === 'checking' && (
+          <Notice busy>Checking your payment…</Notice>
+        )}
+        {outcome === 'paid' && (
+          <Notice tone="teal">
+            Thank you. Your payment arrived and this account is on the{' '}
+            {account.plan_label} plan.
+          </Notice>
+        )}
+        {outcome === 'clearing' && (
+          <Notice busy>
+            Your bank is still confirming the payment. The plan switches on by
+            itself when it does, whether or not this page is open. There is
+            nothing more to do, and no need to pay again.
+          </Notice>
+        )}
+        {outcome === 'unknown' && (
+          <Notice>
+            We could not reach the payment processor to check your payment. If
+            you paid, the plan switches on by itself shortly. Please do not pay
+            again.
+          </Notice>
+        )}
+        {sub?.on_hold ? (
+          <Notice>
+            Your subscription is on hold because the last payments did not go
+            through, so this account is on the {account.plan_label} plan for
+            now. {toBilling('Settle it in billing')} and your plan comes back.
+          </Notice>
+        ) : (
+          sub?.past_due && (
+            <Notice>
+              Your last payment did not go through. Your plan stays on while
+              the card is tried again. {toBilling('Check your card')}
+            </Notice>
+          )
+        )}
+        {!!sub?.cancels_at && (
+          <Notice>
+            Your plan is cancelled and ends on {fmt.day(sub.cancels_at)}. Until
+            then nothing changes, and your data stays where it is afterwards.{' '}
+            {toBilling('Keep the plan')}
+          </Notice>
+        )}
+      </div>
+
       <div className="grid gap-5 lg:grid-cols-[1fr_1.3fr]">
         <div className="space-y-5">
           <Panel title="You" subtitle="Who this session belongs to.">
@@ -230,7 +327,12 @@ export default function AccountPage() {
               )}
               <div className="flex items-baseline justify-between gap-3 py-2.5">
                 <dt className="text-mute">Plan</dt>
-                <dd className="text-ink">{account.plan_label}</dd>
+                <dd className="text-ink">
+                  {account.plan_label}
+                  {ends > 0 && (
+                    <span className="text-mute"> until {fmt.day(ends)}</span>
+                  )}
+                </dd>
               </div>
               {account.is_admin && (
                 <div className="flex items-baseline justify-between gap-3 py-2.5">
@@ -241,6 +343,37 @@ export default function AccountPage() {
                 </div>
               )}
             </dl>
+
+            {/* Somewhere to change a card, see past invoices, or stop
+                paying. Without it the only way to cancel is to find a
+                human, which is not a reasonable thing to ask of
+                somebody who has already decided to leave. */}
+            {canManage && (
+              <div className="mt-4 border-t border-edge pt-4">
+                <Btn
+                  size="sm"
+                  variant="subtle"
+                  disabled={moving === 'portal'}
+                  onClick={manageBilling}
+                >
+                  {moving === 'portal' ? (
+                    <span className="flex items-center gap-1.5">
+                      <Loader2 size={13} className="animate-spin" />
+                      Opening billing…
+                    </span>
+                  ) : (
+                    <span className="flex items-center gap-1.5">
+                      <CreditCard size={13} /> Billing &amp; invoices
+                    </span>
+                  )}
+                </Btn>
+                <p className="mt-2 text-[11px] leading-relaxed text-faint">
+                  Change your plan or card, read past invoices, or cancel.
+                  Cancelling moves you to the free tier — your data stays
+                  where it is.
+                </p>
+              </div>
+            )}
           </Panel>
 
           <Panel
@@ -364,14 +497,12 @@ export default function AccountPage() {
           ) : (
             <>
               {!canBuy && account.metered && (
-                <p className="mb-4 flex items-start gap-2 rounded-lg border border-amber/25 bg-amber/[0.06] px-3 py-2.5 text-xs leading-relaxed text-ink2">
-                  <AlertTriangle
-                    size={14}
-                    className="mt-0.5 shrink-0 text-amber"
-                  />
-                  Payments are not set up on this deployment. Ask whoever runs
-                  it to move your account.
-                </p>
+                <div className="mb-4">
+                  <Notice>
+                    Payments are not set up on this deployment. Ask whoever
+                    runs it to move your account.
+                  </Notice>
+                </div>
               )}
 
               <div className="space-y-3">
@@ -445,28 +576,56 @@ export default function AccountPage() {
 
                       {!isCurrent &&
                         account.metered &&
-                        p.price_inr_month > 0 && (
+                        p.price_inr_month > 0 &&
+                        (subscribed || isStepUp(p.key)) && (
                           <div className="mt-3">
-                            <Btn
-                              size="sm"
-                              variant={canBuy ? 'primary' : 'ghost'}
-                              disabled={!canBuy || moving === p.key}
-                              onClick={() => upgrade(p.key)}
-                            >
-                              {moving === p.key ? (
-                                <span className="flex items-center gap-1.5">
-                                  <Loader2
-                                    size={13}
-                                    className="animate-spin"
-                                  />
-                                  Opening checkout…
-                                </span>
-                              ) : (
-                                <span className="flex items-center gap-1.5">
-                                  <CreditCard size={13} /> Move to {p.label}
-                                </span>
-                              )}
-                            </Btn>
+                            {/* A subscribed account changes plan in the
+                                portal. Sending it through checkout
+                                again would open a second subscription
+                                beside the first and charge for both. */}
+                            {subscribed ? (
+                              <Btn
+                                size="sm"
+                                variant="subtle"
+                                disabled={!canManage || moving === 'portal'}
+                                onClick={manageBilling}
+                              >
+                                {moving === 'portal' ? (
+                                  <span className="flex items-center gap-1.5">
+                                    <Loader2
+                                      size={13}
+                                      className="animate-spin"
+                                    />
+                                    Opening billing…
+                                  </span>
+                                ) : (
+                                  <span className="flex items-center gap-1.5">
+                                    <CreditCard size={13} /> Switch in billing
+                                  </span>
+                                )}
+                              </Btn>
+                            ) : (
+                              <Btn
+                                size="sm"
+                                variant={canBuy ? 'primary' : 'ghost'}
+                                disabled={!canBuy || moving === p.key}
+                                onClick={() => upgrade(p.key)}
+                              >
+                                {moving === p.key ? (
+                                  <span className="flex items-center gap-1.5">
+                                    <Loader2
+                                      size={13}
+                                      className="animate-spin"
+                                    />
+                                    Opening checkout…
+                                  </span>
+                                ) : (
+                                  <span className="flex items-center gap-1.5">
+                                    <CreditCard size={13} /> Move to {p.label}
+                                  </span>
+                                )}
+                              </Btn>
+                            )}
                           </div>
                         )}
                     </div>

@@ -4,12 +4,14 @@
  * to warn before a ceiling bites rather than after, and a deployment
  * that cannot take money must say so instead of offering a dead button.
  */
-import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { screen, waitFor } from '@testing-library/react'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { act, fireEvent, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
+import { useLocation } from 'react-router-dom'
 import { render } from '../test/render'
 import AccountPage from './AccountPage'
 import * as client from '../api/client'
+import { ASK_AGAIN_MS } from '../lib/useSubscription'
 
 const account = {
   username: 'amy',
@@ -64,14 +66,22 @@ const catalogue = {
   currency: 'INR',
 }
 
+const notSubscribed = { subscribed: false, portal_available: false }
+
 function mockApi(
-  over: { account?: unknown; catalogue?: unknown } = {},
+  over: {
+    account?: unknown
+    catalogue?: unknown
+    subscription?: unknown
+  } = {},
 ) {
   vi.spyOn(client, 'apiGet').mockImplementation((path: string) => {
     if (path === '/api/account')
       return Promise.resolve((over.account ?? account) as never)
     if (path === '/api/billing/plans')
       return Promise.resolve((over.catalogue ?? catalogue) as never)
+    if (path === '/api/billing/subscription')
+      return Promise.resolve((over.subscription ?? notSubscribed) as never)
     return Promise.reject(new Error(`unexpected GET ${path}`))
   })
 }
@@ -306,5 +316,255 @@ describe('changing a password', () => {
 
     const btn = screen.getByText(/Change password/).closest('button')
     expect(btn?.disabled).toBe(true)
+  })
+})
+
+
+// ══════════════════════════════════════════════════════════
+//  Not buying the same thing twice
+// ══════════════════════════════════════════════════════════
+
+describe('an account that already subscribes', () => {
+  const subscribed = { subscribed: true, portal_available: true }
+
+  it('is not offered a second checkout', async () => {
+    /* Stripe would run the new subscription beside the existing one
+       and charge the customer for both, every month, until somebody
+       noticed. A plan change belongs in the portal. */
+    mockApi({ subscription: subscribed })
+    render(<AccountPage />)
+
+    await screen.findByText('amy')
+
+    expect(screen.queryByText(/Move to Solo/)).toBeNull()
+    expect(screen.getAllByText(/Switch in billing/).length).toBeGreaterThan(0)
+  })
+
+  it('can reach the portal to change a card or cancel', async () => {
+    mockApi({ subscription: subscribed })
+    const post = vi
+      .spyOn(client, 'apiPost')
+      .mockResolvedValue({ url: 'https://portal.test/p/1' } as never)
+
+    const href = vi.fn()
+    Object.defineProperty(window, 'location', {
+      configurable: true,
+      value: {
+        get href() {
+          return ''
+        },
+        set href(v: string) {
+          href(v)
+        },
+      },
+    })
+
+    render(<AccountPage />)
+    await userEvent.click(await screen.findByText(/Billing & invoices/))
+
+    await waitFor(() =>
+      expect(post).toHaveBeenCalledWith('/api/billing/portal', {}),
+    )
+    expect(href).toHaveBeenCalledWith('https://portal.test/p/1')
+  })
+
+  it('says plainly that cancelling keeps the data', async () => {
+    mockApi({ subscription: subscribed })
+    render(<AccountPage />)
+
+    expect(
+      await screen.findByText(/your data stays where it is/i),
+    ).toBeTruthy()
+  })
+})
+
+describe('an account that has never paid', () => {
+  it('is offered checkout, not the portal', async () => {
+    mockApi()
+    render(<AccountPage />)
+
+    await screen.findByText('amy')
+
+    expect(screen.getAllByText(/Move to Solo/).length).toBeGreaterThan(0)
+    expect(screen.queryByText(/Billing & invoices/)).toBeNull()
+  })
+
+  it('still works when the subscription call fails', async () => {
+    /* Billing being unreachable must not take away the page that tells
+       somebody what they are on. */
+    vi.spyOn(client, 'apiGet').mockImplementation((path: string) => {
+      if (path === '/api/account') return Promise.resolve(account as never)
+      if (path === '/api/billing/plans')
+        return Promise.resolve(catalogue as never)
+      return Promise.reject(new Error('billing is down'))
+    })
+
+    render(<AccountPage />)
+
+    expect(await screen.findByText('amy')).toBeTruthy()
+    expect(screen.getAllByText(/Move to Solo/).length).toBeGreaterThan(0)
+  })
+})
+
+describe('coming back from paying', () => {
+  /* The webhook that moves the account is a second or two behind the
+     customer. A page that says "Free" to somebody who has just paid is
+     a page they pay on again. */
+  const settled = {
+    subscribed: true,
+    portal_available: true,
+    asked: true,
+    clearing: false,
+  }
+  const waiting = { ...settled, subscribed: false, clearing: true }
+  const solo = { ...account, plan: 'solo', plan_label: 'Solo' }
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  function Address() {
+    return <output data-testid="address">{useLocation().search}</output>
+  }
+
+  it('asks, and shows the plan they bought', async () => {
+    mockApi({ account: solo })
+    const post = vi
+      .spyOn(client, 'apiPost')
+      .mockResolvedValue(settled as never)
+    render(
+      <>
+        <AccountPage />
+        <Address />
+      </>,
+      '/account?upgraded=solo',
+    )
+
+    expect(await screen.findByText(/Your payment arrived/)).toBeTruthy()
+    expect(post).toHaveBeenCalledWith('/api/billing/refresh')
+    expect(screen.queryByText(/Move to/)).toBeNull()
+    // Reloading must not thank them for the same payment again.
+    expect(screen.getByTestId('address').textContent).toBe('')
+  })
+
+  it('says a payment is on its way, then that it arrived', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    mockApi()
+    const post = vi
+      .spyOn(client, 'apiPost')
+      .mockResolvedValueOnce(waiting as never)
+      .mockResolvedValue(settled as never)
+    render(<AccountPage />, '/account?upgraded=solo')
+
+    expect(await screen.findByText(/no need to pay again/)).toBeTruthy()
+    await act(() => vi.advanceTimersByTimeAsync(ASK_AGAIN_MS))
+    expect(await screen.findByText(/Your payment arrived/)).toBeTruthy()
+
+    await act(() => vi.advanceTimersByTimeAsync(ASK_AGAIN_MS * 3))
+    expect(post).toHaveBeenCalledTimes(2)
+  })
+
+  it.each([
+    ['the processor is silent', { ...waiting, asked: false, clearing: false }],
+    ['the server is', new Error('Failed to fetch')],
+  ])('asks them not to pay again when %s', async (_, answer) => {
+    mockApi()
+    const post = vi.spyOn(client, 'apiPost')
+    if (answer instanceof Error) post.mockRejectedValue(answer)
+    else post.mockResolvedValue(answer as never)
+    render(<AccountPage />, '/account?upgraded=solo')
+
+    expect(await screen.findByText(/Please do not pay again/)).toBeTruthy()
+    expect(screen.getByText('amy')).toBeTruthy()
+  })
+
+  it('does not thank somebody who paid nothing', async () => {
+    mockApi()
+    vi.spyOn(client, 'apiPost').mockResolvedValue({
+      ...settled,
+      subscribed: false,
+    } as never)
+    render(<AccountPage />, '/account?upgraded=solo')
+
+    await screen.findByText('amy')
+    await waitFor(() => expect(screen.queryByRole('status')).toBeNull())
+  })
+
+  it('shows what changed in the portal without a word about paying', async () => {
+    mockApi({ account: solo })
+    const post = vi
+      .spyOn(client, 'apiPost')
+      .mockResolvedValue(settled as never)
+    render(<AccountPage />, '/account?billing=changed')
+
+    await screen.findByText('amy')
+    await waitFor(() =>
+      expect(post).toHaveBeenCalledWith('/api/billing/refresh'),
+    )
+    expect(screen.queryByRole('status')).toBeNull()
+  })
+
+  it('leaves the button working when they come back with Back', async () => {
+    /* The browser restores the page as it was left: mid-click. */
+    mockApi()
+    vi.spyOn(client, 'apiPost').mockReturnValue(new Promise(() => {}))
+    render(<AccountPage />)
+    await userEvent.click(await screen.findByText(/Move to Solo/))
+    expect(await screen.findByText(/Opening checkout/)).toBeTruthy()
+
+    fireEvent(
+      window,
+      Object.assign(new Event('pageshow'), { persisted: true }),
+    )
+    const button = (await screen.findByText(/Move to Solo/)).closest('button')
+    expect(button?.disabled).toBe(false)
+  })
+})
+
+describe('a subscription that needs attention', () => {
+  const subscribed = { subscribed: true, portal_available: true }
+  const spring = Date.UTC(2031, 2, 15, 12) / 1000
+
+  it.each([
+    ['a failed card', { past_due: true }, /Your plan stays on/, 'Check your card'],
+    [
+      'an unpaid subscription',
+      { past_due: true, on_hold: true },
+      /on hold because the last payments did not go through/,
+      'Settle it in billing',
+    ],
+    ['a cancellation', { cancels_at: spring }, /ends on .*2031/, 'Keep the plan'],
+  ])('explains %s and offers the way out', async (_, state, said, way) => {
+    mockApi({ subscription: { ...subscribed, ...state } })
+    const post = vi
+      .spyOn(client, 'apiPost')
+      .mockRejectedValue(new Error('no portal in a test'))
+    render(<AccountPage />)
+
+    const notice = await screen.findByRole('status')
+    expect(notice.textContent).toMatch(said)
+    await userEvent.click(screen.getByText(way))
+    expect(post).toHaveBeenCalledWith('/api/billing/portal', {})
+  })
+
+  it('says until when a plan given by hand lasts', async () => {
+    mockApi({
+      account: { ...account, plan: 'solo', plan_label: 'Solo' },
+      subscription: { subscribed: false, portal_available: false, until: spring },
+    })
+    render(<AccountPage />)
+    expect(await screen.findByText(/until .*2031/)).toBeTruthy()
+  })
+})
+
+describe('a plan that would add nothing', () => {
+  it.each(['solo', 'unlimited'])('is not sold to %s', async (plan) => {
+    /* Given by hand, so there is no subscription, and nothing on the
+       list is a step up. */
+    mockApi({ account: { ...account, plan, plan_label: 'Theirs' } })
+    render(<AccountPage />)
+    await screen.findByText('amy')
+    await screen.findAllByText('Solo')
+    expect(screen.queryByText(/Move to/)).toBeNull()
   })
 })

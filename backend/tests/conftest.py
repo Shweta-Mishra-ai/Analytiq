@@ -38,6 +38,19 @@ def _isolated_llm_cache(tmp_path, monkeypatch):
     yield
 
 
+@pytest.fixture(autouse=True)
+def _fresh_rate_limits():
+    """Every test starts its own minute.
+
+    There is one limiter per process, as there should be. Shared between
+    tests it meant that a machine quick enough to reach the thirty-first
+    upload within a minute was refused partway through the suite.
+    """
+    from app.services.load_control import limiter
+    limiter.reset()
+    yield
+
+
 def _make_hr_df(seed: int = 42, n: int = 500) -> pd.DataFrame:
     rng = np.random.default_rng(seed)
     return pd.DataFrame({
