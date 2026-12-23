@@ -15,7 +15,6 @@ import FilterBar from '../components/FilterBar'
 import KpiCard from '../components/KpiCard'
 import PlotlyChart from '../components/PlotlyChart'
 import { Btn, ErrorBox, NeedData, PageHeader, Spinner } from '../components/Ui'
-import * as fmt from '../lib/format'
 
 interface TileSpec {
   id: string
