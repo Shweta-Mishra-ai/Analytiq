@@ -277,7 +277,7 @@ export default function AccountPage() {
   )
 
   return (
-    <div className="p-8">
+    <div className="page">
       <PageHeader
         title="Account"
         subtitle="What you are on, what you have used, and what it would take to lift a ceiling."
@@ -482,7 +482,7 @@ export default function AccountPage() {
 
           <Panel
             title="Password"
-            subtitle="Changing it does not sign out your other sessions."
+            subtitle="Changing it signs out every other device."
           >
             <div className="space-y-3">
               <label className="block">

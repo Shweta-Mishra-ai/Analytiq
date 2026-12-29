@@ -6,6 +6,7 @@ import type { LeakageFinding, ModelVerdict } from '../components/Analysis'
 import { useApp } from '../store/app'
 import { Btn, ErrorBox, NeedData, PageHeader, Panel, Spinner } from '../components/Ui'
 import * as fmt from '../lib/format'
+import { modelCost, useAccount } from '../lib/useAccount'
 
 interface Target {
   column: string
@@ -83,6 +84,7 @@ export default function MlPage() {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const ds = dataset?.dataset_id
+  const { account } = useAccount()
 
   useEffect(() => {
     if (!ds) return
@@ -124,7 +126,7 @@ export default function MlPage() {
   const fmtScore = (v: number) => (v * 100).toFixed(1) + '%'
 
   return (
-    <div className="p-8">
+    <div className="page">
       <PageHeader
         title="ML Predictions"
         subtitle="Auto model selection with cross-validation and feature importance"
@@ -161,7 +163,18 @@ export default function MlPage() {
             </span>
           </Btn>
         </div>
+        {modelCost(account) && (
+          <p className="mt-2 text-[11px] text-faint">{modelCost(account)}</p>
+        )}
       </Panel>
+
+      {!report && !busy && targets.length > 0 && (
+        <BeforeTraining
+          targets={targets}
+          selected={selected}
+          onPick={setSelected}
+        />
+      )}
 
       {busy && <Spinner label="Training and cross-validating models…" />}
 
@@ -261,7 +274,7 @@ export default function MlPage() {
             <div className="space-y-1.5">
               {report.feature_importance.slice(0, 12).map((f) => (
                 <div key={f.feature} className="flex items-center gap-3 text-xs">
-                  <span className="w-44 truncate font-semibold text-ink" title={f.feature}>
+                  <span className="w-28 shrink-0 truncate font-semibold text-ink sm:w-44" title={f.feature}>
                     {fmt.label(f.feature)}
                   </span>
                   <div className="h-2.5 flex-1 overflow-hidden rounded-full bg-panel2">
@@ -272,7 +285,7 @@ export default function MlPage() {
                       }}
                     />
                   </div>
-                  <span className="w-56 truncate text-mute">{f.explanation}</span>
+                  <span className="hidden w-56 truncate text-mute sm:block">{f.explanation}</span>
                 </div>
               ))}
             </div>
@@ -462,5 +475,67 @@ function WhatIfPanel({ ds, report }: { ds: string; report: MlReport }) {
         </div>
       )}
     </Panel>
+  )
+}
+
+/** What this file could predict, and what training will say about it. */
+function BeforeTraining({
+  targets,
+  selected,
+  onPick,
+}: {
+  targets: Target[]
+  selected: string
+  onPick: (column: string) => void
+}) {
+  return (
+    <div className="mt-5 grid items-start gap-5 lg:grid-cols-[1.4fr_1fr]">
+      <Panel
+        title="What this file could predict"
+        subtitle="Columns that look like an outcome, the likeliest first."
+      >
+        <ul className="divide-y divide-edge/60">
+          {targets.slice(0, 8).map((t) => (
+            <li key={t.column}>
+              <button
+                type="button"
+                aria-pressed={t.column === selected}
+                onClick={() => onPick(t.column)}
+                className={`flex w-full items-baseline justify-between gap-4 rounded-lg px-2 py-2.5 text-left transition hover:bg-panel2 ${
+                  t.column === selected ? 'text-accent' : 'text-ink'
+                }`}
+              >
+                <span className="text-sm font-medium">
+                  {fmt.label(t.column)}
+                </span>
+                <span className="text-right text-xs text-mute">
+                  {t.task === 'regression'
+                    ? 'how much it will be'
+                    : 'which one it will be'}
+                </span>
+              </button>
+            </li>
+          ))}
+        </ul>
+      </Panel>
+      <Panel title="What training tells you">
+        <ul className="space-y-3 text-sm text-mute">
+          <li>
+            <span className="text-ink">Whether it can be predicted at all.</span>{' '}
+            Several models are tried on rows they have not seen and compared
+            with simply guessing. If none does better, it says so.
+          </li>
+          <li>
+            <span className="text-ink">What it depends on.</span> The columns
+            that carry the prediction, in order.
+          </li>
+          <li>
+            <span className="text-ink">What would happen if.</span> Change a
+            value and see the prediction move, within the range the file
+            covers.
+          </li>
+        </ul>
+      </Panel>
+    </div>
   )
 }

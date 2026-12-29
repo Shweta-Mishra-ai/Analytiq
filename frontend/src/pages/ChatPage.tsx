@@ -1,6 +1,13 @@
 import { useEffect, useRef, useState } from 'react'
-import { Send, Trash2 } from 'lucide-react'
-import { apiGet, apiPost, type Field, type TableData } from '../api/client'
+import { MessageSquare, Send, Trash2 } from 'lucide-react'
+import { Link } from 'react-router-dom'
+import {
+  apiGet,
+  apiPost,
+  isPlanLimit,
+  type Field,
+  type TableData,
+} from '../api/client'
 import type { Figure } from '../types'
 import { useApp } from '../store/app'
 import DataTable from '../components/DataTable'
@@ -14,6 +21,8 @@ interface Msg {
   text: string
   figure?: Figure | null
   table?: TableData | null
+  /** The answer was that this month's allowance is gone. */
+  planLimit?: boolean
 }
 
 /** Questions written against the columns actually in front of the user.
@@ -62,19 +71,23 @@ function suggestionsFor(fields: Field[]): string[] {
   if (metric) out.push(`Show the 10 rows with the highest ${fmt.label(metric)}`)
   if (dim && ranked[1])
     out.push(`Compare ${fmt.label(ranked[1].name)} across ${fmt.label(dim)}`)
+  if (dims[1] && metric)
+    out.push(`Total ${fmt.label(metric)} by ${fmt.label(dims[1].name)}`)
   if (numeric.length >= 2) out.push('Which columns move together?')
 
   // Falls back to the generic four only when the file is too thin to
   // write a specific question about.
   return out.length
-    ? out.slice(0, 4)
-    : [
-        'How many rows and columns are in this file?',
-        'Which columns have missing values?',
-        'Show me the first 10 rows',
-        'Summarise what is in this data',
-      ]
+    ? out.slice(0, 6)
+    : GENERIC
 }
+
+const GENERIC = [
+  'How many rows and columns are in this file?',
+  'Which columns have missing values?',
+  'Show me the first 10 rows',
+  'Summarise what is in this data',
+]
 
 export default function ChatPage() {
   const dataset = useApp((s) => s.dataset)
@@ -117,15 +130,23 @@ export default function ChatPage() {
         text: string
         figure: Figure | null
         table: TableData | null
+        plan_limit?: boolean
       }>(`/api/chat/${ds}`, { message: text, history: priorTurns })
       setMessages((m) => [
         ...m,
-        { role: 'assistant', text: r.text, figure: r.figure, table: r.table },
+        {
+          role: 'assistant',
+          text: r.text,
+          figure: r.figure,
+          table: r.table,
+          planLimit: r.plan_limit,
+        },
       ])
     } catch (e) {
+      const said = e instanceof Error ? e.message : String(e)
       setMessages((m) => [
         ...m,
-        { role: 'assistant', text: `⚠ ${e instanceof Error ? e.message : e}` },
+        { role: 'assistant', text: `⚠ ${said}`, planLimit: isPlanLimit(said) },
       ])
     } finally {
       setBusy(false)
@@ -133,7 +154,7 @@ export default function ChatPage() {
   }
 
   return (
-    <div className="flex h-full flex-col p-8">
+    <div className="page flex h-full flex-col">
       <PageHeader
         title="AI Chat"
         subtitle={`Ask a question about ${dataset.filename} in your own words. Answers come from running real analysis on your data, never from guesswork — and nothing you ask can change the file.`}
@@ -151,16 +172,33 @@ export default function ChatPage() {
 
       <div className="flex-1 space-y-4 overflow-y-auto pb-4">
         {messages.length === 0 && (
-          <div className="grid gap-2 sm:grid-cols-2">
-            {suggestions.map((s) => (
-              <button
-                key={s}
-                onClick={() => send(s)}
-                className="rounded-xl border border-edge bg-panel px-4 py-3 text-left text-sm text-mute transition hover:border-accent/50 hover:text-ink"
-              >
-                {s}
-              </button>
-            ))}
+          <div className="mx-auto flex min-h-full max-w-3xl flex-col justify-center py-4">
+            <MessageSquare className="mb-3 h-6 w-6 text-accent" aria-hidden />
+            <h2 className="text-lg font-semibold text-ink">
+              Start with one of these, or type your own
+            </h2>
+            <p className="mt-1 text-sm text-mute">
+              Totals, averages, rankings, trends and which columns move
+              together. An answer can be a sentence, a table or a chart.
+            </p>
+            <div className="mt-5 grid gap-2.5 sm:grid-cols-2">
+              {suggestions.map((s) => (
+                <button
+                  key={s}
+                  onClick={() => send(s)}
+                  className="rounded-xl border border-edge bg-panel px-4 py-4 text-left text-sm text-ink2 transition hover:border-accent/50 hover:text-ink"
+                >
+                  {s}
+                </button>
+              ))}
+            </div>
+            {suggestions.length > 0 && suggestions !== GENERIC && (
+              <p className="mt-5 text-xs text-faint">
+                Questions like these are worked out from your file and use
+                none of your AI requests. A question worded another way may
+                use one.
+              </p>
+            )}
           </div>
         )}
         {messages.map((m, i) => (
@@ -174,6 +212,14 @@ export default function ChatPage() {
           >
             {m.text && (
               <Markdown>{m.text}</Markdown>
+            )}
+            {m.planLimit && (
+              <Link
+                to="/account"
+                className="mt-2 inline-block text-sm font-semibold text-accent hover:underline"
+              >
+                See plans
+              </Link>
             )}
             {m.figure && (
               <div className="mt-2 h-80">
@@ -206,8 +252,8 @@ export default function ChatPage() {
           aria-label="Your question"
           value={input}
           onChange={(e) => setInput(e.target.value)}
-          placeholder="e.g. 'Show average salary by department as a bar chart'"
-          className="flex-1 rounded-xl border border-edge bg-panel px-4 py-3 text-sm text-ink placeholder:text-mute focus:border-accent focus:outline-none"
+          placeholder={suggestions[0] ?? 'Ask about this file'}
+          className="min-w-0 flex-1 rounded-xl border border-edge bg-panel px-4 py-3 text-sm text-ink placeholder:text-mute focus:border-accent focus:outline-none"
         />
         <button
           type="submit"

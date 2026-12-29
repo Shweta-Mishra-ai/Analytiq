@@ -35,6 +35,21 @@ const DEFAULT_LAYOUT_H = 5
 // Tiles are half-width in a 12-column grid, so two sit side by side.
 const TILE_W = 6
 const GRID_COLS = 12
+// Below this two charts side by side are too small to read.
+const NARROW = 640
+
+/** One chart under the other, in the order they are read on a wide screen. */
+export function stacked(layout: LayoutItem[]): LayoutItem[] {
+  return [...layout]
+    .sort((a, b) => a.y - b.y || a.x - b.x)
+    .map((t, i) => ({
+      ...t,
+      x: 0,
+      y: i * DEFAULT_LAYOUT_H,
+      w: GRID_COLS,
+      h: DEFAULT_LAYOUT_H,
+    }))
+}
 
 /** Where the next tile goes.
  *
@@ -219,10 +234,12 @@ export default function DashboardPage() {
       addFilter({ column: col, op: 'eq', value: String(value) })
   }
 
+  const narrow = width < NARROW
+
   if (!dataset) return <NeedData />
 
   return (
-    <div className="p-6">
+    <div className="p-4 md:p-6">
       <PageHeader
         title="Dashboard"
         subtitle={`${dataset.filename} — click any bar or slice to cross-filter`}
@@ -274,11 +291,16 @@ export default function DashboardPage() {
       <div id="dash-grid-wrap">
         <GridLayout
           className="layout"
-          layout={layout}
+          layout={narrow ? stacked(layout) : layout}
           gridConfig={{ cols: 12, rowHeight: 64 }}
           width={width}
-          onLayoutChange={(l) => setLayout([...l])}
-          dragConfig={{ handle: '.tile-drag' }}
+          // What a narrow screen shows is not an arrangement anybody
+          // made, and must not replace the one they did.
+          onLayoutChange={(l) => {
+            if (!narrow) setLayout([...l])
+          }}
+          dragConfig={{ enabled: !narrow, handle: '.tile-drag' }}
+          resizeConfig={{ enabled: !narrow }}
         >
           {tiles.map((t) => {
             const st = tileState[t.id]
@@ -289,7 +311,9 @@ export default function DashboardPage() {
               >
                 <div className="flex items-center justify-between border-b border-edge px-3 py-1.5">
                   <div className="tile-drag flex min-w-0 items-center gap-1.5">
-                    <GripVertical className="h-3.5 w-3.5 shrink-0 text-mute" />
+                    {!narrow && (
+                      <GripVertical className="h-3.5 w-3.5 shrink-0 text-mute" />
+                    )}
                     <span className="truncate text-xs font-semibold text-ink">
                       {t.title}
                     </span>
@@ -369,8 +393,8 @@ function TileBuilder({
     'w-full rounded-lg border border-edge bg-panel2 px-3 py-2 text-sm text-ink'
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60">
-      <div className="w-96 rounded-2xl border border-edge bg-panel p-5">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
+      <div className="max-h-full w-96 max-w-full overflow-y-auto rounded-2xl border border-edge bg-panel p-5">
         <div className="mb-4 flex items-center justify-between">
           <h3 className="font-semibold text-ink">Add tile</h3>
           <button

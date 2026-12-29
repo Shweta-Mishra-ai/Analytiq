@@ -105,6 +105,10 @@ function uses(
 export const aiCost = (account: Account | null, requests?: number) =>
   uses(account, 'ai_requests_per_month', requests, 'AI request')
 
+/** Training a model. */
+export const modelCost = (account: Account | null) =>
+  uses(account, 'models_per_month', 1, 'model')
+
 /** Building a report, of any kind. */
 export const reportCost = (account: Account | null) =>
   uses(account, 'reports_per_month', 1, 'report')

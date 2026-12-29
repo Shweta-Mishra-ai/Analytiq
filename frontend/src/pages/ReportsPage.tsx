@@ -218,7 +218,7 @@ function ReportsOn({ dataset }: { dataset: DatasetMeta }) {
   }
 
   return (
-    <div className="p-8">
+    <div className="page">
       <PageHeader
         title="Reports"
         subtitle="Client-ready analysis PDF, plus clean data exports"
@@ -249,8 +249,8 @@ function ReportsOn({ dataset }: { dataset: DatasetMeta }) {
         />
       </Panel>
 
-      <div className="grid gap-5 lg:grid-cols-2">
-        <div className="space-y-5">
+      <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
+        <div className="min-w-0 space-y-5">
         <Panel title="Analysis report">
           <div className="space-y-3">
             <div className="grid gap-3 sm:grid-cols-2">

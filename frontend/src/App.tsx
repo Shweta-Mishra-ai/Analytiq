@@ -28,7 +28,7 @@ const AccountPage = lazy(() => import('./pages/AccountPage'))
 
 function NotFound() {
   return (
-    <div className="p-8">
+    <div className="page">
       <div className="mx-auto mt-16 max-w-md rounded-xl border border-edge bg-panel2 px-6 py-10 text-center">
         <p className="text-sm font-semibold text-ink">
           There is no page at this address

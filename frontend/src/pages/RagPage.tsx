@@ -341,9 +341,9 @@ export default function RagPage() {
   }
 
   return (
-    <div className="flex h-full">
-      {/* KB list */}
-      <div className="w-64 shrink-0 space-y-3 border-r border-edge p-4">
+    <div className="flex flex-col md:h-full md:flex-row">
+      {/* KB list: beside the documents, or above them on a phone */}
+      <div className="shrink-0 space-y-3 border-b border-edge p-4 md:w-64 md:overflow-y-auto md:border-r md:border-b-0">
         <h2 className="flex items-center gap-2 text-sm font-bold text-ink">
           <Layers className="h-4 w-4 text-accent" /> Document sets
         </h2>
@@ -365,7 +365,7 @@ export default function RagPage() {
             <Plus className="h-4 w-4" />
           </button>
         </div>
-        <div className="space-y-1">
+        <div className="max-h-44 space-y-1 overflow-y-auto md:max-h-none">
           {kbs.map((kb) => (
             <div
               key={kb.kb_id}
@@ -406,7 +406,7 @@ export default function RagPage() {
       </div>
 
       {/* Main */}
-      <div className="min-w-0 flex-1 overflow-y-auto p-6">
+      <div className="min-w-0 flex-1 p-4 md:overflow-y-auto md:p-6">
         <PageHeader
           title="Ask Your Documents"
           subtitle="Add contracts, reports, spreadsheets, photos or video, then ask questions in plain English and get answers that cite the page they came from"
@@ -450,7 +450,7 @@ export default function RagPage() {
               <li className="flex gap-3">
                 <span className="text-accent">1</span>
                 <span>
-                  <span className="text-ink">Name a set</span> on the left —
+                  <span className="text-ink">Name a set</span> in the list:
                   one per client, project or topic.
                 </span>
               </li>
@@ -532,7 +532,7 @@ export default function RagPage() {
                   onChange={(e) => setQuestion(e.target.value)}
                   onKeyDown={(e) => e.key === 'Enter' && ask()}
                   placeholder="e.g. 'What were the key metrics in the video?'"
-                  className="flex-1 rounded-xl border border-edge bg-panel2 px-4 py-2.5 text-sm text-ink placeholder:text-mute focus:border-accent focus:outline-none"
+                  className="min-w-0 flex-1 rounded-xl border border-edge bg-panel2 px-4 py-2.5 text-sm text-ink placeholder:text-mute focus:border-accent focus:outline-none"
                 />
                 <button
                   aria-label="Ask"

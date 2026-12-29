@@ -72,14 +72,17 @@ export default function SegmentsPage() {
 
   useEffect(() => {
     if (!ds) return
+    let live = true
     setReport(null)
+    setDetected(null)
     setError('')
     setChecked(false)
     setPick({ customer: '', date: '', monetary: '' })
     apiGet<{ detected: RfmColumns | null; candidates: Candidates }>(
       `/api/analytics/${ds}/rfm/columns`,
     )
-      .then((r) => {
+      .then(async (r) => {
+        if (!live) return
         setDetected(r.detected)
         setCandidates(r.candidates)
         if (!r.detected && r.candidates) {
@@ -92,9 +95,22 @@ export default function SegmentsPage() {
             monetary: r.candidates.monetary[0]?.column ?? '',
           })
         }
+        if (!r.detected) return
+        // Nothing is left to ask and it costs nothing, so the page opens
+        // on the answer rather than on a button and three column names.
+        setBusy(true)
+        const found = await apiGet<RfmReport>(`/api/analytics/${ds}/rfm`)
+        if (live) setReport(found)
       })
-      .catch((e) => setError(e.message))
-      .finally(() => setChecked(true))
+      .catch((e) => live && setError(e.message))
+      .finally(() => {
+        if (!live) return
+        setChecked(true)
+        setBusy(false)
+      })
+    return () => {
+      live = false
+    }
   }, [ds])
 
   const run = useCallback(async () => {
@@ -129,14 +145,14 @@ export default function SegmentsPage() {
   )
 
   return (
-    <div className="p-8">
+    <div className="page">
       <PageHeader
         title="Customer Segments"
         subtitle="Who your best customers are, who is slipping away, and what to do about each — ranked on how recently they bought, how often, and how much (RFM)"
         right={
-          <Btn
+          detected || !checked ? undefined : <Btn
             onClick={run}
-            disabled={busy || (!detected && !(pick.customer && pick.date))}
+            disabled={busy || !(pick.customer && pick.date)}
           >
             <span className="flex items-center gap-1.5">
               <Users className="h-4 w-4" /> Run segmentation
@@ -205,8 +221,8 @@ export default function SegmentsPage() {
         </Panel>
       )}
 
-      {detected && !report && !busy && (
-        <Panel title="Detected columns">
+      {detected && (
+        <Panel title="Detected columns" className="mb-5">
           <div className="flex flex-wrap gap-4 text-sm">
             <Field label="Customer" value={detected.customer_id} />
             <Field label="Date" value={detected.date_col} />
@@ -260,7 +276,7 @@ export default function SegmentsPage() {
             <div className="space-y-2">
               {report.segment_summary.map((s) => (
                 <div key={s.segment} className="flex items-center gap-3 text-xs">
-                  <span className="w-40 shrink-0 truncate font-semibold text-ink">
+                  <span className="w-28 shrink-0 truncate font-semibold text-ink sm:w-40">
                     {s.segment}
                   </span>
                   <div className="h-3 flex-1 overflow-hidden rounded-full bg-panel2">
@@ -272,7 +288,7 @@ export default function SegmentsPage() {
                       }}
                     />
                   </div>
-                  <span className="w-28 shrink-0 text-right text-mute">
+                  <span className="hidden w-28 shrink-0 text-right text-mute sm:block">
                     {money(s.total_monetary)}
                   </span>
                   <span className="w-16 shrink-0 text-right text-mute">
@@ -299,7 +315,7 @@ export default function SegmentsPage() {
                 <tbody>
                   {report.segment_summary.map((s) => (
                     <tr key={s.segment} className="border-t border-edge/60 align-top">
-                      <td className="px-2 py-2">
+                      <td className="min-w-48 px-2 py-2">
                         <span className="flex items-center gap-2 font-semibold text-ink">
                           <span
                             className="inline-block h-2.5 w-2.5 shrink-0 rounded-full"
@@ -316,7 +332,7 @@ export default function SegmentsPage() {
                       <td className="px-2 py-2 text-mute">{s.pct_revenue.toFixed(1)}%</td>
                       <td className="px-2 py-2 text-mute">{s.avg_recency.toFixed(0)}d</td>
                       <td className="px-2 py-2 text-mute">{s.avg_frequency.toFixed(1)}</td>
-                      <td className="px-2 py-2 text-mute">{s.action}</td>
+                      <td className="min-w-56 px-2 py-2 text-mute">{s.action}</td>
                     </tr>
                   ))}
                 </tbody>

@@ -105,7 +105,7 @@ export default function EdaPage() {
   if (!dataset) return <NeedData />
 
   return (
-    <div className="p-8">
+    <div className="page">
       {/* The first line a reader sees. "Statistical tests, distributions,
           VIF, group comparisons and time series" describes the page to
           someone who already knows what is on it; the plain subtitle
@@ -190,15 +190,15 @@ export default function EdaPage() {
                       <td className="px-2 py-2 font-data text-right">{fmt.num(u.mean)}</td>
                       <td className="px-2 py-2 font-data text-right">{fmt.num(u.median)}</td>
                       <td className="px-2 py-2 font-data text-right">{fmt.num(u.std)}</td>
-                      <td className="px-2 py-2">{u.skew_label ?? '—'}</td>
-                      <td className="px-2 py-2">{u.normality_verdict ?? '—'}</td>
+                      <td className="min-w-32 px-2 py-2">{u.skew_label ?? '—'}</td>
+                      <td className="min-w-56 px-2 py-2">{u.normality_verdict ?? '—'}</td>
                       <td className="px-2 py-2">
                         {u.outliers_iqr > 0 ? (
                           <span className="text-amber">{u.outliers_iqr} ({u.outlier_pct.toFixed(1)}%)</span>
                         ) : ('0')}
                       </td>
                       <td className="px-2 py-2">{u.best_fit_dist ?? '—'}</td>
-                      <td className="max-w-xs px-2 py-2">
+                      <td className="max-w-xs min-w-64 px-2 py-2">
                         {(plainWording && u.plain) || u.interpretation}
                       </td>
                     </tr>

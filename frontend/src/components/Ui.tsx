@@ -13,8 +13,8 @@ export function PageHeader({
   right?: ReactNode
 }) {
   return (
-    <div className="mb-6 flex items-end justify-between gap-4 border-b border-edge pb-5">
-      <div className="min-w-0">
+    <div className="mb-6 flex flex-wrap items-end justify-between gap-x-4 gap-y-3 border-b border-edge pb-5">
+      <div className="min-w-0 flex-1 basis-64">
         <h1 className="t-display text-ink">{title}</h1>
         {subtitle && (
           <p className="mt-1 text-sm leading-relaxed text-mute">{subtitle}</p>
@@ -41,10 +41,10 @@ export function Panel({
   interactive?: boolean
 }) {
   return (
-    <div className={`surface ${interactive ? 'surface-hover' : ''} p-5 ${className}`}>
+    <div className={`surface ${interactive ? 'surface-hover' : ''} p-4 sm:p-5 ${className}`}>
       {(title || right) && (
-        <div className="mb-4 flex items-start justify-between gap-3">
-          <div className="min-w-0">
+        <div className="mb-4 flex flex-wrap items-start justify-between gap-x-4 gap-y-2.5">
+          <div className="min-w-0 flex-1 basis-56">
             {title && (
               <h2 className="text-sm font-semibold tracking-tight text-ink">
                 {title}

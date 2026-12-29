@@ -44,12 +44,12 @@ export default function DatasetSwitcher() {
   }, [open])
 
   return (
-    <div className="relative" ref={ref}>
+    <div className="relative min-w-0" ref={ref}>
       <button
         onClick={() => setOpen((v) => !v)}
         aria-haspopup="listbox"
         aria-expanded={open}
-        className="flex max-w-80 items-center gap-2.5 rounded-lg border border-edge bg-panel2 px-3 py-1.5 text-left transition hover:border-edge2"
+        className="flex w-full max-w-80 items-center gap-2.5 rounded-lg border border-edge bg-panel2 px-3 py-1.5 text-left transition hover:border-edge2"
       >
         <Database className="h-3.5 w-3.5 shrink-0 text-accent" />
         <span className="min-w-0">
@@ -57,7 +57,7 @@ export default function DatasetSwitcher() {
             {dataset ? dataset.filename : 'No dataset selected'}
           </span>
           {dataset && (
-            <span className="block font-data text-[11px] text-faint">
+            <span className="block truncate font-data text-[11px] text-faint">
               {fmt.count(dataset.rows)} rows · {dataset.cols} columns
             </span>
           )}
@@ -68,7 +68,7 @@ export default function DatasetSwitcher() {
       {open && (
         <div
           role="listbox"
-          className="absolute top-full left-0 z-40 mt-1.5 w-80 overflow-hidden rounded-xl border border-edge bg-panel shadow-2xl shadow-black/40"
+          className="absolute top-full right-0 z-40 mt-1.5 w-[min(20rem,calc(100vw-1.5rem))] overflow-hidden rounded-xl border border-edge bg-panel shadow-2xl shadow-black/40"
         >
           <div className="max-h-72 overflow-y-auto py-1">
             {items.length === 0 && (

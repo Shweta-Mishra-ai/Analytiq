@@ -32,6 +32,7 @@ import tempfile
 from typing import Optional
 
 from app.ai import providers, routing, tasks
+from app.config import config
 
 logger = logging.getLogger(__name__)
 
@@ -54,6 +55,11 @@ def _require(task_name: str):
             f"Point LOCAL_LLM_URL at a model that can, or turn privacy mode "
             f"off if this data may be sent to a third-party API. "
             f"No data has left this machine.")
+    if config.is_metered:
+        # Whoever reads this has no System page and no environment to set.
+        raise NoCapableModel(
+            "This service has no model set up that can handle "
+            f"{task.label.lower()}. {task.degrades_to}")
     raise NoCapableModel(
         f"No model is configured that can handle {task.label.lower()}. "
         f"Assign one on the System page. {task.degrades_to}")

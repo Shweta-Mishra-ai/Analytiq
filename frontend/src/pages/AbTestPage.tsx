@@ -107,7 +107,7 @@ export default function AbTestPage() {
   if (!dataset) return <NeedData />
 
   return (
-    <div className="p-8">
+    <div className="page">
       <PageHeader
         title="A/B Test"
         subtitle="Is the difference between two groups real, or just noise?"

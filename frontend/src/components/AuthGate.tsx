@@ -93,7 +93,7 @@ export default function AuthGate({ children }: { children: ReactNode }) {
       <div className="flex h-full items-center justify-center">
         <form
           onSubmit={submit}
-          className="w-80 rounded-2xl border border-edge bg-panel p-6"
+          className="w-80 max-w-[calc(100vw-2rem)] rounded-2xl border border-edge bg-panel p-6"
         >
           <div className="mb-4 flex items-center gap-2">
             <Database className="h-6 w-6 text-accent" />

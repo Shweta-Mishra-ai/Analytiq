@@ -8,6 +8,7 @@
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { screen } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
 import { render } from '../test/render'
 import ChatPage from './ChatPage'
 import { useApp } from '../store/app'
@@ -96,7 +97,21 @@ describe('starter questions', () => {
     vi.spyOn(client, 'apiGet').mockRejectedValue(new Error('nope'))
     render(<ChatPage />)
     expect(
-      await screen.findByPlaceholderText(/average salary by department/i),
-    ).toBeInTheDocument()
+      await screen.findByPlaceholderText(/ask about this file/i),
+    ).toBeEnabled()
+  })
+
+  it('links to the plans when the allowance is what ran out', async () => {
+    stubFields([field('revenue', 'numeric', 33623)])
+    vi.spyOn(client, 'apiPost').mockResolvedValue({
+      text: 'You have used all 50 AI requests.', figure: null, table: null,
+      plan_limit: true,
+    } as never)
+    render(<ChatPage />)
+    await userEvent.click(await screen.findByRole('button', { name: /10 rows/ }))
+    expect(await screen.findByRole('link', { name: 'See plans' })).toHaveAttribute(
+      'href',
+      '/account',
+    )
   })
 })

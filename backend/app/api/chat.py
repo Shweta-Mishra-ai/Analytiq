@@ -93,7 +93,7 @@ def chat(ds_id: str, req: ChatRequest, owner: str = Depends(current_owner)):
         with quota.tab(owner, "ai_requests", 1):
             raw = client.chat(messages=messages, system=system)
     except quota.QuotaExceeded as e:
-        return _unread(df, str(e))
+        return {**_unread(df, str(e)), "plan_limit": True}
     except Exception as e:                         # noqa: BLE001
         logger.error("no model answered a question: %s", e)
         return _unread(df, "The language model did not answer just now. Try "

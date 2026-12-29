@@ -71,7 +71,7 @@ export default function BiPage() {
   if (!dataset) return <NeedData />
 
   return (
-    <div className="p-8">
+    <div className="page">
       <PageHeader
         title="Business Intelligence"
         subtitle="What is driving your numbers, how groups compare, and where value is concentrated"

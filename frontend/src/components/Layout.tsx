@@ -22,6 +22,8 @@ import {
   FileLock2,
   ServerCog,
   UserCircle2,
+  Menu,
+  X,
 } from 'lucide-react'
 import { apiGet, getToken, setToken } from '../api/client'
 import CommandPalette from './CommandPalette'
@@ -76,13 +78,25 @@ const navGroups = [
   },
 ]
 
-/** Every destination, flat, for the palette to search. */
+/** Every destination, flat, to say which page this is. */
 const allPages = navGroups.flatMap((g) =>
   g.items.map((i) => ({ to: i.to, label: i.label, group: g.label })),
 )
 
 export default function Layout() {
   const { pathname } = useLocation()
+
+  // On a phone the sidebar is behind a button. It took 240 of 390 pixels
+  // and left every page a column too narrow to read. Which page it was
+  // opened on, so that going to another one closes it.
+  const [menuOn, setMenuOn] = useState<string | null>(null)
+  const menu = menuOn === pathname
+  useEffect(() => {
+    if (!menu) return
+    const close = (e: KeyboardEvent) => e.key === 'Escape' && setMenuOn(null)
+    window.addEventListener('keydown', close)
+    return () => window.removeEventListener('keydown', close)
+  }, [menu])
 
   // Whether this account may use the admin pages. Undefined until the
   // answer arrives, and admin-only entries stay hidden until it does —
@@ -112,7 +126,20 @@ export default function Layout() {
 
   return (
     <div className="flex h-full">
-      <aside className="flex w-60 shrink-0 flex-col border-r border-edge bg-panel">
+      {menu && (
+        <button
+          type="button"
+          aria-label="Close menu"
+          onClick={() => setMenuOn(null)}
+          className="fixed inset-0 z-40 bg-black/60 md:hidden"
+        />
+      )}
+      <aside
+        id="site-menu"
+        className={`${
+          menu ? 'fixed inset-y-0 left-0 z-50 flex shadow-2xl' : 'hidden'
+        } w-64 shrink-0 flex-col border-r border-edge bg-panel md:static md:z-auto md:flex md:w-60 md:shadow-none`}
+      >
         <div className="flex items-center gap-2.5 px-5 py-5">
           <div className="flex h-8 w-8 items-center justify-center rounded-lg border border-accent/25 bg-accent/12">
             <Database className="h-4 w-4 text-accent" />
@@ -136,8 +163,9 @@ export default function Layout() {
                     key={to}
                     to={to}
                     end={to === '/'}
+                    onClick={() => setMenuOn(null)}
                     className={({ isActive }) =>
-                      `group relative flex items-center gap-2.5 rounded-lg px-2.5 py-[7px] text-[13px] transition-all duration-150 ${
+                      `group relative flex items-center gap-2.5 rounded-lg px-2.5 py-2.5 text-[13px] md:py-[7px] transition-all duration-150 ${
                         isActive
                           ? 'bg-accent/12 font-semibold text-accent'
                           : 'text-mute hover:bg-panel2 hover:text-ink2'
@@ -181,18 +209,31 @@ export default function Layout() {
             It used to be four words of grey text at the foot of the
             sidebar, below the fold on a short window, with no way to
             switch without navigating back to Upload. */}
-        <header className="flex h-14 shrink-0 items-center gap-4 border-b border-edge bg-panel/60 px-6 backdrop-blur">
-          <nav aria-label="Breadcrumb" className="flex items-center gap-1.5">
-            <span className="text-[13px] text-faint">
+        <header className="flex h-14 shrink-0 items-center gap-3 border-b border-edge bg-panel/60 px-3 backdrop-blur md:gap-4 md:px-6">
+          <button
+            type="button"
+            aria-label={menu ? 'Close menu' : 'Open menu'}
+            aria-expanded={menu}
+            aria-controls="site-menu"
+            onClick={() => setMenuOn(menu ? null : pathname)}
+            className="-ml-1 flex h-10 w-10 shrink-0 items-center justify-center rounded-lg text-ink2 hover:bg-panel2 md:hidden"
+          >
+            {menu ? <X className="h-5 w-5" /> : <Menu className="h-5 w-5" />}
+          </button>
+          <nav
+            aria-label="Breadcrumb"
+            className="flex min-w-0 items-center gap-1.5"
+          >
+            <span className="hidden text-[13px] text-faint sm:inline">
               {current?.group ?? 'Analytiq'}
             </span>
-            <span className="text-faint">/</span>
-            <span className="text-[13px] font-medium text-ink">
+            <span className="hidden text-faint sm:inline">/</span>
+            <span className="truncate text-[13px] font-medium text-ink">
               {current?.label ?? 'Home'}
             </span>
           </nav>
 
-          <div className="ml-auto flex items-center gap-3">
+          <div className="ml-auto flex min-w-0 items-center gap-3">
             <button
               onClick={() =>
                 window.dispatchEvent(
@@ -215,7 +256,11 @@ export default function Layout() {
           <Outlet />
         </main>
       </div>
-      <CommandPalette pages={allPages} />
+      <CommandPalette
+        pages={groups.flatMap((g) =>
+          g.items.map((i) => ({ to: i.to, label: i.label, group: g.label })),
+        )}
+      />
     </div>
   )
 }

@@ -162,6 +162,25 @@ The application remains fully functional locally without keys (AI modules degrad
 | `TOKEN_TTL_DAYS` | you choose | How long a client's login session lasts before they must sign in again. Default `30`. |
 | `PUBLIC_BASE_URL` | you choose | The address clients reach the app on, e.g. `https://analytiq.example.com`. Behind a reverse proxy the request's own base URL is the container's internal one, so a share link built from it is dead on arrival — set this and every link, emailed or copied, points at the right place. |
 | `SMTP_HOST` | you choose | Where scheduled reports are emailed from. Needs `PUBLIC_BASE_URL` as well, because all the email says is where the report is. Without both, a schedule still builds its report on time and it waits on the Reports page, and the schedule says exactly that rather than implying something was sent. `SMTP_PORT` (default `587`), `SMTP_USER`, `SMTP_PASSWORD`, `SMTP_FROM` and `SMTP_STARTTLS` (default `1`) go with it. |
+| `DATE_ORDER` | you choose | How to read `04/05/2024` when nothing in the file settles it. Default day first (4 May); `month` reads it as 5 April. A file holding a `25/03/2024` settles it by itself, and the reading can be turned round on the Upload page. |
+| `S3_BUCKET` | your storage | Keeps accounts, plans, schedules, uploads and reports in a bucket, so a redeploy loses nothing. `S3_PREFIX`, `S3_ENDPOINT_URL` and `S3_REGION` go with it; credentials are the usual AWS ones. See below. |
+| `SIGNUP_ENABLED` | you choose | `1` lets people create their own account, on the plan in `SIGNUP_PLAN` (default `free`). |
+| `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`, `STRIPE_PRICES` | [stripe.com](https://dashboard.stripe.com) | Online payment for the paid plans. Without them a plan is set by hand; see below. |
+
+### 💾 What a redeploy keeps
+
+A new deploy replaces the container and everything on its own disk, **accounts and paid plans included**. Before the first customer signs up, do one of these:
+
+1. Set `S3_BUCKET`, or
+2. mount a persistent volume at `DATA_DIR` (`/srv/data` in the image; `render.yaml` already does, `railway` needs one added by hand).
+
+The **System** page says whether each kind of data would survive. Run a single instance either way.
+
+### 💳 Customers and plans
+
+Sign in as an administrator and open the **System** page. **Customers** lists every account with its plan, where the plan came from and when it ends. After a UPI or bank payment, open **Manage**, choose the plan and the months paid for, and note the payment reference. Setting it again before it ends adds the months to the end. The same panel sets a new password and closes an account; closing one stops its Stripe subscription first, and deletes nothing if that fails.
+
+**Online payments** on the same page lists what is still missing before Stripe can take a payment.
 
 ### 🎬 Video-to-dataset extraction
 

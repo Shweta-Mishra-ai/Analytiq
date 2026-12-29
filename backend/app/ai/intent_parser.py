@@ -131,7 +131,7 @@ def parse(question: str, df: pd.DataFrame) -> Optional[Dict]:
     named = _columns_in(question, columns)
 
     for rule in (_rule_correlation_pair, _rule_correlation_general,
-                 _rule_top_rows, _rule_group_extreme, _rule_group_compare,
+                 _rule_over_time, _rule_top_rows, _rule_group_extreme, _rule_group_compare,
                  _rule_distribution, _rule_value_counts, _rule_describe):
         try:
             hit = rule(q, question, df, columns, named)
@@ -175,6 +175,50 @@ def _rule_correlation_general(q, raw, df, columns, named) -> Optional[Dict]:
         "explanation": "Correlation across every numeric column. Read the "
                        "strong colours: those pairs carry the same "
                        "information.",
+    }
+
+
+_GRAINS = (("day", ("daily", "each day", "by day", "per day")),
+           ("week", ("weekly", "each week", "by week", "per week")),
+           ("month", ("monthly", "each month", "by month", "per month",
+                      "month by month")),
+           ("quarter", ("quarterly", "each quarter", "by quarter",
+                        "per quarter")),
+           ("year", ("yearly", "annual", "each year", "by year",
+                     "per year")))
+
+
+def _rule_over_time(q, raw, df, columns, named) -> Optional[Dict]:
+    """"Show Revenue over Order Date as a line chart" / "monthly sales".
+
+    The page offers the first of these as a button on every dated file,
+    and without a model it was the one that could not be answered.
+    """
+    said = [c for c in named if pd.api.types.is_datetime64_any_dtype(df[c])]
+    grain = next((g for g, words in _GRAINS if any(w in q for w in words)),
+                 None)
+    if not (grain or "over time" in q or "trend" in q
+            or (said and (" over " in q or "line" in q))):
+        return None
+    # One measure and nothing to split it by. "Revenue over time by
+    # region" is a different chart, and this one would drop the region.
+    measures = _numeric(df, named)
+    if len(measures) != 1 or len(named) != 1 + len(said) or len(said) > 1:
+        return None
+    from app.engines.period_split import date_column
+    when = said[0] if said else date_column(df)
+    if when is None:
+        return None
+    params = {"x": when, "y": measures[0]}
+    if grain:
+        params["grain"] = grain
+    agg = _agg_from(q)
+    if agg:
+        params["agg_func"] = agg
+    return {
+        "tool": "plot_line",
+        "params": params,
+        "explanation": "{} over {}.".format(measures[0], when),
     }
 
 
@@ -237,6 +281,8 @@ def _rule_group_compare(q, raw, df, columns, named) -> Optional[Dict]:
     if not any(w in q for w in ("compare", " by ", "across", "per ",
                                 "breakdown", "grouped", "split by")):
         return None
+    if "over time" in q or "trend" in q:
+        return None             # answering would drop the time
     dims = _categorical(df, named)
     metrics = _numeric(df, named)
     if not dims or not metrics:

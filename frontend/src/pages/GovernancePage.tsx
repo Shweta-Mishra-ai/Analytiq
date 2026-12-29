@@ -129,7 +129,7 @@ export default function GovernancePage() {
         : 'text-teal'
 
   return (
-    <div className="p-8">
+    <div className="page">
       <PageHeader
         title="Data Governance"
         subtitle="What this data is, where it came from, and who it could still identify"

@@ -157,13 +157,42 @@ def _count_values(df, p):
 
 # ── CHART TOOLS ───────────────────────────────────────────
 
+# What one figure for a whole period can be, and what to call it.
+_PER_PERIOD = {"sum": "total", "mean": "average", "median": "median",
+               "max": "highest", "min": "lowest", "count": "number"}
+
+
 def _plot_bar(df, p):
     return ToolResult(success=True,
         figure=chart_engine.make_bar(df, p["x"], p["y"], p.get("title", "")))
 
 def _plot_line(df, p):
+    x, y, title = p["x"], p["y"], p.get("title", "")
+    if (pd.api.types.is_datetime64_any_dtype(df[x])
+            and pd.api.types.is_numeric_dtype(df[y])
+            and df[x].duplicated().any()):
+        # Several rows share a date. A line through every one of them goes
+        # up and down between the orders of a single day and shows no
+        # trend at all, so it is one figure for each period.
+        from app.engines import periods
+        from app.engines.chart_exporter import _agg_for_metric
+        grain = p.get("grain") or periods.for_a_chart(df[x])
+        how = p.get("agg_func") or _agg_for_metric(str(y), df[y])[0]
+        if grain in periods.GRAINS and how in _PER_PERIOD:
+            each, left_out = periods.grouped(df[x], df[y], grain, how)
+            if len(each) >= 2:
+                said = "{} of {}, by {}".format(
+                    _PER_PERIOD[how].capitalize(), y, grain)
+                note = said + "."
+                if left_out:
+                    note += " Left out as only partly in the file: {}.".format(
+                        ", ".join(left_out))
+                frame = pd.DataFrame({x: each.index, y: each.to_numpy()})
+                return ToolResult(success=True, text_output=note,
+                                  figure=chart_engine.make_line(
+                                      frame, x, y, title or said))
     return ToolResult(success=True,
-        figure=chart_engine.make_line(df, p["x"], p["y"], p.get("title", "")))
+        figure=chart_engine.make_line(df, x, y, title))
 
 def _plot_scatter(df, p):
     return ToolResult(success=True,

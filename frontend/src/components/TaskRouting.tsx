@@ -234,7 +234,7 @@ export default function TaskRouting() {
                   value={row.assigned}
                   disabled={!!busy}
                   onChange={(e) => assign(row.task, e.target.value)}
-                  className="rounded-md border border-edge bg-panel2 px-2 py-1.5 font-mono text-xs text-ink"
+                  className="max-w-full min-w-0 rounded-md border border-edge bg-panel2 px-2 py-1.5 font-mono text-xs text-ink"
                 >
                   <option value="">
                     {row.eligible.length

@@ -430,6 +430,38 @@ def forecast(ds_id: str, date_col: Optional[str] = None,
 #  Dataset comparison (period over period)
 # ══════════════════════════════════════════════════════════
 
+@router.get("/{ds_id}/compare/periods")
+def compare_periods(ds_id: str, owner: str = Depends(current_owner)):
+    """Which stretches of this file can be compared with each other."""
+    df = _df_or_404(owner, ds_id)
+    from app.engines.period_split import date_column, periods
+    col = date_column(df)
+    return {"date_column": col, "periods": to_jsonable(periods(df, col))}
+
+
+@router.get("/{ds_id}/compare/period")
+def compare_period(ds_id: str, key: str, owner: str = Depends(current_owner)):
+    """One stretch of this file against the one before it."""
+    df = _df_or_404(owner, ds_id)
+    from app.engines import period_split
+    from app.engines.comparison_engine import run_comparison
+    col = period_split.date_column(df)
+    period = next((p for p in period_split.periods(df, col) if p.key == key),
+                  None)
+    if period is None:
+        raise HTTPException(422, "This file cannot be split that way.")
+
+    def compute():
+        earlier, later = period_split.split(df, col, period)
+        return run_comparison(earlier, later, label_a=period.earlier,
+                              label_b=period.later)
+    try:
+        report = _cached(owner, ds_id, f"compare_period_{key}", compute)
+    except ValueError as e:
+        raise HTTPException(422, str(e))
+    return to_jsonable(report)
+
+
 class ComparisonRequest(BaseModel):
     other_dataset_id: str
     label_a: str = "Period A"

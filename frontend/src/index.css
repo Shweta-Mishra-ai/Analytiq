@@ -114,6 +114,16 @@ body {
   }
 }
 
+/* A phone zooms the whole page in on a field with smaller text, and
+   leaves it that way. */
+@media (max-width: 47.99rem) {
+  input:not([type='checkbox'], [type='radio']),
+  select,
+  textarea {
+    font-size: 16px;
+  }
+}
+
 /* ── Depth ───────────────────────────────────────────────
    A flat 1px border on a flat fill is what makes a dark UI look like a
    wireframe. Real surfaces get a soft ambient shadow plus a 1px inner

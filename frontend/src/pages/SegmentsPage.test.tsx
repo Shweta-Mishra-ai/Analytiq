@@ -137,6 +137,18 @@ describe('when the customer column cannot be guessed', () => {
 })
 
 describe('when detection succeeds', () => {
+  it('opens on the answer', async () => {
+    stub({
+      customer_id: 'customer_id', date_col: 'order_date',
+      monetary_col: 'amount', quantity_col: null, price_col: null,
+    })
+    render(<SegmentsPage />)
+    expect(await screen.findByText('20,915,751')).toBeInTheDocument()
+    expect(
+      screen.queryByRole('button', { name: /run segmentation/i }),
+    ).not.toBeInTheDocument()
+  })
+
   it('does not ask', async () => {
     stub({
       customer_id: 'customer_id', date_col: 'order_date',
