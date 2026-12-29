@@ -41,6 +41,11 @@ from app.config import config
 logger = logging.getLogger(__name__)
 
 
+# Many local models think before they answer too, within the same limit.
+# Less room than in the cloud: here every token takes the client's own time.
+_THINKING_ROOM = 1024
+
+
 class LocalLLMError(RuntimeError):
     pass
 
@@ -90,7 +95,7 @@ def generate(system: str, user: str, max_tokens: int = 1024,
             ([{"role": "system", "content": system}] if system else [])
             + [{"role": "user", "content": user}]),
         "temperature": temperature,
-        "max_tokens": max_tokens,
+        "max_tokens": max_tokens + _THINKING_ROOM,
         "stream": False,
     }
     req = urllib.request.Request(

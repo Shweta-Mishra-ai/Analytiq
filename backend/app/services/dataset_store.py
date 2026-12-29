@@ -485,6 +485,10 @@ class DatasetStore:
             # the frame bounds these too; the stored copy serves the rest.
             if mkey in self._mem:
                 self._caches.setdefault(mkey, {})[key] = (tag, obj)
+        from app.services.limits import room_on_disk
+        if not room_on_disk():
+            logger.warning("disk nearly full: the result %r is not kept", key)
+            return
         try:
             self._cache_store(owner, ds_id, key, (tag, key, obj))
         except Exception:

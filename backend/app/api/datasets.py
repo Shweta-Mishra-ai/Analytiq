@@ -122,7 +122,7 @@ def delete_dataset(ds_id: str, owner: str = Depends(current_owner)):
 
 
 @router.get("/{ds_id}/preview")
-def preview(ds_id: str, rows: int = Query(100, le=1000),
+def preview(ds_id: str, rows: int = Query(100, ge=1, le=1000),
             owner: str = Depends(current_owner)):
     df = store.get_df(owner, ds_id)
     if df is None:

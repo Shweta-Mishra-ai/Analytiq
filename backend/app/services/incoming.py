@@ -109,6 +109,12 @@ def content_problem(body: bytes) -> Optional[str]:
 
 # ── the middleware ────────────────────────────────────────
 
+# Files that arrive are kept on the server's own disk until their turn, so
+# one client may send only this many at the same moment. The page sends them
+# one after another.
+MAX_UPLOADS_AT_ONCE = 4
+
+
 class _TooLarge(Exception):
     pass
 
@@ -172,6 +178,23 @@ class IncomingMiddleware:
 
     def __init__(self, app):
         self.app = app
+        self._uploading: dict[str, int] = {}       # only touched on the event loop
+
+    async def _upload(self, scope, receive, send, refuse) -> None:
+        # "local": the one user of an install on their own machine.
+        who = scope.get("state", {}).get("username", "local")
+        now = self._uploading.get(who, 0)
+        if who != "local" and now >= MAX_UPLOADS_AT_ONCE:
+            await refuse(429, f"You already have {now} uploads in progress. Please try again "
+                              "when one of them has finished.")
+            return
+        self._uploading[who] = now + 1
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            self._uploading[who] -= 1
+            if not self._uploading[who]:
+                del self._uploading[who]
 
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
@@ -207,7 +230,7 @@ class IncomingMiddleware:
             await refuse(413, refusal)
             return
         if limit_mb is not None:
-            await self.app(scope, _counted(receive, most, refusal), send)
+            await self._upload(scope, _counted(receive, most, refusal), send, refuse)
             return
         try:
             body = await _read(receive, most)

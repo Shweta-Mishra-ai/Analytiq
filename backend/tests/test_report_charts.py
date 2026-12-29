@@ -118,3 +118,43 @@ def test_a_month_four_days_short_is_not_charted():
     df = pd.DataFrame({"created": days, "amount": np.full(len(days), 100.0)})
     monthly, _ = _complete_months(df, "amount", "created")
     assert monthly.index[-1].month == 10
+
+
+# ── reports made at the same moment ──────────────────────
+
+def test_reports_made_at_the_same_moment_do_not_mix():
+    """Matplotlib keeps its settings and the current figure for the whole
+    process: two reports drawn at once left each other's settings behind."""
+    import threading
+
+    import matplotlib.pyplot as plt
+    tables = [(_hr(), "hr"), (_orders(), "sales")]
+    alone = [[c.png for c in build_report_charts(df, domain=d)] for df, d in tables]
+    before = dict(plt.rcParams)
+    wrong = []
+
+    def draw(i):
+        df, domain = tables[i]
+        if [c.png for c in build_report_charts(df, domain=domain)] != alone[i]:
+            wrong.append(domain)
+    threads = [threading.Thread(target=draw, args=(i % 2,)) for i in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=60)
+    assert wrong == [] and all(alone)
+    assert dict(plt.rcParams) == before and plt.get_fignums() == []
+
+
+def test_a_chart_that_fails_leaves_nothing_behind():
+    """The figure stayed open, with its data, for as long as the server ran."""
+    import matplotlib.pyplot as plt
+
+    from app.engines.chart_exporter import _drawing
+    before = dict(plt.rcParams)
+    with pytest.raises(RuntimeError):
+        with _drawing(report_theme.get("", "hr")):
+            plt.figure()
+            raise RuntimeError("bad data")
+    assert plt.get_fignums() == [] and dict(plt.rcParams) == before
+    assert build_report_charts(_hr(), domain="hr")       # and the next chart is drawn

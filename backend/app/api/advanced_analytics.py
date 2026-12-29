@@ -10,7 +10,7 @@ import logging
 from typing import Optional
 
 import pandas as pd
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 
 from app.services.auth import current_owner
@@ -339,8 +339,8 @@ def scenario(ds_id: str, req: ScenarioRequest, owner: str = Depends(current_owne
 # ══════════════════════════════════════════════════════════
 
 @router.get("/{ds_id}/benchmarks")
-def benchmarks(ds_id: str, max_metrics: int = 5,
-                owner: str = Depends(current_owner)):
+def benchmarks(ds_id: str, max_metrics: int = Query(5, ge=1, le=20),
+               owner: str = Depends(current_owner)):
     """Benchmarks each directional numeric metric against its own
     top-quartile performers — no external/industry assumptions."""
     df = _df_or_404(owner, ds_id)

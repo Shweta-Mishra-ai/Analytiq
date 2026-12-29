@@ -157,19 +157,25 @@ def check_storage(owner: str, incoming_bytes: int, dataset: bool = True) -> None
             413, "This upload would pass your storage limit ({:.0f} MB used of {} MB). "
                  "Delete datasets you no longer need, then upload again.".format(
                      usage["used_mb"], config.max_storage_mb_per_owner))
-    from app.services import blobs
-    if blobs.store().kind != "local":
-        return            # object storage has no disk to fill
-    try:
-        free_mb = shutil.disk_usage(config.data_dir).free / 2**20
-    except OSError:
-        return
-    if free_mb - need_mb < config.min_free_disk_mb:
-        logger.error("disk nearly full: %.0f MB free, upload of %.0f MB refused",
-                     free_mb, need_mb)
+    if not room_on_disk(need_mb):
+        logger.error("disk nearly full: an upload of %.0f MB was refused", need_mb)
         raise HTTPException(
             507, "The server is out of storage space, so uploads are paused. "
                  "Please contact support.")
+
+
+def room_on_disk(need_mb: float = 0.0) -> bool:
+    """Whether the data disk can take `need_mb` more and keep its reserve
+    (MIN_FREE_DISK_MB). The last of a disk is for accounts, credits and
+    payments: a server that cannot save those stops working for everyone."""
+    from app.services import blobs
+    if blobs.store().kind != "local":
+        return True       # object storage has no disk to fill
+    try:
+        free_mb = shutil.disk_usage(config.data_dir).free / 2**20
+    except OSError:
+        return True
+    return free_mb - need_mb >= config.min_free_disk_mb
 
 
 # ── request rate ─────────────────────────────────────────

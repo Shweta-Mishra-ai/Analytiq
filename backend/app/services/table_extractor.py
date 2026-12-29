@@ -31,7 +31,9 @@ logger = logging.getLogger(__name__)
 # the picture was blamed for it.
 _TABLE_TOKENS = 32_768
 _IMAGE_SEC = 180
+# A video's frames together, and the least time worth starting another one with.
 _VIDEO_SEC = 420
+_FRAME_SEC = 10
 
 EXTRACT_PROMPT = """You are a precise data-extraction engine.
 The image contains one or more data tables. Extract the LARGEST / primary table.
@@ -169,14 +171,16 @@ def extract_table_from_video(filename: str, data: bytes, ext: str) -> tuple[pd.D
     results: list[tuple[pd.DataFrame, list[str]]] = []
     frame_errors: list[str] = []
     no_answer = None
+    read = 0
     give_up = time.monotonic() + _VIDEO_SEC
-    for i, frame_bytes in enumerate(frames):
+    for frame_bytes in frames:
         left = give_up - time.monotonic()
-        if left < 10:
-            break                     # reported below as frames not read
+        if left < _FRAME_SEC:
+            break                     # reported below as views not looked at
+        read += 1
         try:
             results.append(extract_table_from_image(
-                f"{filename} (frame {i+1})", frame_bytes, timeout_sec=min(left, _IMAGE_SEC)))
+                f"{filename} (frame {read})", frame_bytes, timeout_sec=min(left, _IMAGE_SEC)))
         except ExtractionError as e:
             frame_errors.append(str(e))
         except NoModelAvailable as e:
@@ -193,14 +197,14 @@ def extract_table_from_video(filename: str, data: bytes, ext: str) -> tuple[pd.D
             f"No table could be found in this video ({count(len(frames), 'frame')} "
             f"checked): {detail}")
 
-    merged, warnings = _merge_frame_tables(results, len(frames))
+    unseen_views += len(frames) - read
+    merged, warnings = _merge_frame_tables(results, read)
     if unseen_views:
         warnings.insert(0,
             "This video contains more distinct views than can be read in one "
             "pass — {} were used and {} more were not looked at, so rows that "
             "appear only later in the clip are missing. For a long scroll, "
-            "export the table instead of filming it.".format(
-                len(frames), unseen_views))
+            "export the table instead of filming it.".format(read, unseen_views))
     return merged, warnings
 
 
@@ -346,10 +350,10 @@ def _merge_frame_tables(
     if len(results) < frames_checked:
         skipped = frames_checked - len(results)
         all_warnings.append(
-            "{} of {} video {} not clearly show the table and {} skipped — "
-            "rows visible only in {} are missing.".format(
-                skipped, frames_checked, agree(frames_checked, "frame did", "frames did"),
-                agree(skipped, "was", "were"), agree(skipped, "that frame", "those frames")))
+            "No table could be read in {} of {} video {}, so rows visible only in {} "
+            "are missing.".format(
+                skipped, frames_checked, agree(frames_checked, "frame", "frames"),
+                agree(skipped, "that frame", "those frames")))
 
     return merged, all_warnings
 

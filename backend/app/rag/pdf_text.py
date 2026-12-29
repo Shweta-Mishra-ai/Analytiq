@@ -21,6 +21,8 @@ import sys
 
 logger = logging.getLogger(__name__)
 
+# This file, run by this same Python.
+_PROGRAM = [sys.executable, os.path.abspath(__file__)]
 TIMEOUT_SEC = 120
 _MEMORY_BYTES = 3 * 2 ** 30
 # What a program needs to start; nothing of the app's own settings.
@@ -36,10 +38,9 @@ def pages_of(data: bytes) -> list[str]:
     words for the person who uploaded it."""
     env = {k: os.environ[k] for k in _ENVIRONMENT if k in os.environ}
     try:
-        # The program is this file, run by this same Python: nothing in the
-        # command comes from the upload.
-        done = subprocess.run([sys.executable, os.path.abspath(__file__)], input=data,
-                              capture_output=True, timeout=TIMEOUT_SEC, env=env)
+        # Nothing in the command comes from the upload.
+        done = subprocess.run(_PROGRAM, input=data, capture_output=True, timeout=TIMEOUT_SEC,
+                              env=env)
     except subprocess.TimeoutExpired:
         logger.warning("a PDF of %d bytes was not read in %d s", len(data), TIMEOUT_SEC)
         raise ValueError("This PDF takes too long to read. Split it into smaller files and "
