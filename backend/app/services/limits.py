@@ -278,9 +278,32 @@ class SharedWindow:
                         self._eng())
 
 
+class WindowLimiter:
+    """At most `per_window` events per key in `window_sec`, in memory (one
+    server)."""
+
+    def __init__(self, per_window: int, window_sec: float):
+        self.per_window = per_window
+        self.window_sec = window_sec
+        self._seen: dict[str, list[float]] = {}
+        self._lock = threading.Lock()
+
+    def allow(self, key: str) -> bool:
+        now = time.time()
+        with self._lock:
+            recent = [t for t in self._seen.get(key, []) if now - t < self.window_sec]
+            if len(self._seen) > 10_000:
+                self._seen = {k: v for k, v in self._seen.items()
+                              if v and now - v[-1] < self.window_sec}
+            allowed = len(recent) < self.per_window
+            if allowed:
+                recent.append(now)
+            self._seen[key] = recent
+            return allowed
+
+
 class SharedWindowLimiter:
-    """At most `per_window` events per key in `window_sec`, counted across
-    every server (sign-ups per address, emails per account)."""
+    """`WindowLimiter`, counted across every server."""
 
     def __init__(self, per_window: int, window_sec: float, prefix: str, engine=None):
         self.window = SharedWindow(per_window, window_sec, prefix, engine)
@@ -349,6 +372,15 @@ class SharedRateLimiter(RateLimiter):
                 logger.warning("request rate not checked: the database is unavailable",
                                exc_info=True)
             return 0
+
+
+def window_limiter(per_window: int, window_sec: float, prefix: str):
+    """The limiter for this kind of installation. `prefix` keeps its keys
+    apart from the others' in the shared database."""
+    from app.services import db
+    if db.enabled():
+        return SharedWindowLimiter(per_window, window_sec, prefix)
+    return WindowLimiter(per_window, window_sec)
 
 
 def _make_rate_limiter() -> RateLimiter:

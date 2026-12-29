@@ -50,26 +50,9 @@ logger = logging.getLogger(__name__)
 
 PENDING_RECHECK_SEC = 2 * 86400
 
-DEFAULT_PACKS = [
-    {"id": "starter", "name": "Starter", "credits": 50, "inr": 19900, "usd": 500},
-    {"id": "pro", "name": "Pro", "credits": 150, "inr": 49900, "usd": 1200},
-    {"id": "business", "name": "Business", "credits": 600, "inr": 149900, "usd": 3500},
-]
-
 
 def packs() -> list[dict]:
-    if config.credit_packs:
-        try:
-            out = json.loads(config.credit_packs)
-            assert isinstance(out, list) and out
-            for p in out:
-                assert {"id", "credits", "inr", "usd"} <= set(p)
-                p.setdefault("name", str(p["id"]).title())
-                p["credits"], p["inr"], p["usd"] = int(p["credits"]), int(p["inr"]), int(p["usd"])
-            return out
-        except Exception:
-            logger.error("CREDIT_PACKS is not a valid list of packs; using the defaults")
-    return [dict(p) for p in DEFAULT_PACKS]
+    return [{"name": p["id"].title(), **p} for p in config.credit_packs]
 
 
 def pack(pack_id: str) -> dict:
@@ -93,8 +76,7 @@ def price_for(provider: str, p: dict) -> tuple[int, str]:
     if provider == "razorpay":
         return p["inr"], "INR"
     if provider == "stripe":
-        cur = (config.stripe_currency or "usd").lower()
-        return (p["inr"], "INR") if cur == "inr" else (p["usd"], "USD")
+        return (p["inr"], "INR") if config.stripe_currency == "inr" else (p["usd"], "USD")
     return p["usd"], "USD"
 
 
@@ -493,7 +475,7 @@ def stripe_webhook(body: bytes, header: str, now: Optional[float] = None) -> dic
 # ── PayPal ──────────────────────────────────────────────────
 
 def _paypal_base() -> str:
-    return ("https://api-m.paypal.com" if config.paypal_mode.lower() == "live"
+    return ("https://api-m.paypal.com" if config.paypal_mode == "live"
             else "https://api-m.sandbox.paypal.com")
 
 

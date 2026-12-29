@@ -3,22 +3,22 @@ data_validator.py
 Validates DataFrame before analysis.
 Catches garbage data early — never let bad data reach analysis layer.
 """
-import os
 import logging
 import pandas as pd
 import numpy as np
 from dataclasses import dataclass, field
 from typing import List, Tuple
 
+from app.config import config
+
 logger = logging.getLogger(__name__)
 
 
 # ── Config ────────────────────────────────────────────────
-MAX_FILE_MB       = 200
 # Two years of a mid-sized shop's order lines is about a million rows; the
 # old 1,000,000 cap refused that export and told the client to sample it,
 # which breaks every total in a business report. Override with MAX_ROWS.
-MAX_ROWS          = int(os.environ.get("MAX_ROWS", "2000000"))
+MAX_ROWS          = config.max_rows
 MIN_ROWS          = 2
 MIN_COLS          = 1
 MAX_COLS          = 500
@@ -42,7 +42,6 @@ class ValidationResult:
 
 def validate_file_size(size_bytes: int) -> Tuple[bool, str]:
     """Check file size before reading."""
-    from app.config import config
     limit = config.max_file_mb          # the deployment's setting, not a constant
     size_mb = size_bytes / (1024 * 1024)
     if size_mb > limit:

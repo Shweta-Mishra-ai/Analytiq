@@ -1,22 +1,8 @@
 """
-ai/llm_client.py — Analytiq
-MERGED v2: Existing Groq client preserved + Google Gemini added.
-
-Existing behaviour (unchanged):
-  - LLMClient(api_key) constructor
-  - chat(messages, system) with tenacity retry
-  - chat_safe(messages, system, fallback)
-  - config.settings used for model/temperature/max_tokens/timeout
-
-New additions:
-  - chat_task(system, user, task) — routes chart→Groq, summary→Gemini
-  - status() — provider availability
-  - get_client() — module-level singleton helper
-  - Gemini loaded from GEMINI_API_KEY secret (optional)
+ai/llm_client.py — Groq. ai/writer.py decides when it is asked.
 """
 
 import logging
-import os
 
 from groq import Groq
 from tenacity import (
@@ -26,8 +12,8 @@ from tenacity import (
     retry_if_exception,
 )
 from app.config import config
-from app.ai import gemini_client, local_llm
-from app.ai.replies import provider_failed, whole_sentences
+from app.ai import local_llm
+from app.ai.replies import whole_sentences
 
 logger = logging.getLogger(__name__)
 
@@ -45,31 +31,11 @@ def _worth_retrying(e: BaseException) -> bool:
         status is None or status in (408, 409, 429) or status >= 500)
 
 
-# ── Task → provider routing ───────────────────────────────
-TASK_ROUTING = {
-    "chart_analysis":    "groq",
-    "narrative":         "groq",
-    "json_output":       "groq",
-    "executive_summary": "gemini",
-    "insight":           "gemini",
-    "root_cause":        "gemini",
-    "story":             "gemini",
-    "default":           "groq",
-}
-
-
 class LLMClient:
 
     def __init__(self, api_key: str):
-        # ── Existing Groq setup — unchanged ──────────────
         self._client = Groq(api_key=api_key)
         self.model   = config.llm_model
-        self._gemini_model = config.gemini_model
-
-    # ─────────────────────────────────────────────────────
-    #  EXISTING METHODS — completely unchanged
-    #  All other files continue working with no changes
-    # ─────────────────────────────────────────────────────
 
     @retry(
         stop=stop_after_attempt(3),
@@ -77,22 +43,16 @@ class LLMClient:
         retry=retry_if_exception(_worth_retrying),
         reraise=True,
     )
-    def chat(self, messages: list, system: str = "") -> str:
-        """Groq chat. Refuses in privacy mode — this is client data."""
-        from app.ai.local_llm import assert_cloud_allowed
-        assert_cloud_allowed("Groq")
-        full = []
-        if system:
-            full.append({"role": "system", "content": system})
-        full.extend(messages)
-        return self._ask(full, config.llm_max_tokens, config.llm_temperature)
-
-    def _ask(self, messages: list, max_tokens: int, temperature: float) -> str:
-        """Groq's reply; `max_tokens` is the length wanted for the reply
-        itself. Raises on any failure."""
+    def chat(self, messages: list, system: str = "", max_tokens: int = 0) -> str:
+        """The reply to a conversation; `max_tokens` is the length wanted for
+        the reply itself. Raises on any failure, and in privacy mode: this is
+        client data."""
+        local_llm.assert_cloud_allowed("Groq")
+        max_tokens = max_tokens or config.llm_max_tokens
         thinks = "gpt-oss" in self.model
         resp = self._client.chat.completions.create(
-            messages=messages, model=self.model, temperature=temperature,
+            messages=([{"role": "system", "content": system}] if system else []) + messages,
+            model=self.model, temperature=config.llm_temperature,
             max_completion_tokens=max_tokens + (_GROQ_THINKING_ROOM if thinks else 0),
             timeout=config.llm_timeout_sec,
             **({"reasoning_effort": "low", "include_reasoning": False} if thinks else {}))
@@ -103,136 +63,14 @@ class LLMClient:
             text = whole_sentences(text)
         return text
 
-    def chat_safe(
-        self,
-        messages: list,
-        system:   str = "",
-        fallback: str = '{"tool":"none","params":{},"explanation":"Unable to process."}',
-    ) -> str:
-        """Existing safe wrapper — unchanged."""
-        try:
-            return self.chat(messages, system)
-        except Exception as e:
-            logger.error(f"LLM failed: {e}")
-            return fallback
-
-    # ─────────────────────────────────────────────────────
-    #  NEW METHODS — for report_narrator.py only
-    #  Does NOT affect any existing code
-    # ─────────────────────────────────────────────────────
-
-    def chat_task(
-        self,
-        system:     str,
-        user:       str,
-        task:       str = "default",
-        max_tokens: int = 400,
-        force:      str = "",
-    ) -> str | None:
-        """
-        Route request to best provider by task type.
-        chart_analysis → Groq  (fast)
-        executive_summary → Gemini (deep reasoning), Groq fallback
-        Returns text or None — caller should use rule-based fallback on None.
-        """
-        from app.ai import local_llm
-
-        provider = force or TASK_ROUTING.get(task, "groq")
-        order    = (["gemini", "groq"] if provider == "gemini"
-                    else ["groq", "gemini"])
-        # A local model runs on the client's own hardware, so it is both
-        # the only permitted provider under privacy mode and a working
-        # fallback when the cloud providers are down or out of quota.
-        from app.ai import claude_client
-        if claude_client.is_configured() and not force:
-            order = ["claude"] + order
-        if local_llm.privacy_mode():
-            order = ["local"]
-        elif local_llm.is_configured():
-            order = order + ["local"]
-
-        for prov in order:
-            try:
-                if prov == "local":
-                    result = local_llm.generate(system, user, max_tokens)
-                elif prov == "claude":
-                    result = claude_client.generate(system, user, max_tokens)
-                elif prov == "groq":
-                    result = self._groq_report(system, user, max_tokens)
-                elif prov == "gemini" and gemini_client.is_configured():
-                    result = self._gemini(system, user, max_tokens)
-                else:
-                    continue
-                if result and result.strip():
-                    return result.strip()
-            except Exception as e:
-                logger.warning(f"[{prov}] task={task} failed: {e}")
-                continue
-
-        return None
-
-    def status(self) -> dict:
-        from app.ai import claude_client
-        return {
-            **claude_client.status(),
-            "groq":         True,
-            "gemini":       gemini_client.is_configured(),
-            "groq_model":   self.model,
-            "gemini_model": self._gemini_model,
-        }
-
-    # ─────────────────────────────────────────────────────
-    #  PRIVATE HELPERS
-    # ─────────────────────────────────────────────────────
-
-    def _groq_report(self, system: str, user: str,
-                     max_tokens: int) -> str | None:
-        """
-        Simple Groq call for report tasks.
-        Uses low temperature to reduce hallucination.
-        No tenacity retry — fast fail preferred for reports.
-        """
-        from app.ai.local_llm import assert_cloud_allowed
-        assert_cloud_allowed("Groq")
-        try:
-            return self._ask([{"role": "system", "content": system},
-                              {"role": "user", "content": user}], max_tokens, 0.15)
-        except Exception as e:
-            provider_failed("Groq", e)
-            return None
-
-    def _gemini(self, system: str, user: str,
-                max_tokens: int) -> str | None:
-        if not gemini_client.is_configured():
-            return None
-        try:
-            return gemini_client.generate_text(
-                [user], system=system, max_output_tokens=max_tokens,
-                timeout_sec=60)
-        except Exception as e:
-            provider_failed("Gemini", e)
-            return None
-
-    @staticmethod
-    def _load_secret(key: str) -> str:
-        return os.environ.get(key, "").strip()
-
-
-# ─────────────────────────────────────────────────────────
-#  SINGLETON — used by report_narrator.py
-# ─────────────────────────────────────────────────────────
 
 _instance: LLMClient | None = None
+_instance_key = ""
 
 
-def get_client(api_key: str = "") -> LLMClient:
-    """Get or create singleton. Used by report_narrator.py."""
-    global _instance
-    if _instance is None:
-        key = api_key or _load_groq_key()
-        _instance = LLMClient(api_key=key)
+def get_client() -> LLMClient:
+    """The client for the key in the settings."""
+    global _instance, _instance_key
+    if _instance is None or _instance_key != config.groq_api_key:
+        _instance, _instance_key = LLMClient(config.groq_api_key), config.groq_api_key
     return _instance
-
-
-def _load_groq_key() -> str:
-    return os.environ.get("GROQ_API_KEY", "").strip()

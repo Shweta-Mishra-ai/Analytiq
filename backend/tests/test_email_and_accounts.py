@@ -11,6 +11,7 @@ import pytest
 from app.config import config
 from app.services import emails
 from app.services.credits import credit_store
+from app.services.limits import WindowLimiter
 from app.services.user_store import user_store
 
 PASSWORD = "plenty-long-pw-9"
@@ -26,7 +27,7 @@ def mail(client, tmp_path, monkeypatch):
     monkeypatch.setattr(config, "app_admin_key", "email-admin-key")
     monkeypatch.setattr(config, "public_url", "https://app.test")
     monkeypatch.setattr(config, "free_daily_credits", 5)
-    monkeypatch.setattr(main, "signup_limiter", main._SignupLimiter(per_hour=50))
+    monkeypatch.setattr(main, "signup_limiter", WindowLimiter(50, 3600))
     credit_store.open(str(tmp_path / "billing"))
     names = []
     yield outbox, names

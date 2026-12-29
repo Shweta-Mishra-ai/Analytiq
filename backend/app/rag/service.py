@@ -9,7 +9,8 @@ import os
 from typing import List, Optional
 
 from app.config import config
-from app.ai.replies import NoModelAvailable, provider_failed
+from app.ai import writer
+from app.ai.replies import NoModelAvailable
 from app.rag.extractors import IMAGE_EXTS, TABLE_EXTS, VIDEO_EXTS, extract
 from app.rag.vector_store import KnowledgeBase
 
@@ -108,68 +109,9 @@ def ingest_file(kb: KnowledgeBase, filename: str, data: bytes) -> dict:
 
 # ── generation ───────────────────────────────────────────
 
-def _gemini_generate(system: str, user: str, max_tokens: int = 2048) -> Optional[str]:
-    if not config.gemini_api_key:
-        return None
-    try:
-        from app.ai import gemini_client
-        return gemini_client.generate_text(
-            [user], system=system, max_output_tokens=max_tokens,
-            timeout_sec=60).strip() or None
-    except Exception as e:
-        provider_failed("Gemini", e)
-        return None
-
-
-def _groq_generate(system: str, user: str, max_tokens: int = 2048) -> Optional[str]:
-    if not config.groq_api_key:
-        return None
-    try:
-        from app.ai.llm_client import get_client
-        # force: Claude was already tried by _generate; don't call it twice.
-        return get_client(config.groq_api_key).chat_task(
-            system, user, task="default", max_tokens=max_tokens, force="groq")
-    except Exception as e:
-        logger.warning(f"Groq generation failed: {e}")
-        return None
-
-
-def _local_generate(system: str, user: str, max_tokens: int = 2048) -> Optional[str]:
-    from app.ai import local_llm
-    return local_llm.generate(system, user, max_tokens=max_tokens)
-
-
 def _generate(system: str, user: str, max_tokens: int = 2048) -> str:
-    """Answer with a local model where one is available or required.
-
-    A knowledge base is the most sensitive thing in this app — it holds
-    the client's own contracts, policies and reports — so privacy mode
-    routes it to a model on their hardware and never falls back to a
-    cloud provider.
-    """
-    from app.ai import local_llm
-
-    if local_llm.privacy_mode():
-        text = _local_generate(system, user, max_tokens)
-        if not text:
-            logger.warning("knowledge base: LLM_PRIVACY_MODE is on and no local model "
-                           "answered; set LOCAL_LLM_URL and LOCAL_LLM_MODEL")
-            raise NoModelAvailable(
-                "This workspace keeps documents on its own server, and its AI model "
-                "did not answer. No data was sent anywhere.")
-        return text
-
-    from app.ai import claude_client
-    text = (_local_generate(system, user, max_tokens)
-            or claude_client.generate(system, user, max_tokens, effort="medium")
-            or _gemini_generate(system, user, max_tokens)
-            or _groq_generate(system, user, max_tokens))
-    if not text:
-        # The client reads the message; the operator reads the log.
-        logger.info("knowledge base: no model available (set ANTHROPIC_API_KEY, "
-                    "GEMINI_API_KEY, GROQ_API_KEY or LOCAL_LLM_URL to write answers)")
-        raise NoModelAvailable("No AI model is switched on for this workspace.")
-    return text
+    return writer.write(system, [{"role": "user", "content": user}], max_tokens,
+                        order=writer.DOCUMENTS, effort="medium")
 
 
 def _context_block(hits: List[dict]) -> str:
@@ -259,11 +201,10 @@ def _extractive_answer(question: str, hits: List[dict], why: str,
     lines = [f"> {sent} [{ref}]" for _, ref, _, sent in picked]
     if not lines:      # every hit matched on words split across sentences
         lines = [f"> {' '.join(hits[0]['text'].split())[:400]} [1]"]
-    return ("**No AI model is switched on, so this is not a written "
-            "answer** — these are the passages in your documents that match "
-            "the question, quoted word for word. Read them to judge whether "
-            "they answer it.\n\n" + "\n>\n".join(lines)
-            + f"\n\n_{why}_")
+    return (f"**{why} So this is not a written answer**: these are the "
+            "passages in your documents that match the question, quoted word "
+            "for word. Read them to judge whether they answer it.\n\n"
+            + "\n>\n".join(lines))
 
 
 def answer_question(kb: KnowledgeBase, question: str, k: int = 6) -> dict:
@@ -271,15 +212,16 @@ def answer_question(kb: KnowledgeBase, question: str, k: int = 6) -> dict:
 
     Returns `grounded` so the caller can distinguish "here is the answer"
     from "your documents do not contain this" — a distinction that
-    matters more than the wording of either.
+    matters more than the wording of either — and `written`, whether an AI
+    model replied: only that is paid for.
     """
     if not kb.chunks:
         return {"answer": "This knowledge base is empty — upload files first.",
-                "sources": [], "grounded": False}
+                "sources": [], "grounded": False, "written": False}
 
     hits = kb.search(question, k=k)
     if not hits:
-        return {"answer": NOT_IN_KB, "sources": [], "grounded": False}
+        return {"answer": NOT_IN_KB, "sources": [], "grounded": False, "written": False}
 
     extractive = False
     try:
@@ -295,7 +237,7 @@ def answer_question(kb: KnowledgeBase, question: str, k: int = 6) -> dict:
     # to trust it, when it is the most trustworthy reply there is.
     missing = None if extractive else _not_covered(answer)
     if missing:
-        return {"answer": missing, "sources": [], "grounded": False}
+        return {"answer": missing, "sources": [], "grounded": False, "written": True}
 
     # An answer citing nothing was not written from the passages supplied,
     # whatever it says: shown, and flagged.
@@ -306,6 +248,7 @@ def answer_question(kb: KnowledgeBase, question: str, k: int = 6) -> dict:
         "cited_sources": cited,
         "uncited": cited == 0,
         "extractive": extractive,
+        "written": not extractive,
         "sources": [{"ref": i + 1, "source": h["source"],
                      "locator": h["locator"], "score": round(h["score"], 3),
                      "excerpt": h["text"][:280]}
@@ -378,6 +321,7 @@ def generate_report(kb: KnowledgeBase, title: str, focus: str = "") -> dict:
     return {
         "markdown": markdown,
         "extractive": extractive,
+        "written": not extractive,
         "sources": [{"ref": i + 1, "source": h["source"],
                      "locator": h["locator"]} for i, h in enumerate(hits)],
     }
@@ -411,51 +355,3 @@ def _extractive_report(title: str, focus: str, hits: List[dict], sections, why: 
             out.append(f"## {name}\n\n" + "\n>\n".join(quotes))
     return "\n\n".join(out)
 
-
-def report_pdf(markdown: str, title: str) -> bytes:
-    """Simple, clean PDF rendering of the markdown report."""
-    import io
-    import re
-    from reportlab.lib.pagesizes import A4
-    from reportlab.lib.styles import ParagraphStyle
-    from reportlab.lib.units import mm
-    from reportlab.lib.colors import HexColor
-    from reportlab.platypus import (Paragraph, SimpleDocTemplate, Spacer)
-    from app.engines.pdf_fonts import FONT_BOLD, FONT_REG
-
-    buf = io.BytesIO()
-    doc = SimpleDocTemplate(buf, pagesize=A4, leftMargin=18 * mm,
-                            rightMargin=18 * mm, topMargin=18 * mm,
-                            bottomMargin=18 * mm, title=title)
-    NAVY, INK = HexColor("#1a2744"), HexColor("#2b2f36")
-    h1 = ParagraphStyle("h1", fontName=FONT_BOLD, fontSize=20,
-                        textColor=NAVY, spaceAfter=8)
-    h2 = ParagraphStyle("h2", fontName=FONT_BOLD, fontSize=14,
-                        textColor=NAVY, spaceBefore=10, spaceAfter=5)
-    body = ParagraphStyle("body", fontName=FONT_REG, fontSize=10,
-                          textColor=INK, leading=15, spaceAfter=4)
-
-    def esc(s: str) -> str:
-        s = s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-        s = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", s)
-        return re.sub(r"(?<!\*)\*(?!\*)(.+?)(?<!\*)\*(?!\*)", r"<i>\1</i>", s)
-
-    story = []
-    for raw in markdown.splitlines():
-        line = raw.rstrip()
-        if not line.strip():
-            story.append(Spacer(1, 2 * mm))
-        elif line.startswith("# "):
-            story.append(Paragraph(esc(line[2:]), h1))
-        elif line.startswith("## "):
-            story.append(Paragraph(esc(line[3:]), h2))
-        elif line.startswith(("### ", "#### ")):
-            story.append(Paragraph(esc(line.lstrip("# ")), h2))
-        elif line.lstrip().startswith(("- ", "* ")):
-            story.append(Paragraph("• " + esc(line.lstrip()[2:]), body))
-        elif re.match(r"^\s*\d+\.\s", line):
-            story.append(Paragraph(esc(line.strip()), body))
-        else:
-            story.append(Paragraph(esc(line), body))
-    doc.build(story)
-    return buf.getvalue()

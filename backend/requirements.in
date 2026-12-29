@@ -36,6 +36,8 @@ tenacity>=8.2.0
 # ── RAG ──
 pypdfium2>=4.28.0
 python-docx>=1.1.0
+# Reads the Markdown an AI model writes, for the PDF of a document report.
+markdown-it-py>=4.0.0
 # ── More than one server (DATABASE_URL, S3_BUCKET; app/services/db.py) ──
 SQLAlchemy>=2.0.30
 psycopg[binary]>=3.2.0

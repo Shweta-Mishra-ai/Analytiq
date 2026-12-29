@@ -120,11 +120,9 @@ def test_chat_refuses_blank_and_oversized_messages_before_any_model(client):
 
 
 def test_without_a_model_chat_says_so_in_words_a_client_can_act_on(client, monkeypatch):
-    from app.api import chat
-    monkeypatch.setattr(chat, "chat_available", lambda: False)
-    assert client.get("/api/health").json()["chat_available"] is False
-    for key in ("anthropic_api_key", "groq_api_key", "local_llm_url"):
+    for key in ("anthropic_api_key", "groq_api_key", "gemini_api_key", "local_llm_url"):
         monkeypatch.setattr(config, key, "")
+    assert client.get("/api/health").json()["chat_available"] is False
     ds = client.post("/api/datasets/upload",
                      files={"file": ("a.csv", io.BytesIO(b"a,b\n1,2\n3,4\n5,6\n"), "text/csv")}).json()["meta"]["dataset_id"]
     try:
@@ -207,7 +205,6 @@ def test_without_a_model_a_report_quotes_the_documents_instead_of_failing(tmp_pa
     assert out["extractive"] is True
     assert "> Furniture may be returned within thirty days." in out["markdown"]
     assert "API_KEY" not in out["markdown"] and "quotes your documents" in out["markdown"]
-    assert service.report_pdf(out["markdown"], "Policies").startswith(b"%PDF")
     answer = service.answer_question(kb, "how long is the warranty?")["answer"]
     assert "two-year warranty" in answer and "API_KEY" not in answer
 

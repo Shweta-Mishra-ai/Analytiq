@@ -134,4 +134,27 @@ describe('RagPage', () => {
     await waitFor(() => expect(screen.queryByText(/Ingesting/)).toBeNull())
     expect(screen.getByText('Fourteen days.')).toBeInTheDocument()
   })
+
+  it('downloads the report on the page, and shows its tables', async () => {
+    const markdown = '# Policies\n\n| Region | Refunds |\n|---|---|\n| North | 1,204 |'
+    const calls = serve({
+      ...HEALTH,
+      'GET /api/rag/kb': list,
+      'GET /api/rag/kb/k1': kb(['terms.pdf']),
+      'POST /api/rag/kb/k1/report': { markdown },
+      'POST /api/rag/kb/k1/report/pdf': {},
+    })
+    vi.stubGlobal('URL', Object.assign(URL, { createObjectURL: () => 'blob:x', revokeObjectURL: () => {} }))
+    let saved = ''
+    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) {
+      saved = this.download
+    })
+    await openKb()
+    fireEvent.click(screen.getByText('Generate report'))
+    expect(await screen.findByRole('cell', { name: '1,204' })).toBeInTheDocument()
+    fireEvent.click(screen.getByText('PDF'))
+    await waitFor(() => expect(saved).toBe('Policies_report.pdf'))
+    const sent = calls.find((c) => c.key.endsWith('/report/pdf'))
+    expect(sent?.body).toMatchObject({ markdown })
+  })
 })

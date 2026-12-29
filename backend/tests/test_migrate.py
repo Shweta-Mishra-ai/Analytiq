@@ -78,7 +78,7 @@ class Old:
 @pytest.fixture()
 def old(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "free_daily_credits", 0)
-    monkeypatch.setattr(config, "credit_costs", "")
+    monkeypatch.setattr(config, "credit_costs", {})
     monkeypatch.setattr(config, "free_users", "")
     o = Old(tmp_path / "old")
     o.users.create("asha", PASSWORD, email="Asha.K@gmail.com", email_verified=True,

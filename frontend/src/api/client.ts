@@ -121,13 +121,15 @@ export async function apiDelete<T>(path: string): Promise<T> {
 export async function apiUpload<T>(path: string, file: File): Promise<T> {
   const form = new FormData()
   form.append('file', file)
-  return handle<T>(
+  const out = await handle<T>(
     await fetch(`${BASE}${path}`, {
       method: 'POST',
       body: form,
       headers: authHeaders(),
     }),
   )
+  creditsChanged() // a picture or video is read by an AI model
+  return out
 }
 
 export async function apiBlob(

@@ -287,7 +287,6 @@ def test_without_a_model_the_answer_quotes_the_matching_passages(tmp_path, monke
     from app.rag import service
     monkeypatch.setattr(config, "gemini_api_key", "")
     monkeypatch.setattr(config, "groq_api_key", "")
-    monkeypatch.setattr(service, "_local_generate", lambda *a, **kw: None)
     kb = _kb(tmp_path, HR_DOCS)
     out = service.answer_question(kb, "When must expense claims be submitted?")
     assert out["extractive"] is True and out["grounded"] is True
@@ -302,7 +301,6 @@ def test_without_a_model_the_answer_quotes_the_matching_passages(tmp_path, monke
 
 def test_without_a_model_an_uncovered_question_still_says_so(tmp_path, monkeypatch):
     from app.rag import service
-    monkeypatch.setattr(service, "_local_generate", lambda *a, **kw: None)
     monkeypatch.setattr(config, "gemini_api_key", "")
     monkeypatch.setattr(config, "groq_api_key", "")
     out = service.answer_question(_kb(tmp_path, HR_DOCS), "warehouse throughput in Q3")
@@ -310,15 +308,15 @@ def test_without_a_model_an_uncovered_question_still_says_so(tmp_path, monkeypat
 
 
 def test_privacy_mode_without_a_local_model_quotes_and_sends_nothing(tmp_path, monkeypatch):
+    from app.ai import gemini_client
     from app.rag import service
     monkeypatch.setattr(config, "llm_privacy_mode", True)
     monkeypatch.setattr(config, "gemini_api_key", "would-leak")
-    monkeypatch.setattr(service, "_local_generate", lambda *a, **kw: None)
 
     def leak(*a, **kw):
         raise AssertionError("a cloud provider was called in privacy mode")
-    monkeypatch.setattr(service, "_gemini_generate", leak)
-    monkeypatch.setattr(service, "_groq_generate", leak)
+    monkeypatch.setattr(gemini_client, "generate_text", leak)
+    monkeypatch.setattr(gemini_client, "embed", leak)
     kb = _kb(tmp_path, HR_DOCS)
     kb.owner = "local"
     out = service.answer_question(kb, "How many days of annual leave do staff get?")
@@ -329,7 +327,6 @@ def test_privacy_mode_without_a_local_model_quotes_and_sends_nothing(tmp_path, m
 
 def test_without_a_model_sentences_sharing_one_word_are_not_quoted(tmp_path, monkeypatch):
     from app.rag import service
-    monkeypatch.setattr(service, "_local_generate", lambda *a, **kw: None)
     monkeypatch.setattr(config, "gemini_api_key", "")
     monkeypatch.setattr(config, "groq_api_key", "")
     kb = _kb(tmp_path, ["Expense policy. Expense claims must be submitted within 30 days "

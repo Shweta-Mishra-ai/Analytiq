@@ -124,10 +124,12 @@ def _fresh_billing_state(tmp_path_factory):
 @pytest.fixture(autouse=True)
 def _nothing_remembered():
     """What one server remembers for a while (wrong admin keys by address,
-    the AI failures it has reported) starts empty in each test."""
+    the AI failures it has reported, the questions it did not charge for)
+    starts empty in each test."""
     from app.ai import replies
-    from app.services import auth
+    from app.services import auth, credits
     getattr(auth.admin_throttle, "_failures", {}).clear()
+    getattr(credits._without_answer, "_seen", {}).clear()
     replies._reported.clear()
     yield
 

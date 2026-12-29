@@ -15,6 +15,7 @@ import pandas as pd
 import pytest
 from PIL import Image
 
+from app.config import config
 from app.services import upload_guard as ug
 from app.services.upload_guard import UploadRejected, check
 
@@ -151,8 +152,8 @@ class _FakeClamd:
 
 def test_clamav_scans_and_rejects_when_configured(monkeypatch):
     fake = _FakeClamd()
-    monkeypatch.setenv("CLAMD_HOST", "127.0.0.1")
-    monkeypatch.setenv("CLAMD_PORT", str(fake.port))
+    monkeypatch.setattr(config, "clamd_host", "127.0.0.1")
+    monkeypatch.setattr(config, "clamd_port", fake.port)
     try:
         assert check("sales.csv", b"a,b\n1,2\n").scanned
         assert fake.received[-1] == b"a,b\n1,2\n"
@@ -167,14 +168,14 @@ def test_a_configured_scanner_that_is_down_fails_closed(monkeypatch):
     s.bind(("127.0.0.1", 0))
     port = s.getsockname()[1]
     s.close()                                   # nothing listens there now
-    monkeypatch.setenv("CLAMD_HOST", "127.0.0.1")
-    monkeypatch.setenv("CLAMD_PORT", str(port))
+    monkeypatch.setattr(config, "clamd_host", "127.0.0.1")
+    monkeypatch.setattr(config, "clamd_port", port)
     with pytest.raises(UploadRejected) as e:
         check("sales.csv", b"a,b\n1,2\n")
     assert e.value.status == 503
 
 
 def test_without_clamav_nothing_is_scanned(monkeypatch):
-    monkeypatch.delenv("CLAMD_HOST", raising=False)
-    monkeypatch.delenv("CLAMD_SOCKET", raising=False)
+    monkeypatch.setattr(config, "clamd_host", "")
+    monkeypatch.setattr(config, "clamd_socket", "")
     assert not check("sales.csv", b"a,b\n1,2\n").scanned

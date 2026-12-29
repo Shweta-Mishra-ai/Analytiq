@@ -17,6 +17,7 @@ import {
   Download,
 } from 'lucide-react'
 import ReactMarkdown from 'react-markdown'
+import remarkGfm from 'remark-gfm'
 import {
   apiBlob,
   apiDelete,
@@ -211,8 +212,9 @@ export default function RagPage() {
     try {
       const blob = await apiBlob(`/api/rag/kb/${active.kb_id}/report/pdf`, 'POST', {
         title: `${active.name} — Analysis Report`,
+        markdown: report, // the report on this page, not a new one
       })
-      downloadBlob(blob, 'rag_report.pdf')
+      downloadBlob(blob, `${active.name.replace(/[^\p{L}\p{M}\p{N}]+/gu, '_')}_report.pdf`)
     } catch (e) {
       fail(e)
     }
@@ -402,7 +404,7 @@ export default function RagPage() {
                   <div key={i} className="rounded-xl border border-edge bg-panel2 p-4">
                     <div className="text-xs font-semibold text-accent">{item.question}</div>
                     <div className="prose prose-sm prose-invert mt-2 max-w-none text-sm [&_blockquote]:my-2 [&_blockquote]:border-l-2 [&_blockquote]:border-accent/50 [&_blockquote]:pl-3 [&_blockquote]:text-ink/90 [&_p]:my-1">
-                      <ReactMarkdown>{item.answer}</ReactMarkdown>
+                      <ReactMarkdown remarkPlugins={[remarkGfm]}>{item.answer}</ReactMarkdown>
                     </div>
                     {item.grounded === false && (
                       <div className="mt-2 text-[11px] text-mute">
@@ -438,7 +440,7 @@ export default function RagPage() {
             {report && (
               <Panel title="Executive report">
                 <div className="prose prose-sm prose-invert max-w-none [&_h1]:text-lg [&_h2]:mt-4 [&_h2]:text-base">
-                  <ReactMarkdown>{report}</ReactMarkdown>
+                  <ReactMarkdown remarkPlugins={[remarkGfm]}>{report}</ReactMarkdown>
                 </div>
               </Panel>
             )}

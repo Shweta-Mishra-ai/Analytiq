@@ -23,6 +23,7 @@
     "react-markdown": "^10.1.0",
     "react-plotly.js": "^4.0.0",
     "react-router-dom": "^7.18.1",
+    "remark-gfm": "^4.0.1",
     "tailwindcss": "^4.3.3",
     "zustand": "^5.0.14"
   },
@@ -36,7 +37,7 @@
     "@types/react-dom": "^19.2.3",
     "@vitejs/plugin-react": "^6.0.3",
     "@vitest/coverage-v8": "^5.1.0",
-    "jsdom": "^26.1.0",
+    "jsdom": "^31.3.0",
     "oxlint": "^1.71.0",
     "typescript": "~6.0.2",
     "vite": "^8.1.1",

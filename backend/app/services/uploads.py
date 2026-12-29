@@ -15,10 +15,13 @@ from __future__ import annotations
 
 import io
 import logging
+from contextlib import contextmanager
 
 import pandas as pd
-from fastapi import HTTPException, UploadFile
+from fastapi import HTTPException, Request, UploadFile
 
+from app.ai import writer
+from app.ai.replies import NoModelAvailable
 from app.services.incoming import MB, too_large
 from app.services.text import file_name
 
@@ -105,13 +108,33 @@ def store_extracted(owner: str, name: str, size: int, df: pd.DataFrame, source: 
     """The same for a table an AI model read from a picture or a video."""
     from app.engines.data_validator import validate_dataframe
     from app.services.dataset_store import store
+    from app.services.table_extractor import ExtractionError
     validation = validate_dataframe(df)
     if not validation.is_valid:
-        raise HTTPException(422, "Extracted table is not usable: "
-                            + "; ".join(validation.errors))
+        raise ExtractionError("Extracted table is not usable: " + "; ".join(validation.errors))
     meta = store.create(
         owner, df, f"{name} (extracted)", size_mb=size / MB,
         warnings=[f"Values were transcribed from {source} by AI — "
                   "spot-check critical numbers against the original."]
         + warnings + (validation.warnings or []))
     return meta, df
+
+
+@contextmanager
+def read_by_ai(request: Request, owner: str):
+    """Around a picture or video that an AI model reads: it costs credits,
+    unless nothing came of it. A ValueError says the file is the problem.
+    Asked first whether there is such a model, or a client without credits
+    would be told to buy some for nothing."""
+    from app.services.auth import is_admin
+    from app.services.credits import charging
+    try:
+        writer.need_picture_reader()
+        with charging(owner, "ai_reading", is_admin(request)) as paid:
+            try:
+                yield
+            except ValueError:
+                paid.no_answer()
+                raise
+    except NoModelAvailable as e:
+        raise HTTPException(503, str(e))

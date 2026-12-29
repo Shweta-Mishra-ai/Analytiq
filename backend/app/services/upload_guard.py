@@ -38,11 +38,13 @@ import zipfile
 from dataclasses import dataclass
 from typing import Optional
 
+from app.config import config
+
 logger = logging.getLogger(__name__)
 
 # Zip-bomb limits. A 50 MB workbook legitimately expands to a few hundred MB
 # of XML; these leave room for that and stop the 42 KB -> 4 PB kind.
-MAX_UNZIPPED_BYTES = int(os.environ.get("MAX_UNZIPPED_MB", "1024")) * 1024 * 1024
+MAX_UNZIPPED_BYTES = config.max_unzipped_mb * 1024 * 1024
 MAX_ZIP_ENTRIES = 10_000
 MAX_RATIO = 200                     # uncompressed / compressed, per entry
 
@@ -217,20 +219,17 @@ def _check_video(data: bytes, ext: str) -> None:
 # ── ClamAV ────────────────────────────────────────────────
 
 def clamav_configured() -> bool:
-    return bool(os.environ.get("CLAMD_HOST") or os.environ.get("CLAMD_SOCKET"))
+    return bool(config.clamd_host or config.clamd_socket)
 
 
 def _connect() -> socket.socket:
-    path = os.environ.get("CLAMD_SOCKET")
-    if path:
+    if config.clamd_socket:
         s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        s.settimeout(float(os.environ.get("CLAMD_TIMEOUT", "60")))
-        s.connect(path)
+        s.settimeout(config.clamd_timeout_sec)
+        s.connect(config.clamd_socket)
         return s
-    host = os.environ["CLAMD_HOST"]
-    port = int(os.environ.get("CLAMD_PORT", "3310"))
-    return socket.create_connection((host, port),
-                                    timeout=float(os.environ.get("CLAMD_TIMEOUT", "60")))
+    return socket.create_connection((config.clamd_host, config.clamd_port),
+                                    timeout=config.clamd_timeout_sec)
 
 
 def clamd_scan(data: bytes) -> Optional[str]:

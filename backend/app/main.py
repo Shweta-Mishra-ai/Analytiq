@@ -31,6 +31,7 @@ from app.services.auth import AuthMiddleware, current_owner, is_admin
 from app.services.callers import address_key, caller_key, client_ip, network_of
 from app.services.dataset_store import DatasetGone
 from app.services.incoming import IncomingMiddleware, invalid_request
+from app.services.limits import window_limiter
 from app.services.user_store import user_store
 
 logger = logging.getLogger(__name__)
@@ -232,41 +233,9 @@ class SignupRequest(BaseModel):
     captcha: str = ""
 
 
-class _SignupLimiter:
-    """At most SIGNUPS_PER_HOUR new accounts from one address an hour. Each
-    account comes with free daily credits, so unlimited sign-ups were
-    unlimited free reports."""
-
-    def __init__(self, per_hour: int = 5):
-        self.per_hour = per_hour
-        self._seen: dict[str, list[float]] = {}
-        import threading
-        self._lock = threading.Lock()
-
-    def allow(self, key: str) -> bool:
-        now = time.time()
-        with self._lock:
-            recent = [t for t in self._seen.get(key, []) if now - t < 3600]
-            if len(self._seen) > 10_000:
-                self._seen = {k: v for k, v in self._seen.items()
-                              if v and now - v[-1] < 3600}
-            if len(recent) >= self.per_hour:
-                self._seen[key] = recent
-                return False
-            recent.append(now)
-            self._seen[key] = recent
-            return True
-
-
-def _make_signup_limiter():
-    from app.services import db
-    if db.enabled():
-        from app.services.limits import SharedWindowLimiter
-        return SharedWindowLimiter(per_window=5, window_sec=3600, prefix="signup:")
-    return _SignupLimiter()
-
-
-signup_limiter = _make_signup_limiter()
+# New accounts from one address an hour. Each comes with free daily credits,
+# so unlimited sign-ups were unlimited free reports.
+signup_limiter = window_limiter(5, 3600, "signup:")
 
 
 @app.post("/api/auth/signup")
@@ -567,13 +536,9 @@ if _mcp_mount is not None:
                         headers={"Content-Disposition": f'attachment; filename="{name}"'})
 
 
-def _chat_available() -> bool:
-    from app.api.chat import chat_available
-    return chat_available()
-
-
 @app.get("/api/health")
 async def health():
+    from app.ai import writer
     from app.ai.local_llm import status as _llm_status
     from app.services.status import sign_in_state
     return {
@@ -589,7 +554,7 @@ async def health():
         "max_file_mb": config.max_file_mb,
         "max_media_mb": config.max_media_mb,
         "data_ttl_days": config.data_ttl_days,
-        "chat_available": _chat_available(),
+        "chat_available": writer.available(),
         "signup_enabled": config.signup_enabled,
         "turnstile_site_key": config.turnstile_site_key if config.turnstile_secret else "",
         "email_enabled": bool(config.smtp_host),

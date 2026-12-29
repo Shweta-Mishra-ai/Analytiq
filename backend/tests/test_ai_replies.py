@@ -13,7 +13,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.ai import claude_client, gemini_client, llm_client, local_llm, replies
+from app.ai import claude_client, gemini_client, llm_client, local_llm, replies, writer
 from app.ai.replies import THINKING_ROOM, CutOff, provider_failed, whole_sentences, without_thinking
 from app.config import AppConfig, config
 from app.services import alerts
@@ -131,19 +131,19 @@ def groq(monkeypatch):
 
 
 def test_groq_is_asked_in_the_way_its_models_expect(groq):
-    ai = llm_client.LLMClient("k")
-    assert ai.chat_task("s", "u", "narrative", 350) == "Sales rose."
+    ai, question = llm_client.LLMClient("k"), [{"role": "user", "content": "hi"}]
+    assert ai.chat(question, "s", 350) == "Sales rose."
     asked = groq.asked[0]
     assert asked["model"] == config.llm_model and asked["timeout"]
     assert asked["max_completion_tokens"] > 350 + 500
     assert asked["reasoning_effort"] == "low" and asked["include_reasoning"] is False
     # Options a model does not know make the request fail.
     ai.model = "some/other-model"
-    ai.chat([{"role": "user", "content": "hi"}], "s")
+    ai.chat(question, "s")
     assert groq.asked[1]["max_completion_tokens"] == config.llm_max_tokens
     assert "reasoning_effort" not in groq.asked[1]
     groq.stop, groq.text = "length", CUT
-    assert ai.chat_task("s", "u", "narrative", 350) == "Sales rose 5%."
+    assert ai.chat(question, "s", 350) == "Sales rose 5%."
 
 
 class _Status(Exception):
@@ -224,8 +224,10 @@ def test_every_way_of_asking_reports_a_failure(told, groq, claude, gemini, monke
         messages=SimpleNamespace(create=lambda **k: (_ for _ in ()).throw(down)))))
     monkeypatch.setattr(gemini_client, "generate_text",
                         lambda *a, **k: (_ for _ in ()).throw(_Status(403)))
+    monkeypatch.setattr(config, "groq_api_key", "k")
     groq.error = _Status(404)
-    assert llm_client.LLMClient("k").chat_task("s", "u", "narrative", 100) is None
+    with pytest.raises(replies.NoModelAvailable):
+        writer.write("s", [{"role": "user", "content": "u"}], 100)
     assert sorted(a[1] for a in told) == ["Claude", "Gemini", "Groq"]
 
 
@@ -236,7 +238,6 @@ def test_a_question_nobody_answered_is_not_charged(client, monkeypatch, groq):
     monkeypatch.setattr(config, "app_admin_key", "ai-tests-admin-key")
     monkeypatch.setattr(config, "groq_api_key", "k")
     monkeypatch.setattr(config, "require_email_verification", False)
-    monkeypatch.setattr(llm_client, "_client", None, raising=False)
     open_account("asker", "correct-horse-7")
     h = {"Authorization": "Bearer " + issue_token("asker")}
     try:

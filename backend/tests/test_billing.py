@@ -19,6 +19,7 @@ import pytest
 from app.config import config
 from app.services import billing
 from app.services.credits import credit_store
+from app.services.limits import WindowLimiter
 from app.services.user_store import user_store
 
 PASSWORD = "plenty-long-pw-9"
@@ -31,9 +32,8 @@ def world(client, tmp_path, monkeypatch):
     monkeypatch.setattr(config, "app_admin_key", "billing-admin-key")
     monkeypatch.setattr(config, "free_daily_credits", 5)
     monkeypatch.setattr(config, "free_users", "")
-    monkeypatch.setattr(config, "credit_costs", "")
-    monkeypatch.setattr(config, "credit_packs", "")
-    monkeypatch.setattr(main, "signup_limiter", main._SignupLimiter())
+    monkeypatch.setattr(config, "credit_costs", {})
+    monkeypatch.setattr(main, "signup_limiter", WindowLimiter(5, 3600))
     from app.services.invoices import invoice_book
     credit_store.open(str(tmp_path / "billing"))
     billing.order_book.open(str(tmp_path / "billing"))

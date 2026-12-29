@@ -28,7 +28,7 @@ def _public_plans() -> dict:
         "costs": [{"action": k, "label": ACTIONS[k], "credits": v} for k, v in costs().items()],
         "free_daily": config.free_daily_credits,
         "providers": billing.providers(),
-        "stripe_currency": (config.stripe_currency or "usd").upper(),
+        "stripe_currency": config.stripe_currency.upper(),
         "signup_enabled": config.signup_enabled,
         "upi": ({"id": config.upi_id,
                  "payee": config.upi_payee_name or config.business_name or config.app_name,

@@ -24,7 +24,12 @@ THINKING_ROOM = 8192
 
 
 class NoModelAvailable(RuntimeError):
-    """No language model did what was asked. The message is for the client."""
+    """No language model did what was asked. The message is for the client;
+    `off`: none is set up, so asking again will not help."""
+
+    def __init__(self, message: str, off: bool = False):
+        super().__init__(message)
+        self.off = off
 
 
 class CutOff(RuntimeError):

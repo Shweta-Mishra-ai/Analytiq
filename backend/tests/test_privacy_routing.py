@@ -36,7 +36,8 @@ def test_chat_never_reaches_groq_in_privacy_mode(client, uploaded_dataset_id,
     monkeypatch.setattr(local_llm, "generate", lambda *a, **kw: None)
     r = client.post(f"/api/chat/{uploaded_dataset_id}", json={"message": "hi"})
     assert r.status_code == 503
-    assert "privacy mode" in r.json()["detail"] and "No data was sent" in r.json()["detail"]
+    detail = r.json()["detail"]
+    assert "only an AI model of its own" in detail and "No data was sent" in detail
 
 
 def test_chat_uses_the_local_model_in_privacy_mode(client, uploaded_dataset_id,
@@ -50,6 +51,8 @@ def test_chat_uses_the_local_model_in_privacy_mode(client, uploaded_dataset_id,
                 '"explanation": "Counts per department."}')
 
     monkeypatch.setattr(llm_client.LLMClient, "chat", _no_cloud)
+    monkeypatch.setattr(config, "local_llm_url", "http://127.0.0.1:9")
+    monkeypatch.setattr(config, "local_llm_model", "m")
     monkeypatch.setattr(local_llm, "generate", fake_local)
     r = client.post(f"/api/chat/{uploaded_dataset_id}", json={
         "message": "how many per department?",
@@ -100,29 +103,40 @@ def test_rag_embeds_locally_in_privacy_mode(privacy_on, monkeypatch):
     assert vecs.shape == (1, vector_store._LOCAL_DIM)
 
 
-def test_a_gemini_indexed_kb_says_why_it_cannot_answer_in_privacy_mode(
-        privacy_on, tmp_path):
-    # Returning no hits here told the user their documents did not cover
-    # the question, which was false.
+@pytest.fixture()
+def gemini_indexed(tmp_path):
     from app.rag.vector_store import KnowledgeBase
     kb = KnowledgeBase("k1", "kb", str(tmp_path / "k1.pkl"))
-    kb.chunks = [{"text": "revenue grew", "source": "a.txt", "locator": "file"}]
-    kb.vectors = np.ones((1, 768), dtype=np.float32)
+    kb.chunks = [{"text": "Revenue grew in the north", "source": "a.txt", "locator": "file"},
+                 {"text": "Leave requests go to the office", "source": "b.txt", "locator": "file"}]
+    kb.vectors = np.ones((2, 768), dtype=np.float32)
     kb.embedder = "gemini"
-    with pytest.raises(RuntimeError, match="LLM_PRIVACY_MODE"):
-        kb.search("revenue")
+    return kb
 
 
-def test_a_gemini_indexed_kb_without_gemini_does_not_claim_the_docs_lack_the_answer(
-        monkeypatch, tmp_path):
-    from app.rag.vector_store import KnowledgeBase
-    monkeypatch.setattr(config, "gemini_api_key", "")
-    kb = KnowledgeBase("k2", "kb", str(tmp_path / "k2.pkl"))
-    kb.chunks = [{"text": "revenue grew", "source": "a.txt", "locator": "file"}]
-    kb.vectors = np.ones((1, 768), dtype=np.float32)
-    kb.embedder = "gemini"
-    with pytest.raises(RuntimeError, match="indexed with Gemini"):
-        kb.search("revenue")
+def test_documents_indexed_by_gemini_are_searched_by_words_in_privacy_mode(
+        privacy_on, gemini_indexed, monkeypatch):
+    """Every question failed until a file was added; and an empty result
+    would have said the documents do not cover it."""
+    from app.ai import gemini_client
+    monkeypatch.setattr(gemini_client, "embed", _no_cloud)
+    assert [h["source"] for h in gemini_indexed.search("revenue by region")] == ["a.txt"]
+    assert gemini_indexed.search("warehouse throughput") == []
+
+
+def test_documents_can_be_searched_while_gemini_does_not_answer(gemini_indexed, monkeypatch):
+    from app.ai import gemini_client
+    monkeypatch.setattr(config, "llm_privacy_mode", False)
+    monkeypatch.setattr(config, "gemini_api_key", "k")
+    monkeypatch.setattr(gemini_client, "embed", lambda *a, **k: None)
+    assert [h["source"] for h in gemini_indexed.search("leave requests")] == ["b.txt"]
+
+
+def test_documents_indexed_by_another_gemini_model_can_be_searched(gemini_indexed, monkeypatch):
+    from app.rag import vector_store
+    monkeypatch.setattr(vector_store, "embed", lambda texts, task="": (
+        np.ones((len(texts), 3072), dtype=np.float32), "gemini"))
+    assert [h["source"] for h in gemini_indexed.search("leave requests")] == ["b.txt"]
 
 
 def test_concurrent_uploads_cannot_both_pass_the_size_limit(tmp_path, monkeypatch):

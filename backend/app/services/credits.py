@@ -30,12 +30,14 @@ import time
 from contextlib import contextmanager
 from datetime import datetime
 from typing import Optional
+from zoneinfo import ZoneInfo
 
 from fastapi import HTTPException
 from starlette.requests import Request
 
 from app.config import config
 from app.services import files
+from app.services.limits import window_limiter
 
 logger = logging.getLogger(__name__)
 
@@ -45,26 +47,19 @@ ACTIONS = {
     "health_report": "Data health PDF",
     "ml_train": "Model training",
     "chat": "AI chat answer",
-    "kb_report": "Knowledge-base report",
+    "kb_answer": "AI answer from your documents",
+    "kb_report": "AI report from your documents",
+    "ai_reading": "Photo or video read by AI",
 }
 
 
 def costs() -> dict[str, int]:
-    out = {"pdf_report": 2, "health_report": 2, "ml_train": 1, "chat": 1, "kb_report": 1}
-    try:
-        extra = json.loads(config.credit_costs) if config.credit_costs else {}
-        out.update({k: max(0, int(v)) for k, v in extra.items() if k in ACTIONS})
-    except (ValueError, TypeError, AttributeError):
-        logger.error("CREDIT_COSTS is not valid JSON; using the defaults")
-    return out
+    return {"pdf_report": 2, "health_report": 2, "ml_train": 1, "chat": 1, "kb_answer": 1,
+            "kb_report": 1, "ai_reading": 1, **config.credit_costs}
 
 
 def _today() -> str:
-    try:
-        from zoneinfo import ZoneInfo
-        return datetime.now(ZoneInfo(config.credits_timezone)).strftime("%Y-%m-%d")
-    except Exception:
-        return datetime.utcnow().strftime("%Y-%m-%d")
+    return datetime.now(ZoneInfo(config.credits_timezone)).strftime("%Y-%m-%d")
 
 
 class OutOfCredits(HTTPException):
@@ -549,15 +544,47 @@ def _make_store() -> CreditStore:
 credit_store = _make_store()
 
 
+# Questions an AI model could not answer are not charged for, this many a day
+# per account: each still costs the operator, and a script could go on asking
+# such questions for ever.
+FREE_WITHOUT_ANSWER = 10
+_without_answer = window_limiter(FREE_WITHOUT_ANSWER, 86400, "no-answer:")
+
+
+class Charge:
+    """Credits taken for one action before it is done."""
+
+    def __init__(self, username: str, action: str, is_admin: bool = False):
+        self._of = (username, action)
+        self._taken: Optional[dict] = credit_store.spend(username, action, is_admin)
+
+    def give_back(self) -> None:
+        """It was not done. At once, not when the request has ended: the page
+        asks for the new balance as soon as it has the answer."""
+        taken, self._taken = self._taken, None
+        if taken:
+            credit_store.refund(self._of[0], taken, self._of[1])
+
+    def no_answer(self) -> bool:
+        """An AI model was asked, and the client got nothing for it. True when
+        the credits were given back."""
+        taken = self._taken or {}
+        back = bool(taken.get("free") or taken.get("paid")) and _without_answer.allow(self._of[0])
+        if back:
+            self.give_back()
+        self._taken = None
+        return back
+
+
 @contextmanager
 def charging(username: str, action: str, is_admin: bool = False):
     """`with charging(owner, "pdf_report"):` around work that costs credits.
     The charge is taken before the work and given back if it raises."""
-    taken = credit_store.spend(username, action, is_admin)
+    paid = Charge(username, action, is_admin)
     try:
-        yield
+        yield paid
     except BaseException:
-        credit_store.refund(username, taken, action)
+        paid.give_back()
         raise
 
 
@@ -566,6 +593,6 @@ def charge(action: str):
     refund it if the route fails."""
     def dep(request: Request):
         from app.services.auth import current_owner, is_admin
-        with charging(current_owner(request), action, is_admin(request)):
-            yield
+        with charging(current_owner(request), action, is_admin(request)) as paid:
+            yield paid
     return dep

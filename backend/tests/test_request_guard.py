@@ -22,6 +22,7 @@ from app import main
 from app.config import config
 from app.services import auth, callers, emails, incoming, limits, links
 from app.services.credits import credit_store
+from app.services.limits import WindowLimiter
 from app.services.user_store import user_store
 
 KEY = "guard-tests-admin-key"
@@ -362,7 +363,7 @@ def test_new_made_up_tokens_do_not_lift_the_request_rate(client, account, monkey
 
 def test_new_made_up_tokens_do_not_lift_the_sign_up_limit(client, account, signed_up,
                                                           monkeypatch):
-    monkeypatch.setattr(main, "signup_limiter", main._SignupLimiter(per_hour=3))
+    monkeypatch.setattr(main, "signup_limiter", WindowLimiter(3, 3600))
     codes = []
     for i in range(5):
         name = f"many{uuid.uuid4().hex[:8]}"
@@ -383,7 +384,7 @@ def mail(monkeypatch):
     monkeypatch.setattr(config, "public_url", "")
     for name in ("RENDER_EXTERNAL_URL", "RAILWAY_PUBLIC_DOMAIN"):
         monkeypatch.delenv(name, raising=False)
-    monkeypatch.setattr(main, "signup_limiter", main._SignupLimiter(per_hour=50))
+    monkeypatch.setattr(main, "signup_limiter", WindowLimiter(50, 3600))
     return box
 
 

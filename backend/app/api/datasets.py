@@ -9,7 +9,7 @@ import logging
 import os
 from typing import Dict
 
-from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
+from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile
 
 from pydantic import BaseModel
 
@@ -22,8 +22,8 @@ from app.services.auth import current_owner
 from app.services.dataset_store import store
 from app.services.limits import check_storage, heavy_job, media_job
 from app.services.serialize import df_records, to_jsonable
-from app.services.uploads import (FileShim, Received, guard_upload, received, store_extracted,
-                                  store_table)
+from app.services.uploads import (FileShim, Received, guard_upload, read_by_ai, received,
+                                  store_extracted, store_table)
 
 logger = logging.getLogger(__name__)
 
@@ -47,29 +47,29 @@ def _created(meta, df) -> dict:
     return {"meta": _with_expiry(meta), "preview": df_records(df, 100)}
 
 
-def _extract(owner: str, incoming: Received, read_table, source: str) -> dict:
+def _extract(request: Request, owner: str, incoming: Received, read_table, source: str) -> dict:
     """A table read from a picture or a video by an AI model, stored as a
     dataset like any other. `read_table(name, data)` does the reading."""
-    from app.ai.replies import NoModelAvailable
     from app.services.table_extractor import ExtractionError
     check_storage(owner, incoming.size)
     with media_job("file", owner):
         data = incoming.read()
         guard_upload(incoming.name, data)
         try:
-            df, notes = read_table(incoming.name, data)
-        except NoModelAvailable as e:
-            raise HTTPException(503, str(e))
+            with read_by_ai(request, owner):
+                df, notes = read_table(incoming.name, data)
+                return _created(*store_extracted(owner, incoming.name, incoming.size, df, source,
+                                                 notes))
         except ExtractionError as e:
             raise HTTPException(422, str(e))
-        return _created(*store_extracted(owner, incoming.name, incoming.size, df, source, notes))
 
 
 @router.post("/extract-from-image")
-def extract_from_image(file: UploadFile = File(...), owner: str = Depends(current_owner)):
+def extract_from_image(request: Request, file: UploadFile = File(...),
+                       owner: str = Depends(current_owner)):
     """Photo/screenshot of a table → real dataset (full pipeline works)."""
     from app.services.table_extractor import extract_table_from_image
-    return _extract(owner, received(file, "image.png", config.max_media_mb),
+    return _extract(request, owner, received(file, "image.png", config.max_media_mb),
                     extract_table_from_image, "an image")
 
 
@@ -77,7 +77,8 @@ _VIDEO_EXTS = {".mp4", ".mov", ".webm", ".avi", ".mkv"}
 
 
 @router.post("/extract-from-video")
-def extract_from_video(file: UploadFile = File(...), owner: str = Depends(current_owner)):
+def extract_from_video(request: Request, file: UploadFile = File(...),
+                       owner: str = Depends(current_owner)):
     """Video showing a table/spreadsheet/dashboard → real dataset.
     Slower than image extraction (each distinct view is read by itself),
     so this route can take up to a few minutes for longer clips."""
@@ -87,7 +88,7 @@ def extract_from_video(file: UploadFile = File(...), owner: str = Depends(curren
     if ext not in _VIDEO_EXTS:
         raise HTTPException(422, f"Unsupported video type '{ext}'. "
                              f"Use one of: {', '.join(sorted(_VIDEO_EXTS))}")
-    return _extract(owner, incoming,
+    return _extract(request, owner, incoming,
                     lambda name, data: extract_table_from_video(name, data, ext), "a video")
 
 

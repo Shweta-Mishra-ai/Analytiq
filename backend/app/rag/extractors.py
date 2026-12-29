@@ -15,6 +15,7 @@ import logging
 import os
 from typing import List, Optional
 
+from app.ai import writer
 from app.ai.replies import NoModelAvailable, provider_failed
 from app.config import config
 from app.services.text import decode, usable
@@ -171,15 +172,8 @@ _NOT_NOW = ("The AI model that reads {what}s did not answer. Please try again in
             "If it keeps happening, the {what} may be damaged or of a kind it cannot read.")
 
 
-def _require_gemini() -> None:
-    if not config.gemini_api_key:
-        logger.info("a picture or video was refused: GEMINI_API_KEY is not set")
-        raise NoModelAvailable("Reading pictures and videos is not switched on for this "
-                               "workspace.")
-
-
 def _image(name: str, data: bytes) -> List[dict]:
-    _require_gemini()
+    writer.need_picture_reader()
     from app.ai import gemini_client
     picture = gemini_client.photo(data)
     try:
@@ -197,7 +191,7 @@ def _image(name: str, data: bytes) -> List[dict]:
 def _video(name: str, data: bytes, ext: str) -> List[dict]:
     """Native video understanding via the Gemini File API
     (covers visuals, on-screen text and audio narration)."""
-    _require_gemini()
+    writer.need_picture_reader()
     from app.ai import gemini_client
     import tempfile
     with tempfile.NamedTemporaryFile(suffix=ext, delete=False) as tmp:

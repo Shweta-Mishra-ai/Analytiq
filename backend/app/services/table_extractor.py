@@ -18,8 +18,8 @@ import time
 
 import pandas as pd
 
+from app.ai import writer
 from app.ai.replies import CutOff, NoModelAvailable, provider_failed
-from app.config import config
 from app.services.dtypes import is_text_dtype
 from app.services.text import cleaned
 from app.services.wording import agree, count
@@ -74,7 +74,7 @@ Completeness — this matters as much as the values:
 
 
 
-class ExtractionError(Exception):
+class ExtractionError(ValueError):
     pass
 
 
@@ -104,19 +104,12 @@ def _parse_extraction_json(raw: str) -> dict:
         "The model returned an unreadable response — try a clearer image/video")
 
 
-def _require_model() -> None:
-    if not config.gemini_api_key:
-        logger.info("a table in a picture or video was refused: GEMINI_API_KEY is not set")
-        raise NoModelAvailable("Reading tables from pictures and videos is not switched on for "
-                               "this workspace.")
-
-
 def extract_table_from_image(filename: str, data: bytes,
                              timeout_sec: float = _IMAGE_SEC) -> tuple[pd.DataFrame, list[str]]:
     """Image bytes → (DataFrame, extraction_warnings). Raises
     ExtractionError when this picture is the problem and NoModelAvailable
     when the model is, both in words for the person who uploaded it."""
-    _require_model()
+    writer.need_picture_reader()
     from app.ai import gemini_client
 
     try:
@@ -152,7 +145,7 @@ def extract_table_from_video(filename: str, data: bytes, ext: str) -> tuple[pd.D
     better than a single video-understanding pass would.
 
     Raises as extract_table_from_image does."""
-    _require_model()
+    writer.need_picture_reader()
     from app.services.video_frames import (FrameExtractionError,
                                            extract_table_frames_with_budget)
 

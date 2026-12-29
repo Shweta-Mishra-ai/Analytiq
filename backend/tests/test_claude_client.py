@@ -92,21 +92,6 @@ def test_privacy_mode_refuses_claude(fake, monkeypatch):
     assert fake.calls == []
 
 
-def test_report_narratives_try_claude_first(fake, monkeypatch):
-    from app.ai.llm_client import LLMClient
-    client = LLMClient(api_key="")
-    monkeypatch.setattr(client, "_groq_report", lambda *a: pytest.fail("Groq called"))
-    assert client.chat_task("sys", "user", task="narrative") == "Revenue rose 5%."
-
-
-def test_narratives_fall_through_when_claude_fails(fake, monkeypatch):
-    from app.ai.llm_client import LLMClient
-    fake.error = _status_error(anthropic.InternalServerError, 500)
-    client = LLMClient(api_key="")
-    monkeypatch.setattr(client, "_groq_report", lambda *a: "from groq")
-    assert client.chat_task("sys", "user", task="narrative") == "from groq"
-
-
 def test_chat_route_answers_with_claude(fake, client, uploaded_dataset_id, monkeypatch):
     monkeypatch.setattr(config, "groq_api_key", "")
     r = client.post(f"/api/chat/{uploaded_dataset_id}",

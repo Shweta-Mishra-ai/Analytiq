@@ -8,19 +8,22 @@ import logging
 
 import io
 import time
+from contextlib import nullcontext
 
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
+from app.ai import writer
 from app.config import config
+from app.engines.markdown_pdf import markdown_pdf
 from app.rag import service
 from app.rag.vector_store import rag_store
-from app.services.credits import charge
-from app.services.auth import current_owner
+from app.services.credits import charging
+from app.services.auth import current_owner, is_admin
 from app.services.limits import check_storage, media_job
 from app.services.serialize import to_jsonable
-from app.services.uploads import guard_upload, received
+from app.services.uploads import guard_upload, read_by_ai, received
 
 logger = logging.getLogger(__name__)
 
@@ -37,8 +40,15 @@ class QueryRequest(BaseModel):
 
 
 class ReportRequest(BaseModel):
-    title: str = "Knowledge Base Report"
-    focus: str = ""
+    title: str = Field("Knowledge Base Report", min_length=1, max_length=300)
+    focus: str = Field("", max_length=500)
+
+
+class ReportPdfRequest(ReportRequest):
+    # The report as it stands on the page. The PDF used to be written anew by
+    # the model: another text than the one just read, and paid for again.
+    # Without it, a report is written first.
+    markdown: str = Field("", max_length=100_000)
 
 
 def _kb_or_404(owner: str, kb_id: str):
@@ -80,21 +90,22 @@ def delete_kb(kb_id: str, owner: str = Depends(current_owner)):
 
 
 @router.post("/kb/{kb_id}/files")
-def upload_file(kb_id: str, file: UploadFile = File(...), owner: str = Depends(current_owner)):
+def upload_file(kb_id: str, request: Request, file: UploadFile = File(...),
+                owner: str = Depends(current_owner)):
     incoming = received(file, f"upload-{int(time.time())}", config.max_media_mb)
     kb = _kb_or_404(owner, kb_id)
     check_storage(owner, incoming.size, dataset=False)
     with media_job("file", owner):
         data = incoming.read()
         guard_upload(incoming.name, data)
+        media = service.file_kind(incoming.name) in ("image", "video")
         try:
-            return to_jsonable(service.ingest_file(kb, incoming.name, data))
+            with read_by_ai(request, owner) if media else nullcontext():
+                return to_jsonable(service.ingest_file(kb, incoming.name, data))
         except service.KbLimitError as e:
             raise HTTPException(413, str(e))
         except ValueError as e:
             raise HTTPException(422, str(e))
-        except service.NoModelAvailable as e:
-            raise HTTPException(503, str(e))
 
 
 @router.delete("/kb/{kb_id}/files")
@@ -107,38 +118,40 @@ def remove_file(kb_id: str, name: str, owner: str = Depends(current_owner)):
     return {"removed": name, "chunks": len(kb.chunks), "files": to_jsonable(kb.files)}
 
 
+def _charged(request: Request, owner: str, action: str, work):
+    """`work()`'s result, paid for when an AI model wrote it. Passages quoted
+    from the client's documents cost nobody anything."""
+    if not writer.available():
+        return work()
+    with charging(owner, action, is_admin(request)) as paid:
+        out = work()
+        if not out["written"]:
+            paid.give_back()
+        return out
+
+
 @router.post("/kb/{kb_id}/query")
-def query(kb_id: str, req: QueryRequest, owner: str = Depends(current_owner)):
+def query(kb_id: str, req: QueryRequest, request: Request, owner: str = Depends(current_owner)):
     kb = _kb_or_404(owner, kb_id)
-    try:
-        return to_jsonable(service.answer_question(kb, req.question, req.k))
-    except RuntimeError as e:
-        raise HTTPException(503, str(e))
+    return to_jsonable(_charged(request, owner, "kb_answer",
+                                lambda: service.answer_question(kb, req.question, req.k)))
 
 
 @router.post("/kb/{kb_id}/report")
-def report(kb_id: str, req: ReportRequest, owner: str = Depends(current_owner),
-           _charged: None = Depends(charge("kb_report"))):
+def report(kb_id: str, req: ReportRequest, request: Request,
+           owner: str = Depends(current_owner)):
     kb = _kb_or_404(owner, kb_id)
     try:
-        return to_jsonable(service.generate_report(kb, req.title, req.focus))
+        return to_jsonable(_charged(request, owner, "kb_report",
+                                    lambda: service.generate_report(kb, req.title, req.focus)))
     except ValueError as e:
         raise HTTPException(422, str(e))
-    except RuntimeError as e:
-        raise HTTPException(503, str(e))
 
 
 @router.post("/kb/{kb_id}/report/pdf")
-def report_as_pdf(kb_id: str, req: ReportRequest, owner: str = Depends(current_owner),
-                  _charged: None = Depends(charge("kb_report"))):
-    kb = _kb_or_404(owner, kb_id)
-    try:
-        result = service.generate_report(kb, req.title, req.focus)
-    except ValueError as e:
-        raise HTTPException(422, str(e))
-    except RuntimeError as e:
-        raise HTTPException(503, str(e))
-    pdf = service.report_pdf(result["markdown"], req.title)
+def report_as_pdf(kb_id: str, req: ReportPdfRequest, request: Request,
+                  owner: str = Depends(current_owner)):
+    markdown = req.markdown.strip() or report(kb_id, req, request, owner)["markdown"]
     return StreamingResponse(
-        io.BytesIO(pdf), media_type="application/pdf",
-        headers={"Content-Disposition": "attachment; filename=rag_report.pdf"})
+        io.BytesIO(markdown_pdf(markdown, req.title)), media_type="application/pdf",
+        headers={"Content-Disposition": "attachment; filename=document_report.pdf"})

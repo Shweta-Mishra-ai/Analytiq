@@ -71,14 +71,18 @@ def test_rag_refuses_to_reach_a_cloud_provider_in_privacy_mode(
         privacy_on, monkeypatch):
     """A knowledge base holds the client's contracts and policies — the
     most sensitive thing in the app. It must never silently fall back."""
+    from app.ai import claude_client, gemini_client, llm_client
     from app.rag import service
 
     def _boom(*a, **kw):
         raise AssertionError("a cloud provider was called in privacy mode")
 
-    monkeypatch.setattr(service, "_gemini_generate", _boom)
-    monkeypatch.setattr(service, "_groq_generate", _boom)
-    monkeypatch.setattr(service, "_local_generate", lambda *a, **kw: None)
+    for key in ("anthropic_api_key", "gemini_api_key", "groq_api_key"):
+        monkeypatch.setattr(config, key, "would-leak")
+    monkeypatch.setattr(claude_client, "chat", _boom)
+    monkeypatch.setattr(gemini_client, "generate_text", _boom)
+    monkeypatch.setattr(llm_client, "get_client", _boom)
+    monkeypatch.setattr(local_llm, "generate", lambda *a, **kw: None)
 
     with pytest.raises(RuntimeError) as e:
         service._generate("sys", "user")
@@ -87,8 +91,9 @@ def test_rag_refuses_to_reach_a_cloud_provider_in_privacy_mode(
 
 def test_rag_uses_the_local_model_in_privacy_mode(privacy_on, monkeypatch):
     from app.rag import service
-    monkeypatch.setattr(service, "_local_generate",
-                        lambda *a, **kw: "A local answer [1].")
+    monkeypatch.setattr(config, "local_llm_url", "http://127.0.0.1:9")
+    monkeypatch.setattr(config, "local_llm_model", "m")
+    monkeypatch.setattr(local_llm, "generate", lambda *a, **kw: "A local answer [1].")
     assert service._generate("sys", "user") == "A local answer [1]."
 
 

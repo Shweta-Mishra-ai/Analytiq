@@ -156,7 +156,7 @@ class DatasetStore:
     # working frame is kept now; the original is read from disk on the rare
     # request for it (reset). The most recent frame always stays, even when
     # it alone exceeds the budget.
-    _MEM_BUDGET = int(os.environ.get("DATASET_MEM_MB", "768")) * 1024 * 1024
+    _MEM_BUDGET = config.dataset_mem_mb * 1024 * 1024
 
     # How often a read that keeps meeting a concurrent change is retried.
     _RETRIES = 6

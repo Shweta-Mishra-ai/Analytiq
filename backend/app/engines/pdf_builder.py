@@ -125,15 +125,18 @@ def _styles(T: dict) -> dict:
 # ══════════════════════════════════════════════════════════
 
 class _ReportCanvas(CV.Canvas):
-    """Draws premium header + footer on every content page."""
+    """Draws the header and footer on every content page. The first page of a
+    report without a cover opens with the title, so it has no header."""
 
-    def __init__(self, fn, T, report_title="", client_name="", report_date="", **kw):
+    def __init__(self, fn, T, report_title="", client_name="", report_date="",
+                 opens_with_title=False, **kw):
         super().__init__(fn, **kw)
         self._sp          = []
         self.T            = T
         self.report_title = report_title[:60]
         self.client_name  = client_name
         self.report_date  = report_date
+        self.opens_with_title = opens_with_title
 
     def showPage(self):
         self._sp.append(dict(self.__dict__))
@@ -153,16 +156,19 @@ class _ReportCanvas(CV.Canvas):
         T = self.T
         self.setStrokeColor(_c(T["border"]))
         self.setLineWidth(0.6)
-        self.line(18*mm, H - 16*mm, W - 18*mm, H - 16*mm)
-        self.setFillColor(_c(T["primary"]))
-        draw_mixed(self, 18*mm, H - 13*mm, self.report_title, FONT_BOLD, 8)
+        if self._pageNumber > 1 or not self.opens_with_title:
+            self.line(18*mm, H - 16*mm, W - 18*mm, H - 16*mm)
+            self.setFillColor(_c(T["primary"]))
+            draw_mixed(self, 18*mm, H - 13*mm, self.report_title, FONT_BOLD, 8)
+            self.setFillColor(_c(T["text_muted"]))
+            draw_mixed(self, W - 18*mm, H - 13*mm,
+                       " · ".join(x for x in (self.client_name, self.report_date) if x),
+                       FONT_REG, 7.5, align="right")
         self.setFillColor(_c(T["text_muted"]))
-        draw_mixed(self, W - 18*mm, H - 13*mm,
-                   "{} · {}".format(self.client_name, self.report_date), FONT_REG, 7.5,
-                   align="right")
         self.line(18*mm, 13*mm, W - 18*mm, 13*mm)
-        draw_mixed(self, 18*mm, 9*mm, tr("Confidential · Prepared for {client}",
-                                         client=self.client_name), FONT_REG, 7.5)
+        draw_mixed(self, 18*mm, 9*mm,
+                   tr("Confidential · Prepared for {client}", client=self.client_name)
+                   if self.client_name else tr("Confidential"), FONT_REG, 7.5)
         draw_mixed(self, W - 18*mm, 9*mm,
                    tr("Page {page} of {pages}", page=self._pageNumber, pages=tot),
                    FONT_REG, 7.5, align="right")
@@ -338,7 +344,9 @@ def _narrative_box(story: list, s: dict, T: dict, text: str):
 
 
 import re as _re  # noqa: E402
-_FIGURE_RE = _re.compile(r"^[-+−]?[\d.,]+\s?(%|[KMB]|x|pp)?$|^—$")
+# "1,204", "-3%", "₹4.2M", "Rs 1.3 मिलियन", "14 days"; not a date or a range.
+_FIGURE_RE = _re.compile(
+    r"^[-+−]?(?:[₹$€£¥]|Rs\.?)?\s?[-+−]?\d[\d.,]*\s?(?:[^\s\d/:–-]{1,10})?$|^—$")
 
 
 class _Markup(str):

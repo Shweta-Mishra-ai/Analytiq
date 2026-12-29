@@ -34,7 +34,7 @@ def credits(engines, monkeypatch):
     from app.services.credits import SqlCreditStore
     monkeypatch.setattr(config, "free_daily_credits", 0)
     monkeypatch.setattr(config, "free_users", "")
-    monkeypatch.setattr(config, "credit_costs", "")
+    monkeypatch.setattr(config, "credit_costs", {})
     return [SqlCreditStore(e) for e in engines]
 
 
@@ -168,7 +168,6 @@ def test_the_invoice_year_changes_at_midnight_in_india():
 def upi(engines, credits, monkeypatch):
     from app.services import billing
     monkeypatch.setattr(config, "upi_id", "shop@upi")
-    monkeypatch.setattr(config, "credit_packs", "")
     monkeypatch.setattr(billing, "_tell_operator", lambda *a: None)
     monkeypatch.setattr(billing, "_buyer_is_here", lambda *a: True)
     monkeypatch.setattr(billing, "_invoice", lambda *a: True)

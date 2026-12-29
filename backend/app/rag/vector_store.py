@@ -229,6 +229,12 @@ class _Version:
                                  "chunks": len(chunks), "added_at": time.time()}])
 
     @functools.cached_property
+    def by_words(self) -> np.ndarray:
+        """The passages indexed on this server, for a search that cannot use
+        the vectors Gemini made."""
+        return _local_embed([c["text"] for c in self.chunks])
+
+    @functools.cached_property
     def memory_bytes(self) -> int:
         return ((self.vectors.nbytes if self.vectors is not None else 0)
                 + sum(len(c.get("text", "")) + 400 for c in self.chunks))
@@ -448,30 +454,23 @@ class KnowledgeBase:
         v = self._v                       # one version for the whole search
         if v.vectors is None or not len(v.chunks):
             return []
-        if v.embedder == "gemini":
-            qv, backend = embed([query], "retrieval_query")
-            if backend != "gemini":
-                # The question cannot be embedded in the space the documents
-                # were indexed in. Returning no hits here reported "your
-                # documents do not cover this" for every question, which is
-                # false — say what actually happened.
-                from app.ai.local_llm import privacy_mode
-                raise RuntimeError(
-                    "This knowledge base was indexed with Gemini embeddings, "
-                    "and Gemini cannot be used now ("
-                    + ("LLM_PRIVACY_MODE is on" if privacy_mode()
-                       else "the key is missing or the call failed")
-                    + "). Adding any file re-indexes the whole knowledge base "
-                    "with the embedder available now; or restore Gemini access.")
+        mat, embedder = v.vectors, v.embedder
+        if embedder == "gemini":
+            qv, embedder = embed([query], "retrieval_query")
+            if embedder != "gemini" or qv.shape[1] != mat.shape[1]:
+                # Gemini did not answer, may not be asked any more (privacy
+                # mode) or is another model now, and only its own vectors
+                # compare with the stored ones. Every question used to fail
+                # until it was back; the words are here.
+                embedder, mat, qv = "local", v.by_words, _local_embed([query])
         else:
             qv = _local_embed([query])
         qv = qv[0]
-        mat = v.vectors
         sims = (mat @ qv) / (
             (np.linalg.norm(mat, axis=1) * np.linalg.norm(qv)) + 1e-9)
         idx = np.argsort(-sims)[:k]
         hits = [{**v.chunks[i], "score": float(sims[i])} for i in idx]
-        if v.embedder != "gemini":
+        if embedder != "gemini":
             # The hashing embedder puts words in 384 buckets, so unrelated
             # words collide; one collision against a short passage scores
             # ~0.14, above the floor — "what is our churn rate" was answered
@@ -479,7 +478,7 @@ class KnowledgeBase:
             # hit must share an actual word with the question.
             q_words = set(_tokens(query))
             hits = [h for h in hits if q_words & set(_tokens(h["text"]))]
-        return _filter_by_relevance(hits, v.embedder)
+        return _filter_by_relevance(hits, embedder)
 
 
 def _write_file(path: str, write) -> None:
@@ -498,7 +497,7 @@ class RagStore:
     dropped first. They used to stay forever, and the cleanup sweep opened
     every client's, so a server held all of them until it was restarted."""
 
-    _MEM_BUDGET = int(os.environ.get("RAG_MEM_MB", "256")) * 1024 * 1024
+    _MEM_BUDGET = config.rag_mem_mb * 1024 * 1024
 
     def __init__(self, base_dir: Optional[str] = None):
         self.base_dir = base_dir or os.path.join(config.data_dir, "rag")
