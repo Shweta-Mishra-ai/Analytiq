@@ -39,6 +39,7 @@ from typing import Optional
 from app.ai.capabilities import Capability as C
 from app.ai.capabilities import TEXT_ONLY, names, parse
 from app.config import config
+from app.services import kept
 
 logger = logging.getLogger(__name__)
 
@@ -212,12 +213,12 @@ class ModelCatalogue:
 
     # ── persistence ──────────────────────────────────────
     def _load(self) -> dict[str, ModelSpec]:
-        if not os.path.exists(self.path):
-            return {}
         try:
-            with open(self.path, "r", encoding="utf-8") as f:
-                raw = json.load(f)
-        except (OSError, json.JSONDecodeError):
+            held = kept.read(self.path)
+            if held is None:
+                return {}
+            raw = json.loads(held.decode("utf-8"))
+        except (OSError, ValueError, kept.StoreUnavailable):
             # Unlike the account file, an unreadable catalogue is not
             # dangerous — it falls back to the seed, which is a working
             # configuration. Log it and carry on rather than refusing
@@ -254,11 +255,8 @@ class ModelCatalogue:
             "declared": spec.declared,
             "verified": spec.verified,
         } for spec in self._custom.values()}
-        os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
-        tmp = self.path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(payload, f, indent=2, sort_keys=True)
-        os.replace(tmp, self.path)
+        kept.write(self.path, json.dumps(payload, indent=2,
+                                         sort_keys=True).encode("utf-8"))
 
     # ── reading ──────────────────────────────────────────
     def all(self) -> list[ModelSpec]:

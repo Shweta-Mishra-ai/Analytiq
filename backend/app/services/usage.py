@@ -29,6 +29,7 @@ from datetime import datetime, timezone
 from typing import Dict, Optional, Tuple
 
 from app.config import config
+from app.services import kept
 
 logger = logging.getLogger(__name__)
 
@@ -65,11 +66,9 @@ class UsageStore:
     # ── persistence ───────────────────────────────────────
 
     def _load(self) -> Dict:
-        if not os.path.exists(self.path):
-            return {}
         try:
-            with open(self.path, "r", encoding="utf-8") as f:
-                return json.load(f) or {}
+            held = kept.read(self.path)
+            return json.loads(held.decode("utf-8")) or {} if held else {}
         except Exception:
             # Unlike the account file, losing this one is survivable: it
             # means an account's month resets, which is generous rather
@@ -81,11 +80,7 @@ class UsageStore:
 
     def _save(self) -> None:
         try:
-            os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
-            tmp = self.path + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(self._data, f)
-            os.replace(tmp, self.path)
+            kept.later(self.path, json.dumps(self._data).encode("utf-8"))
         except Exception:
             logger.warning("could not write usage to %s", self.path,
                            exc_info=True)

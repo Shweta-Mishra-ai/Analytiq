@@ -35,6 +35,7 @@ import time
 from typing import Optional
 
 from app.config import config
+from app.services import kept
 
 logger = logging.getLogger(__name__)
 
@@ -54,12 +55,12 @@ class SettingsStore:
         self._state: dict = self._load()
 
     def _load(self) -> dict:
-        if not os.path.exists(self.path):
-            return {"version": SCHEMA_VERSION, "routing": {}}
         try:
-            with open(self.path, "r", encoding="utf-8") as f:
-                raw = json.load(f)
-        except (OSError, json.JSONDecodeError):
+            held = kept.read(self.path)
+            if held is None:
+                return {"version": SCHEMA_VERSION, "routing": {}}
+            raw = json.loads(held.decode("utf-8"))
+        except (OSError, ValueError, kept.StoreUnavailable):
             # The environment defaults are a working configuration, so a
             # corrupt override file costs the overrides and nothing else.
             # Refusing to start over a file the operator can delete would
@@ -74,11 +75,8 @@ class SettingsStore:
                 "updated_by": raw.get("updated_by", "")}
 
     def _save(self) -> None:
-        os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
-        tmp = self.path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(self._state, f, indent=2, sort_keys=True)
-        os.replace(tmp, self.path)
+        kept.write(self.path, json.dumps(self._state, indent=2,
+                                         sort_keys=True).encode("utf-8"))
 
     # ── reading ──────────────────────────────────────────
     def routing(self) -> dict[str, str]:

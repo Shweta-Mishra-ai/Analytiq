@@ -21,6 +21,7 @@ from fastapi import APIRouter
 from pydantic import BaseModel
 
 from app.config import config
+from app.services import kept
 from app.services.account_data import has_data, remove_account, storable
 from app.services.cleanup import sweep_expired
 from app.services.user_store import user_store
@@ -67,14 +68,20 @@ async def storage_status():
     from app.services.dataset_store import store as datasets
 
     blobs = artifacts.blobs
-    reports_durable = bool(getattr(blobs, "durable", False))
-    data_durable = datasets.blobs is not None
+    on_volume = kept.own_disk()
+    reports_durable = blobs.durable or on_volume
+    data_durable = datasets.blobs is not None or on_volume
 
-    if data_durable:
+    if datasets.blobs is not None:
         data_detail = (
             "Uploads are written to object storage as well as this "
             "container's disk, so a restart, a redeploy or a second "
             "instance can still serve them.")
+    elif on_volume:
+        data_detail = (
+            "Uploads are on the volume mounted at {}. They survive a "
+            "redeploy; run a single instance, and back that volume up."
+            .format(config.data_dir))
     else:
         data_detail = (
             "Uploads live only on this container's disk. They survive a "
@@ -83,16 +90,40 @@ async def storage_status():
             "request and not the next. Set S3_BUCKET, or mount a "
             "persistent volume and run a single instance.")
 
+    state = kept.bucket()
+    if state is not None:
+        accounts_detail = (
+            "Accounts, plans, schedules, knowledge bases and the key that "
+            "signs sessions are kept in object storage and survive a "
+            "redeploy.")
+    elif on_volume:
+        accounts_detail = (
+            "Accounts, plans, schedules and knowledge bases are on the "
+            "volume mounted at {}. They survive a redeploy; back that "
+            "volume up.".format(config.data_dir))
+    else:
+        accounts_detail = (
+            "Accounts, plans, schedules and knowledge bases are only on this "
+            "container's own disk. The next deploy removes every one of "
+            "them, paying customers included. Set S3_BUCKET, or mount a "
+            "volume at {}, before anybody signs up.".format(config.data_dir))
+
     return {
+        "accounts": state.describe() if state is not None
+        else "local directory {}".format(config.data_dir),
+        "accounts_durable": kept.durable(),
+        "accounts_detail": accounts_detail,
         "artifacts": blobs.describe(),
         "durable": reports_durable,
         "detail": (
             "Reports are kept in object storage and survive a restart."
-            if reports_durable else
+            if blobs.durable else
+            "Reports are on the volume mounted at {} and survive a "
+            "redeploy.".format(config.data_dir) if on_volume else
             "Reports are on this container's disk. They survive a request "
             "but not a deploy — set S3_BUCKET to keep them."
         ),
-        "datasets": (datasets.blobs.describe() if data_durable
+        "datasets": (datasets.blobs.describe() if datasets.blobs is not None
                      else "local directory {}".format(datasets.base_dir)),
         "datasets_durable": data_durable,
         "datasets_detail": data_detail,

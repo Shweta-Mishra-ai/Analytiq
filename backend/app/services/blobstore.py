@@ -37,6 +37,15 @@ from app.config import config
 logger = logging.getLogger(__name__)
 
 
+class StoreUnavailable(RuntimeError):
+    """The storage could not be asked, so what it holds is not known.
+
+    Its own kind of answer, because "it is not there" is the wrong one:
+    an account that cannot be read is not an account that does not exist,
+    and a report whose record cannot be read is not rubbish to sweep up.
+    """
+
+
 class BlobStore:
     """Bytes, addressed by a '/'-separated key."""
 
@@ -44,6 +53,25 @@ class BlobStore:
         raise NotImplementedError
 
     def get(self, key: str) -> Optional[bytes]:
+        raise NotImplementedError
+
+    def read(self, key: str) -> Optional[bytes]:
+        """Like get(), but None only ever means that nothing is there.
+        Raises StoreUnavailable when that could not be found out."""
+        raise NotImplementedError
+
+    def version(self, key: str) -> str:
+        """Something that changes when the bytes do. "" when nothing is
+        there; raises StoreUnavailable like read()."""
+        raise NotImplementedError
+
+    def delete(self, key: str) -> None:
+        """Remove exactly this one."""
+        raise NotImplementedError
+
+    def listing(self, prefix: str) -> List[str]:
+        """Like list_prefix(), but raises StoreUnavailable rather than
+        leaving out what it could not see."""
         raise NotImplementedError
 
     def exists(self, key: str) -> bool:
@@ -120,6 +148,31 @@ class LocalBlobStore(BlobStore):
             logger.warning("could not read %s", path, exc_info=True)
             return None
 
+    def read(self, key: str) -> Optional[bytes]:
+        try:
+            with open(self._path(key), "rb") as fh:
+                return fh.read()
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        except OSError as e:
+            raise StoreUnavailable("could not read {}".format(key)) from e
+
+    def version(self, key: str) -> str:
+        try:
+            stat = os.stat(self._path(key))
+        except OSError:
+            return ""
+        return "{}-{}-{}".format(stat.st_ino, stat.st_mtime_ns, stat.st_size)
+
+    def delete(self, key: str) -> None:
+        try:
+            os.remove(self._path(key))
+        except FileNotFoundError:
+            pass
+
+    def listing(self, prefix: str) -> List[str]:
+        return self.list_prefix(prefix)
+
     def exists(self, key: str) -> bool:
         return os.path.exists(self._path(key))
 
@@ -179,6 +232,7 @@ class S3BlobStore(BlobStore):
             "s3",
             endpoint_url=endpoint_url or None,
             region_name=region or None,
+            **_patience(),
         )
 
     def _key(self, key: str) -> str:
@@ -186,10 +240,22 @@ class S3BlobStore(BlobStore):
         return "/".join(([self.prefix] if self.prefix else []) + parts)
 
     def put(self, key: str, data: bytes) -> None:
-        self._client.put_object(Bucket=self.bucket, Key=self._key(key),
-                                Body=data)
+        try:
+            self._client.put_object(Bucket=self.bucket, Key=self._key(key),
+                                    Body=data)
+        except Exception as e:
+            raise StoreUnavailable("could not write s3://{}/{}: {}".format(
+                self.bucket, self._key(key), e)) from e
 
     def get(self, key: str) -> Optional[bytes]:
+        try:
+            return self.read(key)
+        except StoreUnavailable:
+            logger.warning("could not read s3://%s/%s", self.bucket,
+                           self._key(key), exc_info=True)
+            return None
+
+    def read(self, key: str) -> Optional[bytes]:
         try:
             obj = self._client.get_object(Bucket=self.bucket,
                                           Key=self._key(key))
@@ -197,9 +263,40 @@ class S3BlobStore(BlobStore):
         except Exception as e:
             if _is_missing(e):
                 return None
-            logger.warning("could not read s3://%s/%s", self.bucket,
-                           self._key(key), exc_info=True)
-            return None
+            raise StoreUnavailable("could not read s3://{}/{}: {}".format(
+                self.bucket, self._key(key), e)) from e
+
+    def version(self, key: str) -> str:
+        try:
+            head = self._client.head_object(Bucket=self.bucket,
+                                            Key=self._key(key))
+        except Exception as e:
+            if _is_missing(e):
+                return ""
+            raise StoreUnavailable("could not look at s3://{}/{}: {}".format(
+                self.bucket, self._key(key), e)) from e
+        return str(head.get("ETag") or head.get("LastModified") or "there")
+
+    def delete(self, key: str) -> None:
+        self._delete([self._key(key)])
+
+    def _delete(self, full_keys: List[str]) -> None:
+        """Raises unless every one of them went. The call reports what it
+        could not delete in its answer rather than by failing."""
+        # delete_objects takes at most a thousand keys per call.
+        for i in range(0, len(full_keys), 1000):
+            try:
+                answer = self._client.delete_objects(
+                    Bucket=self.bucket,
+                    Delete={"Objects": [{"Key": k}
+                                        for k in full_keys[i:i + 1000]]})
+            except Exception as e:
+                raise StoreUnavailable("could not delete from s3://{}: {}"
+                                       .format(self.bucket, e)) from e
+            failed = (answer or {}).get("Errors")
+            if failed:
+                raise StoreUnavailable("could not delete from s3://{}: {}"
+                                       .format(self.bucket, failed[:3]))
 
     def exists(self, key: str) -> bool:
         try:
@@ -221,16 +318,18 @@ class S3BlobStore(BlobStore):
         return stamp.timestamp() if stamp is not None else None
 
     def delete_prefix(self, prefix: str) -> bool:
-        keys = [{"Key": self._key(k)} for k in self.list_prefix(prefix)]
-        if not keys:
-            return False
-        # delete_objects takes at most a thousand keys per call.
-        for i in range(0, len(keys), 1000):
-            self._client.delete_objects(Bucket=self.bucket,
-                                        Delete={"Objects": keys[i:i + 1000]})
-        return True
+        keys = [self._key(k) for k in self.listing(prefix)]
+        self._delete(keys)
+        return bool(keys)
 
     def list_prefix(self, prefix: str) -> List[str]:
+        try:
+            return self.listing(prefix)
+        except StoreUnavailable:
+            logger.warning("listing %s failed", prefix, exc_info=True)
+            return []
+
+    def listing(self, prefix: str) -> List[str]:
         full = self._key(prefix)
         if full and not full.endswith("/"):
             full += "/"
@@ -243,10 +342,9 @@ class S3BlobStore(BlobStore):
                 kwargs["ContinuationToken"] = token
             try:
                 page = self._client.list_objects_v2(**kwargs)
-            except Exception:
-                logger.warning("listing s3://%s/%s failed", self.bucket, full,
-                               exc_info=True)
-                return sorted(out)
+            except Exception as e:
+                raise StoreUnavailable("could not list s3://{}/{}: {}".format(
+                    self.bucket, full, e)) from e
             for item in page.get("Contents") or []:
                 out.append(str(item["Key"])[head:])
             if not page.get("IsTruncated"):
@@ -262,7 +360,8 @@ class S3BlobStore(BlobStore):
         return "s3://{}/{}".format(self.bucket, self.prefix or "")
 
 
-def atomic_write(path: str, data: bytes) -> None:
+def atomic_write(path: str, data: bytes, private: bool = False,
+                 settle: bool = False) -> None:
     """Write a local file so a reader never sees half of it.
 
     Lives here rather than in artifacts.py because three other stores —
@@ -273,12 +372,32 @@ def atomic_write(path: str, data: bytes) -> None:
     The pid as well as the thread id: two workers of the same server
     share a directory and can hold the same thread id, and two writers
     landing on one temp name would interleave their bytes.
+
+    `private` is for this process's eyes only. `settle` waits until it is
+    really on the disk before it replaces the last good copy; a power cut
+    in between would otherwise leave an empty file where that was.
     """
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     tmp = "{}.{}.{}.tmp".format(path, os.getpid(), threading.get_ident())
-    with open(tmp, "wb") as fh:
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
+                 0o600 if private else 0o644)
+    with os.fdopen(fd, "wb") as fh:
         fh.write(data)
+        if settle:
+            fh.flush()
+            os.fsync(fh.fileno())
     os.replace(tmp, path)
+
+
+def _patience() -> dict:
+    """How long to wait for the bucket. The library's own answer is up to
+    five tries of a minute each, with a customer waiting on every one."""
+    try:
+        from botocore.config import Config
+    except ImportError:
+        return {}
+    return {"config": Config(connect_timeout=5, read_timeout=30,
+                             retries={"max_attempts": 3, "mode": "standard"})}
 
 
 def _is_missing(error: Exception) -> bool:

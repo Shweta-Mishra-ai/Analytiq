@@ -15,34 +15,36 @@ import hashlib
 import hmac
 import json
 import os
+import threading
 import time
 from typing import NamedTuple, Optional
 
 from app.config import config
+from app.services import kept
 
 logger = logging.getLogger(__name__)
 
 _secret_cache: Optional[bytes] = None
+_secret_lock = threading.Lock()
 
 
 def _get_secret() -> bytes:
-    """APP_SECRET env var if set; otherwise a persisted random secret in
-    DATA_DIR so tokens survive restarts without requiring config."""
+    """APP_SECRET env var if set; otherwise a persisted random secret, so
+    tokens survive restarts without requiring config. Kept with the
+    accounts: a new one signs everybody out and breaks every share link."""
     global _secret_cache
     if config.app_secret:
         return config.app_secret.encode("utf-8")
     if _secret_cache is not None:
         return _secret_cache
     path = os.path.join(config.data_dir, ".secret_key")
-    os.makedirs(config.data_dir, exist_ok=True)
-    if os.path.exists(path):
-        with open(path, "rb") as f:
-            _secret_cache = f.read()
-    else:
-        _secret_cache = os.urandom(32)
-        with open(path, "wb") as f:
-            f.write(_secret_cache)
-        os.chmod(path, 0o600)
+    with _secret_lock:
+        if _secret_cache is None:
+            secret = kept.read(path, private=True)
+            if not secret:
+                secret = os.urandom(32)
+                kept.write(path, secret, private=True)
+            _secret_cache = secret
     return _secret_cache
 
 

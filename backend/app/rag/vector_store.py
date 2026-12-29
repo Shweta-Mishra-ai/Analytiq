@@ -13,6 +13,7 @@ similarity with numpy is faster than spinning up a vector DB.
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import logging
 import os
@@ -28,6 +29,7 @@ from typing import Dict, List, Optional
 import numpy as np
 
 from app.config import config
+from app.services import kept
 from app.rag.retrieval import (BM25Index, CrossEncoderReranker,
                                hybrid_search)
 
@@ -280,10 +282,7 @@ class KnowledgeBase:
         # The embeddings live in a sibling file; deleting only the
         # manifest would leave the user's document vectors behind.
         for path in (self.path, self._vec_path):
-            try:
-                os.remove(path)
-            except FileNotFoundError:
-                pass
+            kept.remove(path)
 
     def _write(self):
         payload = {
@@ -296,20 +295,13 @@ class KnowledgeBase:
             "files": self.files,
             "report": self.report,
         }
-        tmp = self.path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(payload, f)
-        os.replace(tmp, self.path)
+        kept.write(self.path, json.dumps(payload).encode("utf-8"))
         if self.vectors is None:
-            try:
-                os.remove(self._vec_path)
-            except FileNotFoundError:
-                pass
+            kept.remove(self._vec_path)
         else:
-            vtmp = self._vec_path + ".tmp"
-            with open(vtmp, "wb") as f:
-                np.save(f, np.asarray(self.vectors), allow_pickle=False)
-            os.replace(vtmp, self._vec_path)
+            raw = io.BytesIO()
+            np.save(raw, np.asarray(self.vectors), allow_pickle=False)
+            kept.write(self._vec_path, raw.getvalue())
 
     @staticmethod
     def load(path: str) -> "KnowledgeBase":
@@ -322,7 +314,7 @@ class KnowledgeBase:
         kb.embedder = payload.get("embedder", "")
         kb.files = payload.get("files", [])
         kb.report = payload.get("report")
-        if os.path.exists(kb._vec_path):
+        if kept.bring_file(kb._vec_path):
             # allow_pickle stays off: a .npy is only ever an array here,
             # and the flag is the whole point of not using a pickle.
             with open(kb._vec_path, "rb") as f:
@@ -484,6 +476,7 @@ class RagStore:
         self.base_dir = base_dir or os.path.join(config.data_dir, "rag")
         os.makedirs(self.base_dir, exist_ok=True)
         self._lock = threading.RLock()
+        self._brought: set = set()        # owners whose sets are all here
         # Every set that something is using, by "owner/kb_id", so that two
         # requests never work on two copies of one — and the last few
         # used, which is all that keeps the others from being let go.
@@ -507,6 +500,14 @@ class RagStore:
 
     def _path(self, owner: str, kb_id: str) -> str:
         return os.path.join(self._owner_dir(owner), f"{self._safe(kb_id)}.json")
+
+    def _bring(self, owner: str) -> None:
+        """Have this account's sets on this disk, once per container. The
+        vectors follow when a set is opened."""
+        if owner not in self._brought:
+            kept.bring(os.path.join(self.base_dir, self._safe(owner)),
+                       ".json")
+            self._brought.add(owner)
 
     def _ckey(self, owner: str, kb_id: str) -> str:
         return f"{owner}/{kb_id}"
@@ -533,7 +534,7 @@ class RagStore:
             kb = self._cache.get(ckey)
             if kb is None:
                 p = self._path(owner, kb_id)
-                if not os.path.exists(p):
+                if not kept.bring_file(p):
                     return None
                 kb = KnowledgeBase.load(p)
                 kb.path = p
@@ -565,6 +566,7 @@ class RagStore:
     def list(self, owner: str) -> List[dict]:
         out = []
         owner_dir = os.path.join(self.base_dir, self._safe(owner))
+        self._bring(owner)
         if not os.path.isdir(owner_dir):
             return out
         for fn in os.listdir(owner_dir):
@@ -578,6 +580,7 @@ class RagStore:
     def list_all(self) -> List[dict]:
         """Every KB across every owner. Internal use only (cleanup sweep)."""
         out = []
+        kept.bring(self.base_dir, ".json")
         if not os.path.isdir(self.base_dir):
             return out
         for owner in sorted(os.listdir(self.base_dir)):
@@ -589,7 +592,7 @@ class RagStore:
     def delete(self, owner: str, kb_id: str) -> bool:
         with self._lock:
             p = self._path(owner, kb_id)
-            held = os.path.exists(p)
+            held = kept.bring_file(p)
             ckey = self._ckey(owner, kb_id)
             kb = self._cache.pop(ckey, None) or KnowledgeBase(kb_id, "", p)
             self._recent.pop(ckey, None)
@@ -599,6 +602,7 @@ class RagStore:
 
     def holds_anything_for(self, owner: str) -> bool:
         owner_dir = os.path.join(self.base_dir, self._safe(owner))
+        self._bring(owner)
         return os.path.isdir(owner_dir) and bool(os.listdir(owner_dir))
 
     def delete_all(self, owner: str) -> List[str]:
@@ -608,6 +612,7 @@ class RagStore:
         to go too, and list() would stop at it.
         """
         owner_dir = os.path.join(self.base_dir, self._safe(owner))
+        self._bring(owner)
         if not os.path.isdir(owner_dir):
             return []
         with self._lock:
@@ -615,6 +620,7 @@ class RagStore:
                        if name.endswith(".json")]
             for kb_id in removed:
                 self.delete(owner, kb_id)
+            kept.remove_folder(owner_dir)
             shutil.rmtree(owner_dir)
         return removed
 

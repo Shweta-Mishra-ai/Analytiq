@@ -57,6 +57,7 @@ from typing import Callable, Dict, List, Optional
 from zoneinfo import ZoneInfo
 
 from app.config import config
+from app.services import kept
 
 logger = logging.getLogger(__name__)
 
@@ -125,7 +126,7 @@ def period_key(cadence: str, when: Optional[datetime] = None) -> str:
 class ScheduleStore:
     def __init__(self, base_dir: Optional[str] = None):
         self.base_dir = base_dir or os.path.join(config.data_dir, "schedules")
-        os.makedirs(self.base_dir, exist_ok=True)
+        kept.open_folder(self.base_dir)
         self._lock = threading.RLock()
 
     def _path(self, owner: str, schedule_id: str) -> str:
@@ -135,10 +136,9 @@ class ScheduleStore:
         return os.path.join(directory, _safe(schedule_id) + ".json")
 
     def save(self, s: Schedule) -> None:
-        from app.services.blobstore import atomic_write as _atomic_write
         with self._lock:
-            _atomic_write(self._path(s.owner, s.schedule_id),
-                          json.dumps(asdict(s)).encode("utf-8"))
+            kept.write(self._path(s.owner, s.schedule_id),
+                       json.dumps(asdict(s)).encode("utf-8"))
 
     def edit(self, owner: str, schedule_id: str,
              only_if: Optional[Callable[[Schedule], bool]] = None,
@@ -206,7 +206,7 @@ class ScheduleStore:
         with self._lock:
             if self.get(owner, schedule_id) is None:
                 return False
-            os.remove(self._path(owner, schedule_id))
+            kept.remove(self._path(owner, schedule_id))
             return True
 
     def delete_all(self, owner: str, dataset_id: str = "") -> int:

@@ -36,7 +36,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Dict, Iterator, List, Optional, Tuple
 
 from app.config import config
-from app.services import plans
+from app.services import kept, plans
 
 logger = logging.getLogger(__name__)
 
@@ -68,6 +68,10 @@ GRACE_DAYS = 30
 # Ended subscriptions are kept so a replayed event is recognised as one.
 # Only the recent ones can still be replayed.
 KEEP_ENDED = 20
+
+# How often to ask the bucket whether another container has written to the
+# accounts. Only while there is a bucket.
+LOOK_AGAIN_SECONDS = 15
 
 
 @dataclass
@@ -247,14 +251,20 @@ class UserStore:
         self.path = path or os.path.join(config.data_dir, "users.json")
         os.makedirs(os.path.dirname(self.path), exist_ok=True)
         self._lock = threading.RLock()
+        self._looked = time.monotonic()
+        self._looking = False
+        self._version: Optional[str] = None
         self._users: dict[str, User] = self._load()
 
     def _load(self) -> dict[str, User]:
-        if not os.path.exists(self.path):
-            return {}
         try:
-            with open(self.path, "r", encoding="utf-8") as f:
-                raw = json.load(f)
+            # Asked for before the file is read, so that a change made in
+            # between is noticed rather than missed.
+            self._version = kept.version(self.path)
+            held = kept.read(self.path, private=True)
+            if held is None:
+                return {}
+            raw = json.loads(held.decode("utf-8"))
             return {name: self._from_record(rec)
                     for name, rec in raw.items()}
         except Exception:
@@ -263,6 +273,40 @@ class UserStore:
             logger.error("could not read the account file at %s", self.path,
                          exc_info=True)
             raise
+
+    def _catch_up(self, within: float = 0.0) -> None:
+        """Take in what another container has written since we last did.
+
+        While a new version starts the old one is still answering, and
+        whoever signs up or pays in those minutes does so there. Working
+        on from what this one read at its own start would write over it.
+        """
+        with self._lock:
+            if (kept.bucket() is None
+                    or time.monotonic() - self._looked < within):
+                return
+            self._looked = time.monotonic()
+            if kept.version(self.path) != self._version:
+                self._users = self._load()
+
+    def _glance(self) -> None:
+        """The same, now and then, without keeping a request waiting."""
+        with self._lock:
+            if (self._looking or kept.bucket() is None
+                    or time.monotonic() - self._looked < LOOK_AGAIN_SECONDS):
+                return
+            self._looking = True
+
+        def look():
+            try:
+                self._catch_up()
+            except Exception:
+                logger.warning("could not check the accounts for changes",
+                               exc_info=True)
+            finally:
+                self._looking = False
+        threading.Thread(target=look, daemon=True,
+                         name="accounts-check").start()
 
     @staticmethod
     def _from_record(rec: dict) -> User:
@@ -322,16 +366,9 @@ class UserStore:
         # bytes, so they travel base64-encoded.
         payload = {name: self._to_record(u)
                    for name, u in self._users.items()}
-        tmp = self.path + ".tmp"
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(payload, f)
-            # On the disk before it replaces the last good copy. A power
-            # cut in between would otherwise leave an empty file where
-            # every account used to be.
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, self.path)
+        kept.write(self.path, json.dumps(payload).encode("utf-8"),
+                   private=True)
+        self._version = kept.version(self.path)
 
     @contextmanager
     def _edit(self, username: str) -> Iterator[Optional[User]]:
@@ -347,6 +384,7 @@ class UserStore:
         """
         name = str(username or "").strip().lower()
         with self._lock:
+            self._catch_up()
             user = self._users.get(name)
             if user is None:
                 yield None
@@ -386,6 +424,7 @@ class UserStore:
                              .format(MIN_PASSWORD_LENGTH))
         email = str(email or "").strip().lower()
         with self._lock:
+            self._catch_up()
             if username in self._users:
                 raise ValueError(f"User '{username}' already exists")
             # One account per address, so a password reset addresses one
@@ -551,6 +590,7 @@ class UserStore:
         customer_id = str(customer_id or "").strip()
         if not customer_id:
             return None
+        self._catch_up(within=2)
         with self._lock:
             for user in self._users.values():
                 if user.billing_customer_id == customer_id or any(
@@ -575,6 +615,13 @@ class UserStore:
 
     def verify(self, username: str, password: str) -> Optional[PublicUser]:
         username = username.strip().lower()
+        try:
+            # They may have signed up a moment ago, in the container this
+            # one is replacing.
+            self._catch_up(within=2)
+        except kept.StoreUnavailable:
+            logger.warning("could not check the accounts for changes",
+                           exc_info=True)
         with self._lock:
             user = self._users.get(username)
         if not user:
@@ -588,6 +635,7 @@ class UserStore:
         return self.get(username)
 
     def get(self, username: str) -> Optional[PublicUser]:
+        self._glance()
         with self._lock:
             user = self._users.get(str(username or "").strip().lower())
             return self._public(user) if user else None
@@ -601,6 +649,7 @@ class UserStore:
     def delete(self, username: str) -> bool:
         username = username.strip().lower()
         with self._lock:
+            self._catch_up()
             user = self._users.pop(username, None)
             if user is None:
                 return False

@@ -39,15 +39,13 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import threading
 import time
 import uuid
 from dataclasses import asdict, dataclass, field
 from typing import Dict, List, NamedTuple, Optional
 
-from app.config import config
-from app.services.blobstore import (BlobStore, LocalBlobStore,
+from app.services.blobstore import (BlobStore, LocalBlobStore, StoreUnavailable,
                                     build_store)
 
 logger = logging.getLogger(__name__)
@@ -252,6 +250,8 @@ class ArtifactStore:
         return self.blobs.delete_prefix(self._prefix(owner, artifact_id))
 
     def holds_anything_for(self, owner: str) -> bool:
+        """Raises StoreUnavailable rather than say no without knowing."""
+        self.blobs.listing(self._prefix(owner))
         return any(self._load(owner, artifact_id) is not None
                    for artifact_id in self._ids_for(owner))
 
@@ -274,7 +274,16 @@ class ArtifactStore:
         removed = 0
         for owner in self._owners():
             for artifact_id in self._ids_for(owner):
-                raw = self._record(owner, artifact_id, known=True)
+                try:
+                    raw = self._known.get(
+                        self._meta_key(owner, artifact_id)) or self.blobs.read(
+                        self._meta_key(owner, artifact_id))
+                except StoreUnavailable:
+                    # Not unreadable: not read. It may be a report with
+                    # months to go.
+                    logger.warning("could not check artifact %s/%s", owner,
+                                   artifact_id, exc_info=True)
+                    continue
                 try:
                     expires = json.loads(raw.decode("utf-8")).get(
                         "expires_at", 0)

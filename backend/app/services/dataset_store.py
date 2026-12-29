@@ -346,19 +346,14 @@ class DatasetStore:
             self._hashes.pop(mkey, None)
             d = self._dir(owner, ds_id)
             existed = os.path.isdir(d)
-            if existed:
-                shutil.rmtree(d, ignore_errors=True)
-            # And from the durable store, or the next cold container
-            # restores a dataset the client deleted.
-            if self.blobs is not None:
-                try:
-                    if self.blobs.delete_prefix(
-                            "{}/{}".format(self._safe(owner),
-                                           self._safe(ds_id))):
-                        existed = True
-                except Exception:
-                    logger.warning("could not remove %s/%s from durable "
-                                   "storage", owner, ds_id, exc_info=True)
+            # From the durable store first, or the next cold container
+            # restores a dataset the client deleted. If it cannot be
+            # removed there the client is told so: "deleted" would be a
+            # promise about data that is still in the bucket.
+            if self.blobs is not None and self.blobs.delete_prefix(
+                    "{}/{}".format(self._safe(owner), self._safe(ds_id))):
+                existed = True
+            shutil.rmtree(d, ignore_errors=True)
         # The in-memory entry is dropped either way, so reporting False
         # when only the directory was missing told the caller "not
         # found" about a dataset it had just deleted — the API answered
@@ -374,6 +369,9 @@ class DatasetStore:
         return ids
 
     def holds_anything_for(self, owner: str) -> bool:
+        """Raises StoreUnavailable rather than say no without knowing."""
+        if self.blobs is not None:
+            self.blobs.listing(self._safe(owner))
         return bool(self._ids(owner))
 
     def delete_all(self, owner: str) -> list:

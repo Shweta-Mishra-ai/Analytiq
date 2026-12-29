@@ -40,6 +40,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Callable, Dict, List, Optional
 
 from app.config import config
+from app.services import kept
 
 logger = logging.getLogger(__name__)
 
@@ -102,7 +103,7 @@ class JobStore:
 
     def __init__(self, base_dir: Optional[str] = None):
         self.base_dir = base_dir or os.path.join(config.data_dir, "jobs")
-        os.makedirs(self.base_dir, exist_ok=True)
+        kept.open_folder(self.base_dir)
         self._lock = threading.RLock()
 
     def _path(self, owner: str, job_id: str) -> str:
@@ -112,10 +113,9 @@ class JobStore:
         return os.path.join(directory, _safe(job_id) + ".json")
 
     def save(self, job: Job) -> None:
-        from app.services.blobstore import atomic_write as _atomic_write
         with self._lock:
-            _atomic_write(self._path(job.owner, job.job_id),
-                          json.dumps(asdict(job)).encode("utf-8"))
+            kept.later(self._path(job.owner, job.job_id),
+                       json.dumps(asdict(job)).encode("utf-8"))
 
     def get(self, owner: str, job_id: str) -> Optional[Job]:
         # Whose it is comes from the record, not from where it was
@@ -145,9 +145,7 @@ class JobStore:
 
     def delete(self, job: Job) -> None:
         with self._lock:
-            path = self._path(job.owner, job.job_id)
-            if os.path.exists(path):
-                os.remove(path)
+            kept.remove(self._path(job.owner, job.job_id))
 
     def delete_all(self, owner: str) -> int:
         gone = [job for job in self.everyone() if job.owner == owner]

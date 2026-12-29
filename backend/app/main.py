@@ -20,7 +20,8 @@ from app.config import config
 from app.api import (accounts, admin, advanced_analytics, analytics,
                      billing, charts, chat, datasets, deliver, ml, reports)
 from app.services.auth import AuthMiddleware, caller
-from app.services import request_context
+from app.services import kept, request_context
+from app.services.blobstore import StoreUnavailable
 from app.services.cleanup import cleanup_loop
 from app.services.fair_share import FairShareMiddleware
 from app.services.load_control import guessing
@@ -103,6 +104,12 @@ async def lifespan(app: FastAPI):
     from app.services import warmup
     warmup.start()
 
+    if not kept.durable():
+        logger.warning(
+            "Accounts, plans and schedules are only on this container's own "
+            "disk (%s) and will be gone after the next deploy. Mount a "
+            "volume there, or set S3_BUCKET.", config.data_dir)
+
     # What each background job kind does. Registered here rather than
     # on first use: the scheduler reaches the runner without going
     # through the API, and a schedule that fired into an empty handler
@@ -121,6 +128,7 @@ async def lifespan(app: FastAPI):
                 await task
             except asyncio.CancelledError:
                 pass
+        kept.flush()
 
 
 app = FastAPI(title=config.app_name, version=config.app_version, lifespan=lifespan)
@@ -185,6 +193,15 @@ def login(req: LoginRequest, request: Request):
 @app.exception_handler(QuotaExceeded)
 async def over_quota(request, refused: QuotaExceeded):
     return JSONResponse({"detail": refused.as_detail()}, status_code=402)
+
+
+@app.exception_handler(StoreUnavailable)
+async def storage_unavailable(request, failure: StoreUnavailable):
+    logger.error("storage unavailable: %s", failure)
+    return JSONResponse(
+        {"detail": "Storage could not be reached just now, so nothing was "
+                   "changed. Please try again in a minute."},
+        status_code=503, headers={"Retry-After": "60"})
 
 
 app.include_router(accounts.router)
