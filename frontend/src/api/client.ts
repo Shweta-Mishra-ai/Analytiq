@@ -85,6 +85,17 @@ async function handle<T>(res: Response): Promise<T> {
   return res.json() as Promise<T>
 }
 
+/** A request body whose text the server can store: half an emoji (a paste, a
+ *  field cut off at its length) or a NUL character cannot be written as
+ *  UTF-8, and the whole request would be refused for it. */
+function json(body: unknown): string {
+  return JSON.stringify(body ?? {}, (_key, value) =>
+    typeof value === 'string'
+      ? value.replace(/\p{Surrogate}/gu, '\ufffd').replaceAll('\0', '')
+      : value,
+  )
+}
+
 export async function apiGet<T>(path: string): Promise<T> {
   return handle<T>(await fetch(`${BASE}${path}`, { headers: authHeaders() }))
 }
@@ -94,7 +105,7 @@ export async function apiPost<T>(path: string, body?: unknown): Promise<T> {
     await fetch(`${BASE}${path}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...authHeaders() },
-      body: JSON.stringify(body ?? {}),
+      body: json(body),
     }),
   )
   creditsChanged()
@@ -130,7 +141,7 @@ export async function apiBlob(
       method === 'POST'
         ? { 'Content-Type': 'application/json', ...authHeaders() }
         : authHeaders(),
-    body: method === 'POST' ? JSON.stringify(body ?? {}) : undefined,
+    body: method === 'POST' ? json(body) : undefined,
   })
   if (res.status === 401) {
     onUnauthorized()

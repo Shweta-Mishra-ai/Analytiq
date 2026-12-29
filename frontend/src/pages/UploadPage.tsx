@@ -8,36 +8,46 @@ import {
   type DatasetMeta,
   type TableData,
 } from '../api/client'
+import { messageOf, tooLarge, useLimits } from '../api/limits'
 import { useApp } from '../store/app'
 import DataTable from '../components/DataTable'
 import { Btn, ErrorBox, PageHeader, Panel, Spinner } from '../components/Ui'
 
+/** A file input that reports the same file again when it is chosen again: a
+ *  browser stays silent about that, so a file that was refused, corrected and
+ *  chosen a second time did nothing. */
+function FileInput({ accept, onFile }: { accept: string; onFile: (f?: File) => void }) {
+  return (
+    <input
+      type="file"
+      accept={accept}
+      className="hidden"
+      onChange={(e) => {
+        const file = e.target.files?.[0]
+        e.target.value = ''
+        onFile(file)
+      }}
+    />
+  )
+}
+
 export default function UploadPage() {
   const nav = useNavigate()
   const { dataset, setDataset } = useApp()
-  const [busy, setBusy] = useState(false)
+  /** What is being done with a file, while it is. */
+  const [busy, setBusy] = useState('')
   const [error, setError] = useState('')
   const [preview, setPreview] = useState<TableData | null>(null)
   const [recent, setRecent] = useState<DatasetMeta[]>([])
   const [dragOver, setDragOver] = useState(false)
-  const [extracting, setExtracting] = useState(false)
-  const [extractingVideo, setExtractingVideo] = useState(false)
+  const limits = useLimits()
 
   const refresh = useCallback(() => {
     apiGet<{ datasets: DatasetMeta[] }>('/api/datasets')
       .then((r) => setRecent(r.datasets))
-      .catch((e) => setError(`Your saved datasets could not be listed: ${e instanceof Error ? e.message : String(e)}`))
+      .catch((e) => setError(`Your saved datasets could not be listed: ${messageOf(e)}`))
   }, [])
   useEffect(refresh, [refresh])
-
-  // The server's own limit, not a number written here: it follows the
-  // memory the deployment has.
-  const [maxMb, setMaxMb] = useState<number | null>(null)
-  useEffect(() => {
-    apiGet<{ max_file_mb?: number }>('/api/health')
-      .then((h) => setMaxMb(h.max_file_mb ?? null))
-      .catch(() => setMaxMb(null))
-  }, [])
 
   useEffect(() => {
     if (dataset)
@@ -45,69 +55,41 @@ export default function UploadPage() {
         .then(setPreview)
         .catch((e) => {
           setPreview(null)
-          setError(`The preview could not be loaded: ${e instanceof Error ? e.message : String(e)}`)
+          setError(`The preview could not be loaded: ${messageOf(e)}`)
         })
   }, [dataset])
 
-  const doUpload = async (file: File) => {
-    setBusy(true)
-    setError('')
+  const send = async (file: File | undefined, path: string, label: string, limitMb?: number) => {
+    if (!file || busy) return
+    const problem = tooLarge(file, limitMb)
+    setError(problem)
+    if (problem) return
+    setBusy(label)
     try {
-      const r = await apiUpload<{ meta: DatasetMeta; preview: TableData }>(
-        '/api/datasets/upload',
-        file,
-      )
+      const r = await apiUpload<{ meta: DatasetMeta; preview: TableData }>(path, file)
       setDataset(r.meta)
       setPreview(r.preview)
       refresh()
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e))
+      setError(messageOf(e))
     } finally {
-      setBusy(false)
+      setBusy('')
     }
   }
-
-  const doExtract = async (file: File) => {
-    setExtracting(true)
-    setError('')
-    try {
-      const r = await apiUpload<{ meta: DatasetMeta; preview: TableData }>(
-        '/api/datasets/extract-from-image',
-        file,
-      )
-      setDataset(r.meta)
-      setPreview(r.preview)
-      refresh()
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e))
-    } finally {
-      setExtracting(false)
-    }
-  }
-
-  const doExtractVideo = async (file: File) => {
-    setExtractingVideo(true)
-    setError('')
-    try {
-      const r = await apiUpload<{ meta: DatasetMeta; preview: TableData }>(
-        '/api/datasets/extract-from-video',
-        file,
-      )
-      setDataset(r.meta)
-      setPreview(r.preview)
-      refresh()
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e))
-    } finally {
-      setExtractingVideo(false)
-    }
-  }
+  const sendTable = (f?: File) =>
+    send(f, '/api/datasets/upload', 'Uploading and profiling…', limits.max_file_mb)
+  const sendPhoto = (f?: File) =>
+    send(f, '/api/datasets/extract-from-image', 'Reading the table from your image… (10–30s)',
+      limits.max_media_mb)
+  const sendVideo = (f?: File) =>
+    send(f, '/api/datasets/extract-from-video',
+      'Reading the table from your video… (30s–a few min)', limits.max_media_mb)
 
   return (
     <div className="page">
       <PageHeader
         title="Data Upload"
-        subtitle={`CSV, TSV, Excel (multi-sheet) or JSON${maxMb ? ` up to ${maxMb} MB` : ''} — or let AI extract a table from a photo or video`}
+        subtitle={`CSV, TSV, Excel (multi-sheet) or JSON${limits.max_file_mb ? ` up to ${limits.max_file_mb} MB` : ''} — or let AI extract a table from a photo or video`}
       />
       {error && (
         <div className="mb-4">
@@ -125,7 +107,7 @@ export default function UploadPage() {
           onDrop={(e) => {
             e.preventDefault()
             setDragOver(false)
-            if (e.dataTransfer.files[0]) doUpload(e.dataTransfer.files[0])
+            sendTable(e.dataTransfer.files[0])
           }}
           className={`flex cursor-pointer flex-col items-center justify-center rounded-2xl border-2 border-dashed py-14 transition ${
             dragOver
@@ -138,12 +120,7 @@ export default function UploadPage() {
             Drop your file here or <span className="text-accent">browse</span>
           </p>
           <p className="mt-1 text-xs text-mute">.csv · .xlsx · .xls · .json</p>
-          <input
-            type="file"
-            accept=".csv,.tsv,.txt,.xlsx,.xls,.json"
-            className="hidden"
-            onChange={(e) => e.target.files?.[0] && doUpload(e.target.files[0])}
-          />
+          <FileInput accept=".csv,.tsv,.txt,.xlsx,.xls,.json" onFile={sendTable} />
         </label>
 
         <label className="flex cursor-pointer flex-col items-center justify-center rounded-2xl border-2 border-dashed border-edge bg-panel py-14 transition hover:border-teal/60">
@@ -154,12 +131,7 @@ export default function UploadPage() {
           <p className="mt-1 px-4 text-center text-xs text-mute">
             AI extracts it into a real, analyzable dataset
           </p>
-          <input
-            type="file"
-            accept=".png,.jpg,.jpeg,.webp"
-            className="hidden"
-            onChange={(e) => e.target.files?.[0] && doExtract(e.target.files[0])}
-          />
+          <FileInput accept=".png,.jpg,.jpeg,.webp" onFile={sendPhoto} />
         </label>
 
         <label className="flex cursor-pointer flex-col items-center justify-center rounded-2xl border-2 border-dashed border-edge bg-panel py-14 transition hover:border-violet-400/60">
@@ -170,24 +142,11 @@ export default function UploadPage() {
           <p className="mt-1 px-4 text-center text-xs text-mute">
             AI reads the data across the clip into a real dataset
           </p>
-          <input
-            type="file"
-            accept=".mp4,.mov,.webm,.avi,.mkv"
-            className="hidden"
-            onChange={(e) =>
-              e.target.files?.[0] && doExtractVideo(e.target.files[0])
-            }
-          />
+          <FileInput accept=".mp4,.mov,.webm,.avi,.mkv" onFile={sendVideo} />
         </label>
       </div>
 
-      {busy && <Spinner label="Uploading and profiling…" />}
-      {extracting && (
-        <Spinner label="Reading the table from your image… (10–30s)" />
-      )}
-      {extractingVideo && (
-        <Spinner label="Reading the table from your video… (30s–a few min)" />
-      )}
+      {busy && <Spinner label={busy} />}
 
       {dataset && preview && (
         <div className="mt-6 space-y-4">
@@ -267,7 +226,7 @@ export default function UploadPage() {
                       if (dataset?.dataset_id === m.dataset_id) setDataset(null)
                       refresh()
                     } catch (e) {
-                      setError(e instanceof Error ? e.message : String(e))
+                      setError(messageOf(e))
                     }
                   }}
                   className="ml-3 text-mute hover:text-rose"

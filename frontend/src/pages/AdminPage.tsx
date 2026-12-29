@@ -23,7 +23,26 @@ interface Status {
   alerts_configured: boolean
   backups: { name: string; created_at: number; size_mb: number }[]
   backup_every_hours: number
+  /** What is wrong with how the server is set up, in sentences. */
+  problems: string[]
+  your_address: { ip: string; problem: string }
 }
+
+interface StatementResult {
+  approved: unknown[]
+  wrong_amount: unknown[]
+  problems: { user: string; utr: string; reason: string }[]
+}
+
+const statementNote = ({ approved, wrong_amount, problems }: StatementResult) =>
+  [
+    `${approved.length} payment(s) found in the statement and approved.`,
+    wrong_amount.length &&
+      `${wrong_amount.length} had the right reference but a different amount: check them by hand.`,
+    ...problems.map((p) => `The payment of '${p.user}' (UTR ${p.utr}) was not approved: ${p.reason}`),
+  ]
+    .filter(Boolean)
+    .join(' ')
 
 interface UpiPayment {
   id: string
@@ -213,6 +232,24 @@ export default function AdminPage() {
         </div>
       )}
 
+      {status && status.problems.length > 0 && (
+        <div className="rounded-xl border border-rose/40 bg-rose/8 p-4" data-testid="problems">
+          <h2 className="text-sm font-bold text-rose">To put right on the server</h2>
+          <ul className="mt-2 list-disc space-y-1.5 pl-4 text-xs text-ink2">
+            {status.problems.map((p) => (
+              <li key={p}>{p}</li>
+            ))}
+          </ul>
+        </div>
+      )}
+      {status && (
+        <p className="text-xs text-mute" data-testid="your-address">
+          The server sees you at <code className="text-ink2">{status.your_address.ip}</code>. This should be your own
+          internet address: sign-up limits and free credits are counted by it.{' '}
+          {status.your_address.problem && <span className="text-amber">{status.your_address.problem}</span>}
+        </p>
+      )}
+
       <div className="rounded-xl border border-edge bg-panel p-4">
         <h2 className="text-sm font-bold text-ink">New client</h2>
         <form onSubmit={create} className="mt-3 flex flex-wrap gap-2">
@@ -254,13 +291,8 @@ export default function AdminPage() {
                     })
                     const body = await res.json()
                     if (!res.ok) throw new Error(String(body.detail ?? res.statusText))
-                    return body as { approved: unknown[]; wrong_amount: unknown[] }
-                  }, (body) =>
-                    `${body.approved.length} payment(s) found in the statement and approved.` +
-                    (body.wrong_amount.length
-                      ? ` ${body.wrong_amount.length} had the right reference but a different amount: check them by hand.`
-                      : ''),
-                  )
+                    return body as StatementResult
+                  }, statementNote)
                 }}
               />
             </label>

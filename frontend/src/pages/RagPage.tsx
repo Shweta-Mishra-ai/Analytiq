@@ -25,6 +25,7 @@ import {
   apiUpload,
   downloadBlob,
 } from '../api/client'
+import { messageOf, tooLarge, useLimits } from '../api/limits'
 import { Btn, ErrorBox, PageHeader, Panel, Spinner } from '../components/Ui'
 
 interface Kb {
@@ -60,6 +61,10 @@ interface QaItem {
   uncited?: boolean
 }
 
+/** What the server reads (backend/app/rag/extractors.py). */
+const READABLE =
+  '.pdf,.docx,.txt,.md,.log,.csv,.tsv,.xlsx,.xls,.json,.png,.jpg,.jpeg,.webp,.gif,.bmp,.mp4,.mov,.webm,.avi,.mkv'
+
 const kindIcon = (kind: string) =>
   kind === 'image' ? FileImage : kind === 'video' ? FileVideo : kind === 'table' ? Table2 : FileText
 
@@ -68,6 +73,8 @@ export default function RagPage() {
   const [active, setActive] = useState<KbDetail | null>(null)
   const [newName, setNewName] = useState('')
   const [error, setError] = useState('')
+  /** What was left out of files that were read (scanned pages, say). */
+  const [notes, setNotes] = useState<string[]>([])
   const [uploading, setUploading] = useState(false)
   const [question, setQuestion] = useState('')
   const [qa, setQa] = useState<QaItem[]>([])
@@ -75,6 +82,7 @@ export default function RagPage() {
   const [report, setReport] = useState('')
   const [reporting, setReporting] = useState(false)
   const fileInput = useRef<HTMLInputElement>(null)
+  const limits = useLimits()
 
   const refresh = useCallback(() => {
     apiGet<{ knowledge_bases: Kb[] }>('/api/rag/kb')
@@ -83,12 +91,27 @@ export default function RagPage() {
   }, [])
   useEffect(refresh, [refresh])
 
+  const fail = (e: unknown) => setError(messageOf(e))
+
+  // The knowledge base opened last: what comes in later about another one is
+  // not shown in its place.
+  const wanted = useRef('')
+  const load = async (kbId: string) => {
+    try {
+      const detail = await apiGet<KbDetail>(`/api/rag/kb/${kbId}`)
+      if (wanted.current === kbId) setActive(detail)
+    } catch (e) {
+      fail(e)
+    }
+  }
+
   const open = (kbId: string) => {
+    wanted.current = kbId
     setQa([])
     setReport('')
-    apiGet<KbDetail>(`/api/rag/kb/${kbId}`)
-      .then(setActive)
-      .catch((e) => setError(e.message))
+    setNotes([])
+    setError('')
+    load(kbId)
   }
 
   const create = async () => {
@@ -99,24 +122,44 @@ export default function RagPage() {
       refresh()
       open(r.kb_id)
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e))
+      fail(e)
     }
   }
 
-  const upload = async (files: FileList | null) => {
-    if (!files || !active) return
+  const upload = async (files: File[]) => {
+    if (!files.length || !active) return
+    const kb = active.kb_id
     setUploading(true)
     setError('')
-    try {
-      for (const f of Array.from(files)) {
-        await apiUpload(`/api/rag/kb/${active.kb_id}/files`, f)
+    const failed: string[] = []
+    const said: string[] = []
+    // One file that is refused does not keep the others out.
+    for (const f of files) {
+      try {
+        const problem = tooLarge(f, limits.max_media_mb)
+        if (problem) throw new Error(problem)
+        const r = await apiUpload<{ notes?: string[] }>(`/api/rag/kb/${kb}/files`, f)
+        said.push(...(r.notes ?? []).map((n) => `${f.name}: ${n}`))
+      } catch (e) {
+        failed.push(`${f.name}: ${messageOf(e)}`)
       }
-      open(active.kb_id)
+    }
+    setNotes(said)
+    await load(kb)
+    refresh()
+    if (failed.length) setError(failed.join('\n'))
+    setUploading(false)
+  }
+
+  const removeFile = async (name: string) => {
+    if (!active) return
+    if (!confirm(`Remove "${name}" from this knowledge base? Questions will no longer be answered from it.`)) return
+    try {
+      await apiDelete(`/api/rag/kb/${active.kb_id}/files?name=${encodeURIComponent(name)}`)
+      await load(active.kb_id)
       refresh()
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e))
-    } finally {
-      setUploading(false)
+      fail(e)
     }
   }
 
@@ -138,7 +181,8 @@ export default function RagPage() {
       )
       setQa((x) => [...x, { question: q, ...r }])
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e))
+      fail(e)
+      setQuestion((now) => now || q) // to ask again without typing it again
     } finally {
       setAsking(false)
     }
@@ -155,7 +199,7 @@ export default function RagPage() {
       )
       setReport(r.markdown)
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e))
+      fail(e)
     } finally {
       setReporting(false)
     }
@@ -163,10 +207,15 @@ export default function RagPage() {
 
   const downloadPdf = async () => {
     if (!active) return
-    const blob = await apiBlob(`/api/rag/kb/${active.kb_id}/report/pdf`, 'POST', {
-      title: `${active.name} — Analysis Report`,
-    })
-    downloadBlob(blob, 'rag_report.pdf')
+    setError('')
+    try {
+      const blob = await apiBlob(`/api/rag/kb/${active.kb_id}/report/pdf`, 'POST', {
+        title: `${active.name} — Analysis Report`,
+      })
+      downloadBlob(blob, 'rag_report.pdf')
+    } catch (e) {
+      fail(e)
+    }
   }
 
   return (
@@ -217,7 +266,7 @@ export default function RagPage() {
                     if (active?.kb_id === kb.kb_id) setActive(null)
                     refresh()
                   } catch (e) {
-                    setError(e instanceof Error ? e.message : String(e))
+                    fail(e)
                   }
                 }}
                 // Visible without hover so touch and keyboard users can reach it.
@@ -268,8 +317,8 @@ export default function RagPage() {
         {!active ? (
           <Panel>
             <p className="text-sm text-mute">
-              Select or create a knowledge base on the left. Supported: PDF, DOCX, TXT/MD,
-              CSV/TSV, images (PNG/JPG/WebP) and video (MP4/MOV/WebM). Images and video are
+              Select or create a knowledge base on the left. Supported: PDF, Word (DOCX), TXT/MD,
+              CSV, Excel, JSON, images (PNG/JPG/WebP) and video (MP4/MOV/WebM). Images and video are
               analyzed with Gemini vision — charts get read, text gets transcribed, narration
               gets summarized — and become searchable alongside your documents.
             </p>
@@ -282,17 +331,31 @@ export default function RagPage() {
                 className="mb-3 flex cursor-pointer items-center justify-center gap-2 rounded-xl border-2 border-dashed border-edge py-6 text-sm text-mute transition hover:border-accent/50 hover:text-ink"
               >
                 <UploadCloud className="h-5 w-5 text-accent" />
-                Add files (PDF · DOCX · CSV · images · video)
+                Add files (PDF · Word · Excel · CSV · images · video)
+                {limits.max_media_mb ? `, up to ${limits.max_media_mb} MB each` : ''}
                 <input
                   ref={fileInput}
                   type="file"
                   multiple
                   className="hidden"
-                  accept=".pdf,.docx,.txt,.md,.csv,.tsv,.png,.jpg,.jpeg,.webp,.gif,.mp4,.mov,.webm"
-                  onChange={(e) => upload(e.target.files)}
+                  accept={READABLE}
+                  data-testid="kb-files"
+                  onChange={(e) => {
+                    const files = Array.from(e.target.files ?? [])
+                    // Or choosing the same file again reports nothing.
+                    e.target.value = ''
+                    upload(files)
+                  }}
                 />
               </div>
               {uploading && <Spinner label="Ingesting… media analysis can take a minute" />}
+              {notes.length > 0 && (
+                <ul className="mb-3 space-y-1 text-xs text-amber" data-testid="kb-notes">
+                  {notes.map((n) => (
+                    <li key={n}>⚠ {n}</li>
+                  ))}
+                </ul>
+              )}
               <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
                 {active.files.map((f, i) => {
                   const Icon = kindIcon(f.kind)
@@ -301,6 +364,14 @@ export default function RagPage() {
                       <Icon className="h-4 w-4 shrink-0 text-accent" />
                       <span className="truncate text-ink">{f.filename}</span>
                       <span className="ml-auto shrink-0 text-mute">{f.chunks}</span>
+                      <button
+                        onClick={() => removeFile(f.filename)}
+                        className="shrink-0 text-mute opacity-60 hover:text-rose hover:opacity-100 focus-visible:opacity-100"
+                        title="Remove"
+                        aria-label={`Remove ${f.filename}`}
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
                     </div>
                   )
                 })}

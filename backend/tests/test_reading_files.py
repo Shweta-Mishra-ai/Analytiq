@@ -8,6 +8,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -281,6 +282,16 @@ def test_a_knowledge_base_answers_in_words_for_every_kind_of_file(client):
     r = send("photo.png", _picture("PNG"))
     assert r.status_code == 503 and "not switched on" in r.json()["detail"]
     client.delete(f"/api/rag/kb/{kb}")
+
+
+def test_the_page_offers_every_kind_of_file_that_is_read():
+    page = os.path.join(os.path.dirname(__file__), "..", "..", "frontend", "src", "pages",
+                        "RagPage.tsx")
+    if not os.path.exists(page):
+        pytest.skip("no frontend sources here")
+    offered = re.search(r"const READABLE =\s*'([^']+)'", open(page, encoding="utf-8").read())
+    assert set(offered.group(1).split(",")) == {".pdf", ".docx"} | set().union(
+        extractors.TEXT_EXTS, extractors.TABLE_EXTS, extractors.IMAGE_EXTS, extractors.VIDEO_EXTS)
 
 
 # ── pictures ──────────────────────────────────────────────

@@ -37,6 +37,15 @@ describe('api client', () => {
     expect(err.message).toBe('This file is a program or script')
   })
 
+  it('sends no half emoji or NUL, for which the server refuses the request', async () => {
+    const fetchMock = reply(200, {})
+    vi.stubGlobal('fetch', fetchMock)
+    await apiPost('/api/x', { a: 'cut \ud83d', b: ['x\0y'], c: { d: '😀 बिक्री' }, n: 5, z: null })
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({
+      a: 'cut \ufffd', b: ['xy'], c: { d: '😀 बिक्री' }, n: 5, z: null,
+    })
+  })
+
   it('ends the session on a 401 when a token was sent', async () => {
     setToken('expired')
     const heard = vi.fn()
