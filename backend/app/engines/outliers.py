@@ -32,9 +32,8 @@ import pandas as pd
 
 logger = logging.getLogger(__name__)
 
-# Above about this many values the medcouple is estimated on a fixed
-# random subset: it is O(n^2) in memory and time, and 3,000 values pin it
-# to within about 0.02.
+# Above this many values the medcouple is estimated on a fixed random
+# subset; 3,000 values pin it to within about 0.02.
 _MC_SAMPLE = 3000
 # Hubert & Vandervieren validated the adjustment for -0.6 <= MC <= 0.6.
 _MC_LIMIT = 0.6
@@ -50,19 +49,41 @@ def _numbers(values) -> np.ndarray:
     return arr[np.isfinite(arr)]
 
 
+def _medcouple(v: np.ndarray) -> float:
+    """The median, over every pair of a value above the median and one below
+    it, of (above - below) / (above + below), each a distance to the median.
+
+    Found by bisection on how many pairs exceed a threshold, which sorted
+    distances give at once. Working out all the pairs, as statsmodels does,
+    took a tenth of a second a column, most of the time a wide file took."""
+    z = np.sort(v) - np.median(v)
+    above, below = z[z >= 0], -z[z <= 0][::-1]
+    pairs = len(above) * len(below)
+    # Values equal to the median pair up as -1, 0 and 1 in equal shares.
+    ties = int((above == 0).sum())
+    above = above[ties:]
+
+    def at_rank(rank: int) -> float:
+        """The value that `rank` of the pairs reach or exceed."""
+        lo, hi = -1.0, 1.0
+        for _ in range(45):
+            t = (lo + hi) / 2
+            over = (int(np.searchsorted(below, above * ((1 - t) / (1 + t))).sum())
+                    + ties * (ties - 1) // 2 + (ties if t < 0 else 0))
+            lo, hi = (t, hi) if over >= rank else (lo, t)
+        return hi
+    middle = pairs // 2
+    if pairs % 2:
+        return at_rank(middle + 1)
+    return (at_rank(middle) + at_rank(middle + 1)) / 2
+
+
 def medcouple(v: np.ndarray) -> float:
-    """The medcouple of `v`: a robust measure of skew between -1 and 1."""
+    """The medcouple of `v`, a robust measure of skew between -1 and 1, kept
+    within the range the fences were validated for."""
     if v.size > _MC_SAMPLE:
         v = np.random.default_rng(0).choice(v, _MC_SAMPLE, replace=False)
-    try:
-        from statsmodels.stats.stattools import medcouple as _mc
-        mc = float(_mc(v))
-    except Exception:
-        logger.warning("medcouple failed; using unadjusted fences", exc_info=True)
-        return 0.0
-    if not np.isfinite(mc):
-        return 0.0
-    return float(np.clip(mc, -_MC_LIMIT, _MC_LIMIT))
+    return float(np.clip(_medcouple(v), -_MC_LIMIT, _MC_LIMIT))
 
 
 def fences(values, k: float = 1.5) -> Optional[Tuple[float, float]]:

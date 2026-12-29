@@ -23,6 +23,7 @@ from typing import Dict, List
 
 import numpy as np
 import pandas as pd
+from app.services.duplicates import repeated_rows
 from app.services.wording import agree, count
 
 logger = logging.getLogger(__name__)
@@ -33,7 +34,7 @@ from app.services.stat_guards import p_eq  # noqa: E402
 def compute_health(df: pd.DataFrame) -> dict:
     rows, cols   = len(df), len(df.columns)
     missing_pct  = (df.isna().sum().sum() / max(df.size, 1)) * 100
-    dup_pct      = df.duplicated().sum() / max(rows, 1) * 100
+    dup_pct      = repeated_rows(df).copies / max(rows, 1) * 100
     num_cols     = df.select_dtypes(include="number").columns.tolist()
     # The report's one outlier rule (app.engines.outliers), so this count
     # agrees with the profile and the cleaning log of the same file.

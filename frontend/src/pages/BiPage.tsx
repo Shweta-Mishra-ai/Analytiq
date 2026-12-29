@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { apiGet } from '../api/client'
 import { useApp } from '../store/app'
+import { change, num } from '../format'
 import { ErrorBox, NeedData, PageHeader, Panel, Spinner } from '../components/Ui'
 
 interface RootCause {
@@ -14,7 +15,8 @@ interface RootCause {
     direction: string
     detail: string
     dtype?: 'numeric' | 'categorical'
-    diff_pct?: number
+    /** null when a percentage means nothing (one of the two is zero or below). */
+    diff_pct?: number | null
     low_mean?: number
     high_mean?: number
     low_pct?: number
@@ -28,10 +30,10 @@ interface RootCause {
 interface Cohort {
   cohort_col: string
   metric_col: string
-  cohorts: { name: string; n: number; mean: number; rank: number; vs_avg_pct: number }[]
+  cohorts: { name: string; n: number; mean: number; rank: number; vs_avg_pct: number | null }[]
   best_cohort: string
   worst_cohort: string
-  gap_pct: number
+  gap_pct: number | null
   is_significant: boolean
   interpretation: string
 }
@@ -39,7 +41,6 @@ interface Cohort {
 interface Pareto {
   group_col: string
   value_col: string
-  top_groups_share: number
   pareto_holds: boolean
   interpretation: string
   groups: { name: string; value: number; cumulative_pct: number; in_top_20: boolean }[]
@@ -61,7 +62,6 @@ interface BiReport {
   pareto: Pareto[]
   segments: Segment[]
   key_insights: string[]
-  executive_brief: string
 }
 
 // The size of the difference, in the units the detail line uses. This
@@ -70,8 +70,11 @@ interface BiReport {
 function driverChip(d: RootCause['drivers'][number]): string {
   if (d.dtype === 'categorical' && d.low_pct != null && d.high_pct != null)
     return `${Math.round(d.low_pct)}% / ${Math.round(d.high_pct)}%`
-  if (d.diff_pct != null && d.low_mean != null && d.high_mean != null)
-    return `${d.low_mean > d.high_mean ? '+' : '−'}${Math.round(d.diff_pct)}%`
+  if (d.low_mean != null && d.high_mean != null) {
+    const higher = d.low_mean > d.high_mean
+    if (d.diff_pct == null) return higher ? 'higher' : 'lower'
+    return `${higher ? '+' : '−'}${Math.round(d.diff_pct)}%`
+  }
   return `${Math.round(d.impact * 100)}%`
 }
 
@@ -103,14 +106,13 @@ export default function BiPage() {
 
       {report && (
         <div className="space-y-5">
-          {report.executive_brief && (
-            <Panel title="Executive brief">
-              <p className="text-sm leading-relaxed text-mute">{report.executive_brief}</p>
-            </Panel>
-          )}
-
-          {report.key_insights.length > 0 && (
-            <Panel title="Key insights">
+          <Panel title="Key insights">
+            {report.key_insights.length === 0 ? (
+              <p className="text-sm text-mute">
+                Nothing in this data stands out by more than chance. The figures below are for
+                reference.
+              </p>
+            ) : (
               <ul className="space-y-1.5 text-sm text-mute">
                 {report.key_insights.map((k, i) => (
                   <li key={i} className="flex gap-2">
@@ -118,8 +120,8 @@ export default function BiPage() {
                   </li>
                 ))}
               </ul>
-            </Panel>
-          )}
+            )}
+          </Panel>
 
           {report.root_causes.map((rc, i) => (
             <Panel key={i} title={`What sets apart ${rc.group_label ?? `low ${rc.target_col}`}`}>
@@ -165,17 +167,18 @@ export default function BiPage() {
                       <tr key={row.name} className="border-t border-edge/60">
                         <td className="px-2 py-1.5 font-semibold text-ink">
                           {row.name}
-                          {row.name === c.best_cohort && <span className="ml-1 text-teal">★</span>}
-                          {row.name === c.worst_cohort && <span className="ml-1 text-rose">▼</span>}
+                          {c.is_significant && row.name === c.best_cohort && (
+                            <span className="ml-1 font-normal text-mute">highest</span>
+                          )}
+                          {c.is_significant && row.name === c.worst_cohort && (
+                            <span className="ml-1 font-normal text-mute">lowest</span>
+                          )}
                         </td>
                         <td className="px-2 py-1.5 text-mute">{row.n.toLocaleString()}</td>
                         <td className="px-2 py-1.5 text-mute">
-                          {row.mean.toLocaleString(undefined, { maximumFractionDigits: 2 })}
+                          {num(row.mean)}
                         </td>
-                        <td className={`px-2 py-1.5 ${row.vs_avg_pct >= 0 ? 'text-teal' : 'text-rose'}`}>
-                          {row.vs_avg_pct >= 0 ? '+' : ''}
-                          {row.vs_avg_pct.toFixed(1)}%
-                        </td>
+                        <td className="px-2 py-1.5 text-mute">{change(row.vs_avg_pct)}</td>
                       </tr>
                     ))}
                   </tbody>
@@ -187,8 +190,7 @@ export default function BiPage() {
           {report.pareto.map((p, i) => (
             <Panel key={i} title={`Pareto — ${p.value_col} by ${p.group_col}`}>
               <p className="mb-3 text-xs text-mute">
-                Top 20% of groups drive <b className="text-ink">{p.top_groups_share.toFixed(0)}%</b> of total.{' '}
-                {p.interpretation}
+                {p.interpretation} The bars add up from the largest group down.
               </p>
               <div className="space-y-1">
                 {p.groups.slice(0, 10).map((g) => (

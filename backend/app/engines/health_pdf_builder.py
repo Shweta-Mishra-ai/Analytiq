@@ -27,6 +27,7 @@ from reportlab.lib.enums import TA_LEFT, TA_CENTER, TA_RIGHT
 from reportlab.pdfgen import canvas as rl_canvas
 from pypdf import PdfReader, PdfWriter
 from app.engines.pdf_primitives import truncate_label, is_id_col
+from app.services.duplicates import repeated_rows
 from app.i18n import date_text, tr
 
 logger = logging.getLogger(__name__)
@@ -408,7 +409,7 @@ def build_health_pdf(df: pd.DataFrame, niche: str, health: dict,
     cat_cols_list = df.select_dtypes(include=["object","string"]).columns.tolist()
     date_cols_list= df.select_dtypes(include="datetime").columns.tolist()
     missing_total = df.isna().sum().sum()
-    dup_count     = df.duplicated().sum()
+    dup_count     = repeated_rows(df).copies
 
     # Header text in white: it was the dark body style on the dark band, so
     # the header row printed as an empty bar.

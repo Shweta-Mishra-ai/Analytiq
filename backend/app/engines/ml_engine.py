@@ -1393,7 +1393,8 @@ def run_ml_pipeline(
     5. Generate insights
     Returns MLReport. Raises TargetError for a target that cannot be modelled.
     """
-    if len(df) > max_rows:
+    n_all = len(df)
+    if n_all > max_rows:
         df = df.sample(n=max_rows, random_state=42).reset_index(drop=True)
 
     df = df.copy()
@@ -1501,7 +1502,9 @@ def run_ml_pipeline(
         feature_inputs=describe_feature_inputs(X, cat_cols, datetime_origins),
         # The task reason ("Continuous numeric target …") is not a warning;
         # listed first among them, every model had a warning box.
-        warnings=list(leakage_warnings),
+        warnings=list(leakage_warnings) + (
+            ["Trained and tested on a random {:,} of the {:,} rows.".format(len(df), n_all)]
+            if n_all > len(df) else []),
         task_reason=task_reason,
     )
 

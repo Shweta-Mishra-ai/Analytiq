@@ -3,6 +3,7 @@ import { GitCompare } from 'lucide-react'
 import { apiGet, apiPost, type DatasetMeta } from '../api/client'
 import { useApp } from '../store/app'
 import { Btn, ErrorBox, NeedData, PageHeader, Panel, Spinner } from '../components/Ui'
+import { change, num, pValue } from '../format'
 
 interface SchemaDiff {
   added_columns: string[]
@@ -45,9 +46,6 @@ interface ComparisonReport {
   summary: string
   warnings: string[]
 }
-
-const pct = (v: number | null) =>
-  v == null ? '—' : `${v >= 0 ? '+' : ''}${v.toFixed(1)}%`
 
 export default function ComparePage() {
   const dataset = useApp((s) => s.dataset)
@@ -180,8 +178,7 @@ export default function ComparePage() {
             />
             <Stat
               label="Row change"
-              value={pct(report.row_delta_pct)}
-              tone={report.row_delta_pct >= 0 ? 'teal' : 'rose'}
+              value={change(report.row_delta_pct)}
             />
             <Stat
               label="Significant shifts"
@@ -248,36 +245,24 @@ export default function ComparePage() {
                           {c.column}
                         </td>
                         <td className="px-2 py-2 text-mute">
-                          {c.mean_a != null
-                            ? c.mean_a.toLocaleString(undefined, {
-                                maximumFractionDigits: 2,
-                              })
-                            : (c.top_category_a ?? '—')}
+                          {c.mean_a != null ? num(c.mean_a) : (c.top_category_a ?? '—')}
                         </td>
                         <td className="px-2 py-2 text-mute">
-                          {c.mean_b != null
-                            ? c.mean_b.toLocaleString(undefined, {
-                                maximumFractionDigits: 2,
-                              })
-                            : (c.top_category_b ?? '—')}
+                          {c.mean_b != null ? num(c.mean_b) : (c.top_category_b ?? '—')}
                         </td>
                         <td
                           className={`px-2 py-2 font-semibold ${
-                            c.pct_change_mean == null
-                              ? 'text-mute'
-                              : c.pct_change_mean >= 0
-                                ? 'text-teal'
-                                : 'text-rose'
+                            c.is_significant ? 'text-ink' : 'text-mute'
                           }`}
                         >
-                          {pct(c.pct_change_mean)}
+                          {change(c.pct_change_mean)}
                         </td>
                         <td className="px-2 py-2">
                           {c.is_significant == null ? (
                             <span className="text-mute">—</span>
                           ) : c.is_significant ? (
                             <span className="text-teal">
-                              yes{c.p_value != null && ` (p=${c.p_value.toFixed(3)})`}
+                              yes{c.p_value != null && ` (${pValue(c.p_value)})`}
                             </span>
                           ) : (
                             <span className="text-mute">no</span>

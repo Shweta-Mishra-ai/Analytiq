@@ -35,7 +35,8 @@ import matplotlib.pyplot as plt  # noqa: E402
 import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
 
-from app.engines.domains.base import is_id_column  # noqa: E402
+from app.engines.domains.base import (  # noqa: E402
+    group_columns, is_calendar_number, is_id_column, labels_as_text)
 from app.i18n import column_name, month_year, tr  # noqa: E402
 from app.services.dtypes import MONTH_END, text_columns  # noqa: E402
 
@@ -51,6 +52,8 @@ class ReportChart:
     caption: str
     kind: str
     columns: Tuple[str, ...] = field(default_factory=tuple)
+    # False for groups that chance alone could set this far apart.
+    shows: bool = True
 
 
 # ── vocabulary ────────────────────────────────────────────
@@ -84,11 +87,36 @@ def _label(col) -> str:
     if translated != str(col):
         return translated
     s = re.sub(r"[_\s]+", " ", str(col)).strip()
+    # "MonthlyIncome" was printed as "monthlyincome".
+    s = re.sub(r"(?<=[A-Za-z][a-z])([A-Z])(?=[a-z])", lambda m: " " + m.group(1).lower(), s)
+    s = re.sub(r"\bover time\b", "overtime", s, flags=re.I)
     return s[:1].upper() + s[1:]
 
 
+# A figure per something, or already worked out from others: averaging it can
+# make sense, adding it up cannot.
+_RATES = {"per", "avg", "average", "mean", "median", "rate", "ratio", "pct", "percent",
+          "percentage", "share", "margin", "growth", "index", "score", "rating",
+          "price", "max", "min"}
+
+
+_EARNED_BY = {"monthly", "annual", "yearly", "household", "family", "personal", "applicant",
+              "coapplicant", "customer", "employee"}
+
+
+def is_rate(col) -> bool:
+    words = _words(col)
+    return bool(words & _RATES) or {"unit", "cost"} <= words
+
+
 def is_additive(col) -> bool:
-    return bool(_words(col) & _ADDITIVE)
+    """Whether a total of this measure means something. "Total unit cost by
+    region" and "total revenue per user" are not figures anyone can use."""
+    words = _words(col)
+    # What one person or household earns is compared, not added up.
+    if "income" in words and words & _EARNED_BY:
+        return False
+    return bool(words & _ADDITIVE) and not is_rate(col)
 
 
 def fmt(x: float, money: bool = False) -> str:
@@ -119,13 +147,17 @@ def fmt(x: float, money: bool = False) -> str:
 
 def fmt_pair(a: float, b: float) -> tuple:
     """Two figures for comparison, at one precision: "0.104 against 0.028",
-    not fmt's "0.1 against 0.028", which reads as a rounder number."""
+    not fmt's "0.1 against 0.028", which reads as a rounder number; "6.01
+    against 2.00", not "against 2"."""
     if (a is not None and b is not None and np.isfinite(a) and np.isfinite(b)
             and max(abs(a), abs(b)) < 1):
         small = min((abs(x) for x in (a, b) if x), default=0.0)
         dec = max(2, 1 - int(np.floor(np.log10(small)))) if small else 2
         return "{:.{d}f}".format(a, d=dec), "{:.{d}f}".format(b, d=dec)
-    return fmt(a), fmt(b)
+    one, other = fmt(a), fmt(b)
+    if "." in one + other and all(x is not None and .1 <= abs(x) < 100 or not x for x in (a, b)):
+        return "{:.2f}".format(a), "{:.2f}".format(b)
+    return one, other
 
 
 def fmt_scaled(x: float, ref: float) -> str:
@@ -255,7 +287,7 @@ def _measures(df: pd.DataFrame) -> List[str]:
     scored = []
     for c in df.select_dtypes(include="number").columns:
         s = df[c]
-        if pd.api.types.is_bool_dtype(s) or is_id_column(c, s):
+        if pd.api.types.is_bool_dtype(s) or is_id_column(c, s) or is_calendar_number(c, s):
             continue
         s = s.dropna()
         if len(s) < 5 or s.nunique() <= 2:
@@ -282,10 +314,11 @@ def _rank_measures(df: pd.DataFrame, cols: List[str]) -> List[str]:
     return [c for c in _measures(df) if c in keep]
 
 
-def _group_column(df: pd.DataFrame, exclude=()) -> Optional[str]:
-    best = None
-    for c in text_columns(df):
-        if c in exclude or is_id_column(c, df[c]):
+def _groupings(df: pd.DataFrame, exclude=()) -> List[str]:
+    """The columns a chart can compare groups of, the likeliest first."""
+    found = []
+    for c in group_columns(df):
+        if c in exclude:
             continue
         k = df[c].nunique(dropna=True)
         named = bool(_words(c) & _GROUP_WORDS)
@@ -299,9 +332,12 @@ def _group_column(df: pd.DataFrame, exclude=()) -> Optional[str]:
             continue
         score = (10 if _words(c) & _GROUP_WORDS else 0) + (5 if 3 <= k <= 12 else 0) \
             - (3 if k == 2 else 0)
-        if best is None or score > best[0]:
-            best = (score, c)
-    return best[1] if best else None
+        found.append((score, c))
+    return [c for _, c in sorted(found, key=lambda t: -t[0])]
+
+
+def _group_column(df: pd.DataFrame, exclude=()) -> Optional[str]:
+    return next(iter(_groupings(df, exclude)), None)
 
 
 def _event_date(df: pd.DataFrame) -> Optional[str]:
@@ -314,16 +350,21 @@ def _event_date(df: pd.DataFrame) -> Optional[str]:
 
 
 def _outcome(df: pd.DataFrame) -> Optional[Tuple[str, pd.Series, str]]:
-    """A named two-value outcome (attrition, churn, returned…), as 0/1."""
+    """A two-value outcome (attrition, churn, returned…), as 0/1. A yes/no
+    column only when none is named like one: "OverTime" stands before
+    "Attrition" in a staff file, and was charted as its outcome."""
     from app.engines.predictive import _BINARY_TARGET_NAMES, _EVENT_WORDS, _to_binary
+    named, other = [], []
     for c in df.columns:
         s = df[c].dropna()
         if s.nunique() != 2 or len(s) < 30:
             continue
         values = {str(v).lower().strip() for v in s.unique()}
-        named = any(k in str(c).lower() for k in _BINARY_TARGET_NAMES + ("returned", "converted"))
-        if not named and not (values & (_EVENT_WORDS - {"1", "1.0", "y", "t"})):
-            continue
+        if any(k in str(c).lower() for k in _BINARY_TARGET_NAMES + ("returned", "converted")):
+            named.append(c)
+        elif values & (_EVENT_WORDS - {"1", "1.0", "y", "t"}):
+            other.append(c)
+    for c in named + other:
         coded = _to_binary(df[c])
         if coded is None:
             continue
@@ -334,6 +375,35 @@ def _outcome(df: pd.DataFrame) -> Optional[Tuple[str, pd.Series, str]]:
     return None
 
 
+def _telling_factor(df: pd.DataFrame, outcome, columns) -> Optional[str]:
+    """The column the outcome differs most across, by more than chance."""
+    from app.engines.domains.hr import _driver_test
+    from app.engines.story_engine import is_obvious_pair
+    from app.services.stat_guards import significant_findings
+    col, y, _ = outcome
+    known = y.notna()
+    happened = y[known] == 1
+    tested = []
+    for c in columns:
+        if c != col and not is_obvious_pair(str(c), str(col)):
+            tested += _driver_test(df.loc[known, c], happened, c)
+    found = significant_findings(tested)
+    return max(found, key=lambda d: d["strength"])["factor"] if found else None
+
+
+def _bands(s: pd.Series) -> Optional[Tuple[pd.Series, list]]:
+    """A measure in up to five bands of about as many records each, named by
+    the values they hold; each value for itself where there are few."""
+    codes = (s.rank(method="dense") if s.nunique() <= 6
+             else pd.qcut(s, 5, labels=False, duplicates="drop"))
+    spans = s.groupby(codes).agg(["min", "max"])
+    names = [fmt(lo) if lo == hi else tr("{low} to {high}", low=fmt(lo), high=fmt(hi))
+             for lo, hi in spans.itertuples(index=False)]
+    if len(names) < 2 or len(set(names)) < len(names):
+        return None
+    return codes.map(dict(zip(spans.index, names))), names
+
+
 # ── the charts ────────────────────────────────────────────
 
 def _by_group(df, T, metric, group) -> Optional[ReportChart]:
@@ -341,6 +411,9 @@ def _by_group(df, T, metric, group) -> Optional[ReportChart]:
     additive = is_additive(metric)
     data = df[[group, metric]].dropna()
     counts = data[group].value_counts()
+    # An average of two or three records is not the group's.
+    if not additive and (counts >= 5).sum() >= 2:
+        counts = counts[counts >= 5]
     top = counts.index[:12]
     data = data[data[group].isin(top)]
     agg = data.groupby(group)[metric].agg("sum" if additive else "mean")
@@ -353,28 +426,47 @@ def _by_group(df, T, metric, group) -> Optional[ReportChart]:
     png = _bars(T, list(agg.index), agg.values, what)
 
     hi, lo = agg.index[0], agg.index[-1]
+    high, low = fmt_pair(float(agg.iloc[0]), float(agg.iloc[-1]))
     gap = (agg.iloc[0] - agg.iloc[-1]) / abs(agg.iloc[-1]) * 100 if agg.iloc[-1] else float("nan")
     parts = []
     if additive:
         share = agg.iloc[0] / agg.sum() * 100 if agg.sum() else 0
         parts.append(tr("{high} has the largest total {measure} ({high_value}, {share} of "
                         "the total shown); {low} the smallest ({low_value}).",
-                        high=hi, measure=m_lbl, high_value=fmt(agg.iloc[0]),
-                        share=_pct(share), low=lo, low_value=fmt(agg.iloc[-1])))
-    elif np.isfinite(gap):
-        parts.append(tr("Average {measure} is highest in {high} ({high_value}) and lowest "
-                        "in {low} ({low_value}), a {gap} difference.",
-                        measure=m_lbl, high=hi, high_value=fmt(agg.iloc[0]), low=lo,
-                        low_value=fmt(agg.iloc[-1]), gap=_pct(gap)))
-    else:
-        parts.append(tr("Average {measure} is highest in {high} ({high_value}) and lowest "
-                        "in {low} ({low_value}).",
-                        measure=m_lbl, high=hi, high_value=fmt(agg.iloc[0]), low=lo,
-                        low_value=fmt(agg.iloc[-1])))
+                        high=hi, measure=m_lbl, high_value=high,
+                        share=_pct(share), low=lo, low_value=low))
+        shows = True
     groups = [g[metric].values for _, g in data.groupby(group) if len(g) >= 3]
+    p = None
     if len(groups) >= 2:
         try:
             p = float(st.kruskal(*groups).pvalue)
+        except ValueError:
+            logger.debug("kruskal failed", exc_info=True)
+    if additive:
+        pass
+    elif p is not None and p >= 0.05:
+        # The conclusion first. "Highest in Yes, a 3.9% difference" was the
+        # exhibit's title, and its note said not to rely on it.
+        shows = False
+        parts.append(tr("Average {measure} is much the same in every group: from {low_value} in "
+                        "{low} to {high_value} in {high}, within what chance alone produces "
+                        "(Kruskal-Wallis p{p}).",
+                        measure=m_lbl, high=hi, high_value=high, low=lo, low_value=low,
+                        p=p_eq(p)))
+    elif np.isfinite(gap):
+        shows = p is not None
+        parts.append(tr("Average {measure} is highest in {high} ({high_value}) and lowest "
+                        "in {low} ({low_value}), a {gap} difference.",
+                        measure=m_lbl, high=hi, high_value=high, low=lo, low_value=low,
+                        gap=_pct(gap)))
+    else:
+        shows = p is not None
+        parts.append(tr("Average {measure} is highest in {high} ({high_value}) and lowest "
+                        "in {low} ({low_value}).",
+                        measure=m_lbl, high=hi, high_value=high, low=lo, low_value=low))
+    if p is not None:
+        try:
             if additive:
                 # A total also grows with the number of records, so say
                 # which of the two is behind the ranking.
@@ -405,52 +497,73 @@ def _by_group(df, T, metric, group) -> Optional[ReportChart]:
                         low=lo, high=hi, low_n=fmt(int(counts[lo])),
                         high_n=fmt(int(counts[hi])), low_avg=fmt(avg[lo]),
                         high_avg=fmt(avg[hi])))
-            else:
-                parts.append(
-                    tr("The groups differ by more than chance would explain (Kruskal-Wallis "
-                       "p{p}).", p=p_eq(p)) if p < 0.05 else
-                    tr("Differences this size are within what chance alone produces "
-                       "(Kruskal-Wallis p{p}), so the ranking should not be relied on.",
-                       p=p_eq(p)))
+            elif p < 0.05:
+                parts.append(tr("The groups differ by more than chance would explain "
+                                "(Kruskal-Wallis p{p}).", p=p_eq(p)))
         except Exception:
-            logger.debug("kruskal failed", exc_info=True)
+            logger.warning("exhibit note failed", exc_info=True)
     n_lo, n_hi = int(counts[top].min()), int(counts[top].max())
     parts.append(tr("Each group has {low}–{high} records; the 12 largest of {groups} groups "
                     "are shown.", low=fmt(n_lo), high=fmt(n_hi), groups=len(counts))
                  if len(counts) > 12 else
                  tr("Each group has {low}–{high} records.", low=fmt(n_lo), high=fmt(n_hi)))
     return ReportChart(title=tr("{what} by {group}", what=what, group=_label(group).lower()),
-                       png=png,
+                       png=png, shows=shows,
                        caption=" ".join(parts), kind="by_group", columns=(metric, group))
 
 
 def _rate_by_group(df, T, outcome, group) -> Optional[ReportChart]:
+    """How often the outcome happens in each group of a column, or in each
+    band of a measure."""
     from app.services.stat_guards import chi2_association
     col, y, event = outcome
     data = pd.DataFrame({"g": df[group], "y": y}).dropna()
+    in_order = None
+    if pd.api.types.is_numeric_dtype(df[group]) and not pd.api.types.is_bool_dtype(df[group]):
+        banded = _bands(data["g"])
+        if banded is None:
+            return None
+        data["g"], in_order = banded
     counts = data["g"].value_counts()
+    few = counts[counts < 10]
+    if len(counts) - len(few) >= 2:
+        counts = counts.drop(few.index)      # "100% of B" can be two records
+    else:
+        few = few.iloc[:0]
     data = data[data["g"].isin(counts.index[:12])]
     rate = (data.groupby("g")["y"].mean() * 100).sort_values(ascending=False)
     if len(rate) < 2:
         return None
+    hi, lo = rate.index[0], rate.index[-1]
+    high_rate, low_rate = _pct(rate.iloc[0]), _pct(rate.iloc[-1])
+    if in_order:
+        rate = rate.reindex([g for g in in_order if g in rate.index])
     overall = float(data["y"].mean() * 100)
     what = "{} = {}".format(_label(col), event)
     png = _bars(T, list(rate.index), rate.values, tr("Share of records where {what}", what=what),
                 ref=overall, ref_label=tr("overall {rate}", rate=_pct(overall)), percent=True)
-    parts = [tr("Overall, {rate} of records have {what}. It is highest in {high} "
-                "({high_rate}) and lowest in {low} ({low_rate}).",
-                rate=_pct(overall), what=what, high=rate.index[0],
-                high_rate=_pct(rate.iloc[0]), low=rate.index[-1], low_rate=_pct(rate.iloc[-1]))]
     test = chi2_association(pd.crosstab(data["g"], data["y"]))
-    if test:
-        parts.append(
-            tr("The difference between groups is statistically significant "
-               "(chi-square p{p}).", p=p_eq(test["p"])) if test["p"] < 0.05 else
-            tr("The difference between groups is not statistically significant "
-               "(chi-square p{p}).", p=p_eq(test["p"])))
+    shows = bool(test and test["p"] < 0.05)
+    names = dict(outcome=_label(col), group=_label(group).lower(), high=hi, low=lo,
+                 high_rate=high_rate, low_rate=low_rate)
+    if shows:
+        parts = [tr("{outcome} rate by {group}: highest in {high} ({high_rate}), lowest in "
+                    "{low} ({low_rate}).", **names),
+                 tr("The difference between groups is statistically significant "
+                    "(chi-square p{p}).", p=p_eq(test["p"]))]
+    else:
+        parts = [tr("{outcome} rate by {group}: much the same in every group, from {low_rate} in "
+                    "{low} to {high_rate} in {high}.", **names)]
+        if test:
+            parts.append(tr("The difference between groups is not statistically significant "
+                            "(chi-square p{p}).", p=p_eq(test["p"])))
+    parts.append(tr("Overall, {rate} of records have {what}.", rate=_pct(overall), what=what))
+    if len(few):
+        parts.append(tr("Groups with fewer than 10 records are left out."))
     return ReportChart(title=tr("{outcome} rate by {group}", outcome=_label(col),
                                 group=_label(group).lower()),
-                       png=png, caption=" ".join(parts), kind="rate", columns=(col, group))
+                       png=png, caption=" ".join(parts), kind="rate", columns=(col, group),
+                       shows=shows)
 
 
 def _trend(df, T, metric, date_col) -> Optional[ReportChart]:
@@ -682,7 +795,13 @@ def _top_items(df, T, metric, item) -> Optional[ReportChart]:
 
 def build_report_charts(df: pd.DataFrame, theme_name: str = "", domain: str = "general",
                         max_charts: int = 5) -> List[ReportChart]:
-    """The charts worth printing for this dataset, most useful first."""
+    """The charts worth printing for this dataset, most useful first.
+
+    Groups are compared where they differ: the outcome across the column it
+    differs most by, and the largest gap between groups of any measure. They
+    used to be compared across whichever column was named most like a
+    grouping, so a staff file with one strong driver opened on two charts of
+    pure chance. Such a chart is printed only where there is little else."""
     from app.engines import report_theme
     T = report_theme.get(theme_name, domain)
     measures = _measures(df)
@@ -698,18 +817,35 @@ def build_report_charts(df: pd.DataFrame, theme_name: str = "", domain: str = "g
     if rev in measures:
         measures = [rev] + [m for m in measures if m != rev]
     outcome = _outcome(df)
-    group = _group_column(df, exclude=(outcome[0],) if outcome else ())
+    df = labels_as_text(df)
+    groupings = _groupings(df, exclude=(outcome[0],) if outcome else ())
+    group = groupings[0] if groupings else None
     date_col = _event_date(df)
     primary = measures[0] if measures else None
+    factor, gaps = None, []
+    try:
+        if outcome:
+            factor = _telling_factor(df, outcome, groupings + measures)
+        if groupings and measures:
+            from app.engines.bi_engine import _strongest_comparisons
+            gaps = [(g.metric_col, g.cohort_col)
+                    for g in _strongest_comparisons(df, measures, groupings) if g.matters]
+    except Exception:
+        logger.warning("choosing the exhibits failed", exc_info=True)
 
     plan = []
-    if outcome and group:
-        plan.append(lambda: _rate_by_group(df, T, outcome, group))
+    if outcome and (factor or group):
+        plan.append(lambda: _rate_by_group(df, T, outcome, factor or group))
     item = _item_column(df)
     if primary and date_col:
         plan.append(lambda: _trend(df, T, primary, date_col))
     if primary and group:
-        plan.append(lambda: _by_group(df, T, primary, group))
+        # A total is worth seeing by the main grouping whatever the gaps are.
+        across = group if is_additive(primary) else \
+            next((g for m, g in gaps if m == primary), group)
+        plan.append(lambda: _by_group(df, T, primary, across))
+    for metric, g in gaps[:2]:
+        plan.append(lambda metric=metric, g=g: _by_group(df, T, metric, g))
     if primary and item and is_additive(primary):
         plan.append(lambda: _top_items(df, T, primary, item))
     if primary:
@@ -719,7 +855,7 @@ def build_report_charts(df: pd.DataFrame, theme_name: str = "", domain: str = "g
     if len(measures) >= 2 and group:
         plan.append(lambda: _by_group(df, T, measures[1], group))
 
-    charts = []
+    charts, spare, drawn = [], [], set()
     for make in plan:
         if len(charts) >= max_charts:
             break
@@ -728,9 +864,11 @@ def build_report_charts(df: pd.DataFrame, theme_name: str = "", domain: str = "g
         except Exception:
             logger.warning("report chart failed", exc_info=True)
             continue
-        if c is not None:
-            charts.append(c)
-    return charts
+        if c is None or (c.kind, c.columns) in drawn:
+            continue
+        drawn.add((c.kind, c.columns))
+        (charts if c.shows else spare).append(c)
+    return (charts + spare[:max(3 - len(charts), 0)])[:max_charts]
 
 
 def generate_all_charts(df: pd.DataFrame, theme_name: str = "Corporate Light",

@@ -12,13 +12,20 @@ that doesn't survive basic scrutiny:
 from __future__ import annotations
 import logging
 
-from typing import List, Optional
+from typing import List, Optional, Tuple
+
+import numpy as np
 
 logger = logging.getLogger(__name__)
 
 MIN_N = 30            # below this, report nothing
 EFFECT_FLOOR = 0.30   # |r| below this is noise for business narratives
 FDR_Q = 0.05          # accepted false-discovery rate
+# A difference below either of these is not worth a reader's time, however
+# certain it is: how one-sided a comparison is (Cramér's V, or by rank; both
+# from 0 to 1), and the gap between two averages in per cent.
+MIN_STRENGTH = 0.1
+SMALL_GAP_PCT = 5
 
 
 def p_eq(p) -> str:
@@ -141,24 +148,56 @@ def chi2_association(ct) -> Optional[dict]:
             "cramers_v": round(v, 4), "effect_label": label}
 
 
-def apply_fdr(findings: List[dict], p_key: str = "p",
-              q_key: str = "q") -> List[dict]:
-    """Annotate a family of tests with Benjamini-Hochberg q-values.
+def significant_findings(tested: List[Tuple[float, Optional[dict]]]) -> List[dict]:
+    """The findings that hold up against every test that was made to find
+    them, each with its adjusted p-value ("q_value").
 
-    Scanning every column for "drivers" runs dozens of tests at α=0.05; on
-    20 independent columns roughly one false positive is expected by pure
-    chance. Reporting that as a driver is how an analysis loses a review.
-    Callers should filter on the q-value, not the raw p.
-    """
-    if not findings:
-        return []
-    qs = bh_adjust([float(f.get(p_key, 1.0)) for f in findings])
-    out = []
-    for f, q in zip(findings, qs):
-        f = dict(f)
-        f[q_key] = round(float(q), 6)
-        out.append(f)
-    return out
+    `tested` has (p, finding) for each test, and None for the finding where
+    the difference is too small to report: that test was made all the same.
+    The scans for drivers adjusted only the columns that had already passed
+    p < 0.05, which adjusts next to nothing: more than half of all tables of
+    random numbers were given a "root cause", and as many staff files an
+    "attrition driver"."""
+    return [{**finding, "q_value": round(float(q), 6)}
+            for (_, finding), q in zip(tested, bh_adjust([p for p, _ in tested]))
+            if finding is not None and q < FDR_Q]
+
+
+def gap_pct(a: float, b: float) -> Optional[float]:
+    """How far `a` is from `b`, in per cent of `b`. None where a percentage
+    would mislead: from zero, or from a loss to a profit."""
+    if a == b:
+        return 0.0
+    return abs(a - b) / abs(b) * 100 if a * b > 0 else None
+
+
+def value_gap(here: np.ndarray, rest: np.ndarray) -> Optional[Tuple[float, Optional[dict]]]:
+    """A measure on some records against the others: (p, gap), by the
+    Mann-Whitney test. None with fewer than five values on either side.
+
+    gap is {"here", "rest", "pct", "strength"}: the two averages, how far
+    apart they are (gap_pct), and the difference on the scale of Cramér's V,
+    so that a measure and a category can be ranked against each other. It is
+    None where the difference is too small to report, or where a few extreme
+    values pull the averages one way while most values lie the other."""
+    here, rest = here[~np.isnan(here)], rest[~np.isnan(rest)]
+    n_here, n_rest = len(here), len(rest)
+    if n_here < 5 or n_rest < 5:
+        return None
+    from scipy import stats as _st
+    u, p = _st.mannwhitneyu(here, rest, alternative="two-sided")
+    p = float(p) if p == p else 1.0
+    # How much more often a value from here is the larger of a pair drawn
+    # from both sides: from -1 (never) through 0 to 1 (always).
+    lean = 2 * float(u) / (n_here * n_rest) - 1
+    a, b = float(here.mean()), float(rest.mean())
+    pct = gap_pct(a, b)
+    if (abs(lean) < MIN_STRENGTH or (pct is not None and pct <= SMALL_GAP_PCT)
+            or np.sign(lean) != np.sign(a - b)):
+        return p, None
+    share = n_here / (n_here + n_rest)
+    return p, {"here": a, "rest": b, "pct": pct,
+               "strength": round(abs(lean) * (3 * share * (1 - share)) ** 0.5, 4)}
 
 
 def filter_correlations(results: List[dict]) -> List[dict]:

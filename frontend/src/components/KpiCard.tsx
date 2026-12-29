@@ -1,4 +1,5 @@
 import type { Kpi } from '../api/client'
+import { num } from '../format'
 
 function fmt(k: Kpi): string {
   if (k.format === 'pct') return `${k.value}%`
@@ -6,7 +7,7 @@ function fmt(k: Kpi): string {
   const v = k.value
   if (Math.abs(v) >= 1_000_000) return `${(v / 1_000_000).toFixed(1)}M`
   if (Math.abs(v) >= 10_000) return `${(v / 1_000).toFixed(1)}K`
-  return v.toLocaleString(undefined, { maximumFractionDigits: 2 })
+  return num(v)
 }
 
 export default function KpiCard({ kpi }: { kpi: Kpi }) {

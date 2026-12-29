@@ -6,10 +6,8 @@ no generated code is ever executed.
 from __future__ import annotations
 import logging
 
-import json
 from typing import List
 
-import plotly.io as pio
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field, field_validator
 
@@ -19,6 +17,7 @@ from app.ai.replies import NoModelAvailable
 from app.ai.response_parser import parse_tool_call
 from app.ai.tool_dispatcher import dispatch
 from app.config import config
+from app.engines import chart_engine
 from app.services.credits import Charge, charge
 from app.services.auth import current_owner
 from app.services.dataset_store import store
@@ -112,7 +111,7 @@ def chat(ds_id: str, req: ChatRequest, owner: str = Depends(current_owner),
         "tool": parsed["tool"],
     }
     if result.figure is not None:
-        resp["figure"] = json.loads(pio.to_json(result.figure))
+        resp["figure"] = chart_engine.as_json(result.figure)
     if result.dataframe is not None:
         resp["table"] = df_records(result.dataframe, 50)
     return resp

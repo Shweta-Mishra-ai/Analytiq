@@ -120,7 +120,7 @@ def _convert(s: pd.Series, col: str, kind: str, strict: bool) -> Tuple[pd.Series
     return converted, lost
 
 
-def _as_category(s: pd.Series) -> pd.Series:
+def as_labels(s: pd.Series) -> pd.Series:
     """Numbers used as labels (store 7, region 3) become text labels, so no
     analysis sums or averages them. 7.0 stays '7'."""
     if pd.api.types.is_float_dtype(s):
@@ -172,7 +172,7 @@ def apply(df: pd.DataFrame, roles: Dict[str, dict],
                                          agree(lost, "is", "are")))
             elif role == "category" and pd.api.types.is_numeric_dtype(s) \
                     and not pd.api.types.is_bool_dtype(s):
-                out[col] = _as_category(s)
+                out[col] = as_labels(s)
         except RoleError:
             if strict:
                 raise

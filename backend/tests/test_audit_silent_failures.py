@@ -239,9 +239,9 @@ def test_dashboard_still_names_a_real_leader_and_correlation():
     n = 400
     x = rng.normal(size=n)
     df = pd.DataFrame({"region": rng.choice(list("NSEW"), n, p=[.55, .15, .15, .15]),
-                       "a": x * 10 + 100, "b": x * 5 + rng.normal(scale=.5, size=n) + 50})
+                       "units": x * 10 + 100, "visits": x * 5 + rng.normal(scale=2, size=n) + 50})
     titles = " | ".join(i["title"] for i in generate_insights(df))
-    assert "'N' has the largest total" in titles
+    assert "'N' has the largest total units" in titles
     assert "Strong correlation" in titles
 
 

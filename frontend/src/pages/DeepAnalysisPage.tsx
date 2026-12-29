@@ -3,6 +3,7 @@ import { Gauge, Sparkles, Target } from 'lucide-react'
 import { apiGet, apiPost } from '../api/client'
 import { useApp } from '../store/app'
 import { Btn, ErrorBox, NeedData, PageHeader, Panel, Spinner } from '../components/Ui'
+import { change, num } from '../format'
 
 interface BenchmarkContext {
   metric: string
@@ -39,6 +40,8 @@ interface DriverResult {
   /** Whether the model beats chance: useful | weak | none | unknown. */
   signal?: string
   verdict?: string
+  /** Said when only part of the rows was used. */
+  note?: string
 }
 
 interface ScenarioResult {
@@ -55,9 +58,6 @@ interface ScenarioResult {
   interpretation: string
   caveat: string
 }
-
-const num = (v: number, d = 2) =>
-  v.toLocaleString(undefined, { maximumFractionDigits: d })
 
 export default function DeepAnalysisPage() {
   const dataset = useApp((s) => s.dataset)
@@ -239,16 +239,14 @@ export default function DeepAnalysisPage() {
                 <MiniStat
                   label="Projected"
                   value={num(scenario.projected_target_mean)}
-                  tone={scenario.projected_change_pct >= 0 ? 'teal' : 'rose'}
                 />
                 <MiniStat
                   label="Change"
-                  value={`${scenario.projected_change_pct >= 0 ? '+' : ''}${scenario.projected_change_pct.toFixed(1)}%`}
-                  tone={scenario.projected_change_pct >= 0 ? 'teal' : 'rose'}
+                  value={change(scenario.projected_change_pct)}
                 />
                 <MiniStat
                   label="R² / p"
-                  value={`${scenario.r_squared.toFixed(2)} / ${scenario.p_value.toFixed(3)}`}
+                  value={`${scenario.r_squared.toFixed(2)} / ${scenario.p_value < 0.001 ? '< 0.001' : scenario.p_value.toFixed(3)}`}
                   tone={scenario.reliable ? 'teal' : 'amber'}
                 />
               </div>
@@ -438,12 +436,13 @@ export default function DeepAnalysisPage() {
                   <div className="mb-1 flex items-center gap-1.5 font-semibold text-rose">
                     <Target className="h-4 w-4" /> Highest-risk profile
                     <span className="font-normal text-mute">
-                      ({drivers.high_risk_n} records)
+                      ({drivers.high_risk_n.toLocaleString()} records)
                     </span>
                   </div>
                   {drivers.high_risk_profile}
                 </div>
               )}
+              {drivers.note && <p className="mt-3 text-xs text-mute">{drivers.note}</p>}
             </>
           )}
         </Panel>

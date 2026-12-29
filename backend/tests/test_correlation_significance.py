@@ -178,14 +178,18 @@ def test_the_domain_is_named_not_coded():
 
 # ── a grade the same in both reports ──────────────────────
 
-def test_two_normal_groups_are_compared_with_welchs_test():
-    """The method appendix says two groups are compared with Welch's
-    t-test; the code ran Student's, which assumes equal variances."""
+def test_groups_are_compared_with_the_test_the_report_names():
+    """The method appendix described tests the code did not run. One rank test
+    is used throughout, whatever the shape of the columns."""
     from scipy import stats
     from app.engines.bi_engine import analyze_cohort
     rng = np.random.default_rng(3)
     a, b = rng.normal(50, 2, 60), rng.normal(53, 9, 40)
     df = pd.DataFrame({"team": ["a"] * 60 + ["b"] * 40, "score": np.r_[a, b]})
     r = analyze_cohort(df, "team", "score")
-    assert r.test_used == "Welch's t-test"
-    assert r.p_value == pytest.approx(stats.ttest_ind(a, b, equal_var=False).pvalue, abs=1e-6)
+    assert r.test_used == "Kruskal-Wallis"
+    assert r.p_value == pytest.approx(stats.kruskal(a, b).pvalue, abs=1e-6)
+    from pathlib import Path
+    import app.engines.pdf_builder as pdf
+    source = Path(pdf.__file__).read_text(encoding="utf-8")
+    assert "Kruskal" in source and "Welch" not in source

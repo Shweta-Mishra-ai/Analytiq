@@ -34,31 +34,18 @@ class LoadResult:
     col_count:      int            = 0
     filename:       str            = ""
     warnings:       List[str]      = field(default_factory=list)
-    was_sampled:    bool           = False
-    original_rows:  int            = 0
-
-
-MAX_FILE_MB       = 200
-MAX_ROWS_FULL     = 500_000   # keep full data up to 500k rows
-SAMPLE_THRESHOLD  = 100_000   # sample for heavy analysis above this
 
 
 def load_file(uploaded_file, sheet_name=0) -> LoadResult:
     """
     Load any CSV/Excel/JSON — dirty or clean.
-    Never crops data. Returns full dataset with warnings.
+    Never crops data. Returns full dataset with warnings. The caller has
+    checked the file's size against the limit it is under.
     """
     warnings_list = []
 
     try:
-        # ── Size check ─────────────────────────────────────
         size_mb = uploaded_file.size / (1024 * 1024)
-        if size_mb > MAX_FILE_MB:
-            return LoadResult(
-                df=None, success=False,
-                error="File is {:.1f} MB. Maximum allowed is {} MB.".format(
-                    size_mb, MAX_FILE_MB))
-
         fname  = uploaded_file.name.lower()
         sheets = []
         df     = None
@@ -90,15 +77,6 @@ def load_file(uploaded_file, sheet_name=0) -> LoadResult:
         # ── Basic sanitization (keep original data) ────────
         df = _sanitize(df, warnings_list)
 
-        # ── Warn if very large ─────────────────────────────
-        original_rows = len(df)
-        was_sampled   = False
-        if original_rows > SAMPLE_THRESHOLD:
-            warnings_list.append(
-                "Dataset has {:,} rows. Heavy analysis operations will use "
-                "a representative sample of {:,} rows for performance.".format(
-                    original_rows, SAMPLE_THRESHOLD))
-
         return LoadResult(
             df=df, success=True,
             file_size_mb=round(size_mb, 2),
@@ -107,8 +85,6 @@ def load_file(uploaded_file, sheet_name=0) -> LoadResult:
             col_count=len(df.columns),
             filename=uploaded_file.name,
             warnings=warnings_list,
-            was_sampled=was_sampled,
-            original_rows=original_rows,
         )
 
     except Exception as e:
@@ -430,6 +406,10 @@ def _sanitize(df: pd.DataFrame, warnings: list) -> pd.DataFrame:
 
     # Try to improve dtypes for object columns (safe — won't break values)
     df = _smart_dtype_inference(df)
+    try:
+        _codes_as_labels(df)
+    except Exception:
+        logger.warning("_codes_as_labels: suppressed exception", exc_info=True)
 
     return df
 
@@ -551,6 +531,18 @@ def _smart_dtype_inference(df: pd.DataFrame) -> pd.DataFrame:
                 logger.warning("_smart_dtype_inference: suppressed exception", exc_info=True)
 
     return df
+
+
+def _codes_as_labels(df: pd.DataFrame) -> None:
+    """Shop 7 and department 3 are names. As numbers they were left out of
+    every comparison, or averaged; as text the file can be compared by them."""
+    from app.engines.domains.base import is_id_column, names_groups
+    from app.services.column_roles import as_labels
+    for col in df.columns:
+        s = df[col]
+        if (pd.api.types.is_numeric_dtype(s) and not pd.api.types.is_bool_dtype(s)
+                and is_id_column(col, s) and names_groups(s)):
+            df[col] = as_labels(s)
 
 
 def decorated_numbers(s: pd.Series) -> pd.Series:

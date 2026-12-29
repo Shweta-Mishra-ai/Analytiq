@@ -1,0 +1,1 @@
+function e(e,t=2){return e==null||Number.isNaN(e)?`—`:e!==0&&Math.abs(e)<1?e.toLocaleString(void 0,{maximumSignificantDigits:3}):e.toLocaleString(void 0,{maximumFractionDigits:t})}function t(e,t=`p`){return e<.001?`${t} < 0.001`:`${t} = ${e.toFixed(3)}`}function n(e,t=1){return e==null?`—`:`${e>0?`+`:``}${e.toFixed(t)}%`}export{e as n,t as r,n as t};

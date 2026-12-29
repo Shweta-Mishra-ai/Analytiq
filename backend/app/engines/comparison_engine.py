@@ -26,6 +26,7 @@ import pandas as pd
 from scipy import stats as scipy_stats
 
 from app.engines.ab_test_engine import run_continuous_test, ABTestResult
+from app.services.duplicates import repeated_rows
 from app.services.stat_guards import bh_adjust, chi2_association, p_eq
 from app.services.wording import agree, count
 
@@ -319,8 +320,8 @@ def run_comparison(
 
     n_rows_a, n_rows_b = len(df_a), len(df_b)
     row_delta_pct = round((n_rows_b - n_rows_a) / n_rows_a * 100, 1) if n_rows_a > 0 else 0.0
-    dup_pct_a = round(df_a.duplicated().mean() * 100, 1)
-    dup_pct_b = round(df_b.duplicated().mean() * 100, 1)
+    dup_pct_a = round(repeated_rows(df_a).copies / max(n_rows_a, 1) * 100, 1)
+    dup_pct_b = round(repeated_rows(df_b).copies / max(n_rows_b, 1) * 100, 1)
 
     columns_to_compare = schema.common_columns[:max_columns]
     if len(schema.common_columns) > max_columns:

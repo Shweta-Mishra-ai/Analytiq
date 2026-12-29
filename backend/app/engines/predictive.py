@@ -193,6 +193,8 @@ class DriverResult:
     signal: str = "unknown"          # useful | weak | none | unknown
     auc_p_value: float = float("nan")
     verdict: str = ""
+    # Said when only part of the rows was used; `high_risk_n` counts those.
+    note: str = ""
 
 
 def _judge_signal(auc: float, n_pos: int, n_neg: int, target: str,
@@ -351,16 +353,18 @@ def compute_drivers(df: pd.DataFrame, target_col: str,
         return None
 
     try:
-        data = df.dropna(subset=[target_col]).copy()
-        if len(data) > max_rows:
-            data = data.sample(max_rows, random_state=42)
+        data = df.dropna(subset=[target_col]).reset_index(drop=True)
         coded = _to_binary(data[target_col])
         if coded is None:
             return None
         y, event_label = coded
         if y.nunique() < 2 or len(y) < 40:
             return None
-        base_rate = float(y.mean()) * 100
+        base_rate = float(y.mean()) * 100          # of every row
+        n_all = len(data)
+        if n_all > max_rows:
+            data = data.sample(max_rows, random_state=42)
+            y = y.loc[data.index]
 
         # Feature matrix: numeric as-is, small categoricals one-hot encoded.
         feat = data.drop(columns=[target_col])
@@ -445,6 +449,8 @@ def compute_drivers(df: pd.DataFrame, target_col: str,
             high_risk_profile=profile, high_risk_rate=hr_rate, high_risk_n=hr_n,
             event_label=event_label, signal=signal, auc_p_value=auc_p,
             verdict=verdict,
+            note=("Worked out on a random {:,} of the {:,} rows.".format(len(data), n_all)
+                  if n_all > len(data) else ""),
         )
     except Exception:
         logger.warning("compute_drivers failed", exc_info=True)

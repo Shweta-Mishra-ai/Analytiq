@@ -32,7 +32,8 @@ import numpy as np
 import pandas as pd
 from scipy import stats as scipy_stats
 
-from app.engines.domains.base import build_insight, is_id_column
+from app.engines.domains.base import (
+    build_insight, group_columns, is_id_column, measure_columns)
 from app.services.dtypes import text_columns
 from app.services.stat_guards import MIN_N
 
@@ -60,8 +61,7 @@ MIN_SEGMENT_N = 30
 
 
 def _measures(df: pd.DataFrame) -> List[str]:
-    return [c for c in df.select_dtypes(include="number").columns
-            if not is_id_column(c, df[c]) and df[c].nunique(dropna=True) > 2]
+    return measure_columns(df)
 
 
 def _time_column(df: pd.DataFrame):
@@ -177,9 +177,7 @@ def outlier_concentration(df: pd.DataFrame, insights: List, findings: List,
     means nothing.
     """
     measures = _measures(df)
-    segments = [c for c in text_columns(df)
-                if 2 <= df[c].nunique(dropna=True) <= 30
-                and not is_id_column(c, df[c])]
+    segments = group_columns(df)
     if not measures or not segments:
         return
     try:

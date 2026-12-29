@@ -6,11 +6,9 @@ Charts are returned as Plotly JSON (rendered by react-plotly on the frontend).
 from __future__ import annotations
 import logging
 
-import json
 from typing import List, Literal, Optional
 
 import pandas as pd
-import plotly.io as pio
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
@@ -59,10 +57,6 @@ def _df(owner: str, ds_id: str, filters: List[FilterSpec] | None = None) -> pd.D
         raise HTTPException(422, str(e))
 
 
-def _fig_json(fig) -> dict:
-    return json.loads(pio.to_json(fig))
-
-
 @router.get("/{ds_id}/fields")
 def fields(ds_id: str, owner: str = Depends(current_owner)):
     df = _df(owner, ds_id)
@@ -92,11 +86,10 @@ def kpis(ds_id: str, body: FiltersBody, owner: str = Depends(current_owner)):
                       "sub": "{:,} of {:,} are '{}'".format(int(y.sum()), int(y.notna().sum()), event)})
     # Ranked measures first; then any other number that is not an identifier
     # or a flag (a constant revenue column still has a total).
-    from app.engines.domains.base import is_id_column
+    from app.engines.domains.base import measure_columns
     ranked = _measures(df)
-    rest = [c for c in df.select_dtypes(include="number").columns
-            if c not in ranked and not pd.api.types.is_bool_dtype(df[c])
-            and not is_id_column(c, df[c]) and (not out or c != out[0])]
+    rest = [c for c in measure_columns(df)
+            if c not in ranked and (not out or c != out[0])]
     # Six cards fill one row on a wide screen: rows, the outcome rate when
     # there is one, the leading measures, and missing values.
     for col in (ranked + rest)[:3 if out else 4]:
@@ -271,7 +264,13 @@ def build(ds_id: str, req: ChartRequest, owner: str = Depends(current_owner)):
     if df.empty:
         raise HTTPException(422, "No rows match the current filters")
     if req.type == "table":
-        grouped = _aggregate(df, req) if (req.x and req.y) else df.head(req.top_n)
+        try:
+            grouped = (chart_engine.aggregate(df, req.x, req.y, req.agg, req.top_n)
+                       if req.x and req.y else df.head(req.top_n))
+        except KeyError as e:
+            raise HTTPException(422, f"Column not found: {e}")
+        except chart_engine.ChartError as e:
+            raise HTTPException(422, str(e))
         from app.services.serialize import df_records
         return {"table": df_records(grouped, req.top_n)}
     return {"figure": _figure(df, req)}
@@ -297,24 +296,18 @@ def _rate_figure(df: pd.DataFrame, req: ChartRequest):
     g = g[g["size"] >= 5].sort_values("mean", ascending=False).head(req.top_n)
     label = "% '{}'".format(event)
     grouped = pd.DataFrame({req.x: g.index, label: (g["mean"] * 100).round(1).values})
-    fig = chart_engine.make_bar(grouped, req.x, label, req.title)
     overall = float(tmp["y"].mean() * 100)
-    fig.add_hline(y=overall, line_dash="dash", line_color="#94A3B8",
-                  annotation_text="overall {:.0f}%".format(overall),
-                  annotation_position="top right",
-                  annotation_font=dict(size=11, color="#94A3B8"),
-                  annotation_bgcolor="rgba(16,18,21,0.85)")
+    with chart_engine.PLOTLY_LOCK:
+        fig = chart_engine.make_bar(grouped, req.x, label, req.title)
+        fig.add_hline(y=overall, line_dash="dash", line_color="#94A3B8",
+                      annotation_text="overall {:.0f}%".format(overall),
+                      annotation_position="top right",
+                      annotation_font=dict(size=11, color="#94A3B8"),
+                      annotation_bgcolor="rgba(16,18,21,0.85)")
     return fig
 
 
 def _figure(df: pd.DataFrame, req: ChartRequest) -> dict:
-    # Held across building, annotating and serialising the figure; see
-    # chart_engine.PLOTLY_LOCK.
-    with chart_engine.PLOTLY_LOCK:
-        return _figure_unlocked(df, req)
-
-
-def _figure_unlocked(df: pd.DataFrame, req: ChartRequest) -> dict:
     t = req.type
     try:
         if t == "rate":
@@ -323,10 +316,7 @@ def _figure_unlocked(df: pd.DataFrame, req: ChartRequest) -> dict:
             fig = chart_engine.make_histogram(df, req.x or req.y, req.nbins, req.title)
         elif t == "heatmap":
             from app.engines.chart_exporter import _measures
-            cols = _measures(df)[:8]
-            if len(cols) < 2:
-                raise HTTPException(422, "Need 2+ measure columns for a heatmap")
-            fig = chart_engine.make_heatmap(df[cols])
+            fig = chart_engine.make_heatmap(df[_measures(df)[:8]])
         elif t == "scatter":
             fig = chart_engine.make_scatter(df, req.x, req.y, req.color, req.title)
         elif t in ("bar", "line", "area", "pie"):
@@ -338,96 +328,18 @@ def _figure_unlocked(df: pd.DataFrame, req: ChartRequest) -> dict:
                          f"share of anything — use sum or count, or a bar chart")
             # A pie needs every group: its slices are shares of the whole, so
             # trimming to the top N first would misstate every percentage.
-            grouped = _aggregate(df, req, limit=(t != "pie"))
+            grouped = chart_engine.aggregate(df, req.x, req.y, req.agg,
+                                             None if t == "pie" else req.top_n)
             if t == "bar":
                 fig = chart_engine.make_bar(grouped, req.x, req.y, req.title)
             elif t == "pie":
                 fig = chart_engine.make_pie(grouped, req.x, req.y, req.title)
             else:
-                fig = chart_engine.make_line(grouped, req.x, req.y, req.title)
-                if t == "area":
-                    fig.update_traces(fill="tozeroy")
-                omitted = grouped.attrs.get("omitted") or []
-                if omitted:
-                    fig.update_xaxes(title_text="{} ({} partial {} excluded)".format(
-                        req.x, " and ".join(omitted), grouped.attrs["period"]))
+                fig = chart_engine.make_line(grouped, req.x, req.y, req.title, fill=t == "area")
         else:
             raise HTTPException(422, f"Unknown chart type '{t}'")
     except KeyError as e:
         raise HTTPException(422, f"Column not found: {e}")
-    return _fig_json(fig)
-
-
-def _drop_partial_periods(out: pd.DataFrame, x: str, rule: str, agg: str,
-                          first: pd.Timestamp, last: pd.Timestamp) -> pd.DataFrame:
-    """Remove a first or last week/month the data only partly covers.
-
-    A sum or count over half a month is about half a month's worth, so a
-    file ending on the 10th drew a final point that looked like revenue
-    collapsing. Means and medians are not biased that way and are left
-    alone, as are daily buckets. What was removed is recorded in
-    `out.attrs["omitted"]` for the caller to state on the chart.
-    """
-    if agg not in ("sum", "count") or rule not in ("W", "ME") or len(out) < 3:
-        return out
-    labels = pd.to_datetime(out[x])
-    if rule == "W":
-        starts = labels - pd.Timedelta(days=6)
-    else:
-        starts = labels - pd.offsets.MonthBegin(1)
-    keep = pd.Series(True, index=out.index)
-    omitted = []
-    first_d, last_d = first.normalize(), last.normalize()
-    # A month the data reaches to within three days counts as complete — the
-    # rule the KPI cards and the report's scorecard use, so a file ending on
-    # 30 December keeps December everywhere. Weeks are short enough that a
-    # missing day matters, so they must be covered fully.
-    slack = pd.Timedelta(days=3 if rule == "ME" else 0)
-    if first_d > starts.iloc[0].normalize() + slack:
-        keep.iloc[0] = False
-        omitted.append("first")
-    if last_d < labels.iloc[-1].normalize() - slack:
-        keep.iloc[-1] = False
-        omitted.append("last")
-    trimmed = out[keep].reset_index(drop=True)
-    trimmed.attrs["omitted"] = omitted
-    trimmed.attrs["period"] = "week" if rule == "W" else "month"
-    return trimmed
-
-
-def _aggregate(df: pd.DataFrame, req: ChartRequest, limit: bool = True) -> pd.DataFrame:
-    x, y, agg = req.x, req.y, req.agg
-    if x not in df.columns or y not in df.columns:
-        raise KeyError(x if x not in df.columns else y)
-    # Both checks used to surface as a 500 from pandas ("cannot insert x,
-    # already exists"; "datetime64 type does not support operation 'sum'").
-    if x == y:
-        raise HTTPException(422, "Pick different columns for x and y")
-    if agg != "count" and not (pd.api.types.is_numeric_dtype(df[y])
-                               and not pd.api.types.is_bool_dtype(df[y])):
-        raise HTTPException(
-            422, f"'{y}' is not numeric, so it cannot be summarised with "
-                 f"{agg} — use count, or pick a numeric column for y")
-    if pd.api.types.is_object_dtype(df[x]):
-        # A mostly-numeric column keeps its non-numeric cells as text
-        # ("Pending"), and grouping on mixed floats and strings fails while
-        # sorting the keys. Group on the values as written.
-        df = df.assign(**{x: df[x].where(df[x].isna(), df[x].astype(str))})
-    if pd.api.types.is_datetime64_any_dtype(df[x]):
-        # resample by sensible period for time axes
-        tmp = df[[x, y]].dropna().set_index(x).sort_index()
-        if tmp.empty:
-            raise HTTPException(422, f"No rows have both '{x}' and '{y}'")
-        span_days = (tmp.index.max() - tmp.index.min()).days or 1
-        # Monthly beyond six months: two years of weekly points was a line of
-        # noise in which no trend could be read.
-        rule = "D" if span_days <= 62 else ("W" if span_days <= 183 else "ME")
-        agg_fn = "count" if agg == "count" else agg
-        out = getattr(tmp[y].resample(rule), agg_fn)().reset_index()
-        return _drop_partial_periods(out, x, rule, agg, tmp.index.min(), tmp.index.max())
-    if agg == "count":
-        out = df.groupby(x, dropna=True)[y].count().reset_index()
-    else:
-        out = df.groupby(x, dropna=True)[y].agg(agg).reset_index()
-    out = out.sort_values(y, ascending=False)
-    return out.head(req.top_n) if limit else out
+    except chart_engine.ChartError as e:
+        raise HTTPException(422, str(e))
+    return chart_engine.as_json(fig)

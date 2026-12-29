@@ -899,7 +899,8 @@ def _dq_note(story, s, T, df: pd.DataFrame, profile, CW):
     # KPI strip
     _kpi_row(story, s, T, [
         {"label": "TOTAL ROWS",    "value": "{:,}".format(len(df)),
-         "sub": "As analysed" if dupes else "No repeated rows",
+         "sub": ("As analysed" if dupes or getattr(profile, "alike_rows", 0)
+                 else "No repeated rows"),
          "color": T["accent"]},
         {"label": "COLUMNS",       "value": str(df.shape[1]),
          "sub": "{} num · {} cat".format(
@@ -1275,11 +1276,13 @@ def _attrition_page(story, s, T, attrition, CW):
     drivers = getattr(attrition, "top_drivers", [])
     if drivers:
         story.append(Paragraph("Attrition Drivers", s["h3"]))
-        rows = [[d.get("factor","")[:18], d.get("type","").title(),
-                 "{:.0f}%".format(d.get("impact",0)), d.get("detail","")[:65]]
-                for d in drivers[:6]]
-        _gtable(story, T, ["Factor","Type","Impact","Finding"],
-                rows, [CW*x for x in [0.22,0.13,0.14,0.51]])
+        rows = [[d["factor"], d["detail"][:1].upper() + d["detail"][1:],
+                 p_eq(d["q_value"]).lstrip("=")] for d in drivers[:6]]
+        _gtable(story, T, ["Factor", "Finding", "Adjusted p"],
+                rows, [CW*x for x in [0.26, 0.57, 0.17]])
+        story.append(Paragraph(
+            "Strongest first, with p adjusted for the number of factors tested. A factor "
+            "that goes with leaving is where to look, not proof of its cause.", s["note"]))
 
     # Dept breakdown
     dept_atr = getattr(attrition, "dept_attrition", {})
@@ -1384,14 +1387,9 @@ def _stats_section(story, s, T, stats_report, CW):
 
     # Correlations: the rank coefficient, as the exhibit plots it, with
     # its p adjusted for the number of pairs tested.
-    from app.engines.story_engine import _is_tautological_pair
-    from app.services.stat_guards import FDR_Q
-    corrs = getattr(stats_report, "correlations", [])
-    sig   = [c for c in corrs
-             if getattr(c, "spearman_p", 1.0) < FDR_Q
-             and abs(getattr(c, "spearman_r", 0)) >= 0.15
-             and not _is_tautological_pair(str(c.col_a), str(c.col_b))]
-    sig.sort(key=lambda c: -abs(c.spearman_r))
+    from app.engines.story_engine import is_obvious_pair
+    sig = [c for c in getattr(stats_report, "correlations", [])
+           if c.is_significant and abs(c.r) >= 0.15 and not is_obvious_pair(c.col_a, c.col_b)]
     if sig:
         story.append(Spacer(1, 2*mm))
         story.append(Paragraph("Measures that move together", s["h3"]))
@@ -1399,8 +1397,8 @@ def _stats_section(story, s, T, stats_report, CW):
         def _strength(r):
             r = abs(r)
             return "Strong" if r >= 0.7 else "Moderate" if r >= 0.4 else "Weak"
-        rows = [[str(c.col_a), str(c.col_b), "{:.2f}".format(c.spearman_r),
-                 p_eq(c.spearman_p).lstrip("="), _strength(c.spearman_r)]
+        rows = [[str(c.col_a), str(c.col_b), "{:.2f}".format(c.r),
+                 p_eq(c.p_value).lstrip("="), _strength(c.r)]
                 for c in sig[:6]]
         _gtable(story, T,
                 ["Measure", "With", "Rank r", "Adjusted p", "Strength"],
@@ -1420,7 +1418,12 @@ def _bi_section(story, s, T, bi_report, CW):
     _sec(story, s, T, "Business Intelligence",
          "Spread, segments and what separates the best from the rest")
 
-    brief = getattr(bi_report, "executive_brief", "")
+    # The first insight leads the section, unless it is one of the
+    # comparisons listed in full below.
+    ki = list(getattr(bi_report, "key_insights", []) or [])
+    kinds = list(getattr(bi_report, "key_insight_kinds", []) or [])
+    kinds += [""] * (len(ki) - len(kinds))
+    brief = getattr(bi_report, "executive_brief", "") if kinds[:1] != ["cohort"] else ""
     if brief:
         _narrative_box(story, s, T, brief)
 
@@ -1438,8 +1441,7 @@ def _bi_section(story, s, T, bi_report, CW):
                 rows, [CW*x for x in [0.22,0.12,0.12,0.12,0.13,0.29]])
 
     # Cohorts
-    sig_c = [c for c in getattr(bi_report, "cohorts", [])
-             if c.is_significant]
+    sig_c = [c for c in getattr(bi_report, "cohorts", []) if c.matters]
     if sig_c:
         story.append(Paragraph("Segments that differ", s["h3"]))
         for c in sig_c[:3]:
@@ -1447,9 +1449,6 @@ def _bi_section(story, s, T, bi_report, CW):
 
     # Key insights not already on the page: the first is the brief above,
     # and the cohort ones restate "Segments that differ" in other words.
-    ki = list(getattr(bi_report, "key_insights", []) or [])
-    kinds = list(getattr(bi_report, "key_insight_kinds", []) or [])
-    kinds += [""] * (len(ki) - len(kinds))
     shown = {" ".join(str(brief).split())} if brief else set()
     rest = [ins for ins, kind in zip(ki, kinds)
             if " ".join(str(ins).split()) not in shown
@@ -1718,10 +1717,8 @@ def _appendix(story, s, T, config, CW, domain: str = "general", df=None,
     story.append(Paragraph(
         "<b>Group differences.</b> Findings compare groups with rank-based "
         "tests, which assume no particular distribution: Mann-Whitney U for "
-        "two groups and Kruskal-Wallis for three or more. The segment "
-        "comparisons under Business Intelligence use Welch's t-test or one-way "
-        "ANOVA where the largest group passes a normality check, and "
-        "Kruskal-Wallis otherwise. Where several comparisons are made, their "
+        "two groups and Kruskal-Wallis for three or more. "
+        "Where several comparisons are made, their "
         "p-values are adjusted for the number made. Categorical association "
         "uses Chi-square with an expected-frequency check.",
         s["body"]))

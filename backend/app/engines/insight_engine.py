@@ -1,6 +1,5 @@
 import logging
 import pandas as pd
-import numpy as np
 from typing import List, Dict
 
 logger = logging.getLogger(__name__)
@@ -31,9 +30,9 @@ def _totals_differ(df: pd.DataFrame, cat: str, num: str) -> bool:
 
 def generate_insights(df: pd.DataFrame) -> List[Dict]:
     insights  = []
-    from app.engines.domains.base import is_id_column
-    num_cols  = [c for c in df.select_dtypes(include="number").columns
-                 if not pd.api.types.is_bool_dtype(df[c]) and not is_id_column(c, df[c])]
+    from app.engines.domains.base import is_id_column, labels_as_text, measure_columns
+    df = labels_as_text(df)
+    num_cols  = measure_columns(df)
     cat_cols  = [c for c in text_columns(df) if not is_id_column(c, df[c])]
     date_cols = df.select_dtypes(include="datetime").columns.tolist()
 
@@ -94,10 +93,25 @@ def generate_insights(df: pd.DataFrame) -> List[Dict]:
             })
 
     # ── 3. Top category ───────────────────────────────────
-    if cat_cols and num_cols:
+    # Totals only of a measure that adds up: the total of a price or an age
+    # is no figure anyone can use. Any other is compared by its typical value.
+    from app.engines.chart_exporter import is_additive
+    summed = next((c for c in num_cols if is_additive(c)), None)
+    if cat_cols and num_cols and not summed:
+        from app.engines.eda_engine import compare_groups
+        for g in compare_groups(df, num_cols[:1], cat_cols[:1])[0]:
+            differs = g.is_significant and g.effect_label != "Negligible"
+            insights.append({
+                "title": (f"'{num_cols[0]}' {'differs by' if differs else 'is much the same across'} "
+                          f"'{cat_cols[0]}'"),
+                "body":  g.interpretation,
+                "type":  "info",
+                "icon":  "📊"
+            })
+    if cat_cols and summed:
         try:
-            grp     = df.groupby(cat_cols[0])[num_cols[0]].sum()
-            total   = df[num_cols[0]].sum()
+            grp     = df.groupby(cat_cols[0])[summed].sum()
+            total   = df[summed].sum()
             # A share only means something when every part is non-negative.
             top_two = grp.nlargest(2)
             # ...and naming a "largest" only means something when it leads:
@@ -106,9 +120,9 @@ def generate_insights(df: pd.DataFrame) -> List[Dict]:
                     and top_two.iloc[0] > top_two.iloc[1]):
                 top     = grp.idxmax()
                 pct     = grp.max() / total * 100
-                if _totals_differ(df, cat_cols[0], num_cols[0]):
+                if _totals_differ(df, cat_cols[0], summed):
                     insights.append({
-                        "title": f"'{top}' has the largest total {num_cols[0]}",
+                        "title": f"'{top}' has the largest total {summed}",
                         "body":  (f"{pct:.1f}% of the total across {len(grp)} "
                                   f"'{cat_cols[0]}' values."),
                         "type":  "info",
@@ -117,7 +131,7 @@ def generate_insights(df: pd.DataFrame) -> List[Dict]:
                 else:
                     # A leader by a margin chance would produce is not one.
                     insights.append({
-                        "title": f"'{num_cols[0]}' is spread about evenly across "
+                        "title": f"'{summed}' is spread about evenly across "
                                  f"'{cat_cols[0]}'",
                         "body":  (f"'{top}' has the most ({pct:.1f}% of the total "
                                   f"across {len(grp)} values), but neither the "
@@ -130,31 +144,16 @@ def generate_insights(df: pd.DataFrame) -> List[Dict]:
             logger.warning("generate_insights: suppressed exception", exc_info=True)
 
     # ── 4. Strong correlation ─────────────────────────────
-    if len(num_cols) >= 2:
-        corr = df[num_cols].corr()
-        mask = np.triu(np.ones(corr.shape), k=1).astype(bool)
-        # pandas 3 keeps NaN through stack(); a constant or empty column
-        # yields only NaN correlations and idxmax() then raised, turning the
-        # whole Insights page into a 500.
-        vals = corr.where(mask).stack().dropna()
-
-        if not vals.empty:
-            pair = vals.abs().idxmax()
-            r    = vals[pair]
-            # |r| > 0.7 happens by chance on a handful of rows; the strongest
-            # of many pairs must also pass a test corrected for all of them.
-            both = df[[pair[0], pair[1]]].dropna()
-            p_r = 1.0
-            if len(both) >= 10:
-                from scipy.stats import pearsonr
-                p_r = float(pearsonr(both[pair[0]], both[pair[1]]).pvalue)
-            if abs(r) > 0.7 and p_r < 0.05 / len(vals):
-                direction = "positively" if r > 0 else "negatively"
-                insights.append({
-                    "title": f"Strong correlation: '{pair[0]}' & '{pair[1]}'",
-                    "body":  f"These columns are {direction} correlated (r = {r:.2f}).",
-                    "type":  "info",
-                    "icon":  "🔗"
-                })
+    from app.engines.domains.base import correlations
+    from app.engines.story_engine import _first_meaningful_corr
+    best = _first_meaningful_corr(correlations(df))
+    if best:
+        insights.append({
+            "title": f"Strong correlation: '{best['col_a']}' & '{best['col_b']}'",
+            "body":  (f"These columns are {best['direction']}ly correlated "
+                      f"(r = {best['r']:.2f})."),
+            "type":  "info",
+            "icon":  "🔗"
+        })
 
     return insights

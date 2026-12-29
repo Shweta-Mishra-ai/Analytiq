@@ -6,7 +6,7 @@ Single source of truth — import from here, never from story_engine directly.
 from __future__ import annotations
 import logging
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional
 
 import numpy as np
 import pandas as pd
@@ -60,6 +60,33 @@ _STRONG_ID_TOKENS = {"id", "ids", "uuid", "guid", "sku", "rowid"}
 # an identifier and left out of every statistic and model: a churn model
 # lost "Number of Support Calls", a revenue model "Price Index".
 _WEAK_ID_TOKENS = {"index", "idx", "code", "ref", "reference", "key", "number", "no"}
+# Whole numbers under one of these names alone ("Store", "Dept No") are
+# labels. Shop numbers were averaged and correlated with sales.
+_LABEL_NAMES = {"store", "shop", "branch", "outlet", "warehouse", "depot", "plant", "site",
+                "dept", "department", "team", "region", "zone", "district", "territory",
+                "ward", "route", "zip", "zipcode", "postcode", "pincode", "country", "state",
+                "city", "channel", "cluster", "segment", "category", "group", "type", "batch",
+                "shift", "gender", "sex"}
+
+
+def names_groups(series) -> bool:
+    """A code that stands for many rows each (shop 7, region_code "N") names a
+    group to compare, not one row."""
+    s = series.dropna()
+    k = s.nunique()
+    return 2 <= k <= 60 and len(s) >= 10 * k
+
+
+def _is_label_number(tokens: set, series) -> bool:
+    import pandas as _pd
+    if (series is None or not _pd.api.types.is_numeric_dtype(series)
+            or _pd.api.types.is_bool_dtype(series)):
+        return False
+    words = tokens - {"", "no", "num", "number"}
+    if len(words) != 1 or not words <= _LABEL_NAMES:
+        return False
+    s = series.dropna()
+    return bool(len(s)) and bool((s == s.round()).all())
 
 
 def _values_look_like_ids(tokens: set, series) -> bool:
@@ -85,7 +112,7 @@ def _values_look_like_ids(tokens: set, series) -> bool:
     whole = bool((s == s.round()).all())
     if not whole:
         return False
-    if tokens & {"code", "ref", "reference"}:
+    if tokens & {"code", "ref", "reference", "key"}:
         return True          # numeric codes are labels, not quantities
     return s.nunique() >= 0.9 * len(s)
 
@@ -106,10 +133,12 @@ def is_id_column(col: str, series=None) -> bool:
     import re as _re
     name = _re.sub(r'(?<=[a-z0-9])(?=[A-Z])', ' ', str(col)).lower()
     tokens = set(_re.split(r'[^a-z0-9]+', name))
-    if tokens & _STRONG_ID_TOKENS:
-        return True
-    if tokens & _WEAK_ID_TOKENS and _values_look_like_ids(tokens, series):
-        return True
+    if (tokens & _STRONG_ID_TOKENS or _is_label_number(tokens, series)
+            or (tokens & _WEAK_ID_TOKENS and _values_look_like_ids(tokens, series))):
+        # "region_code" with four values is the main way to group the file.
+        # It was left out of every comparison as an identifier.
+        from app.services.dtypes import is_text_dtype
+        return series is None or not (is_text_dtype(series) and names_groups(series))
     # An order or invoice number named only for what it numbers ("Invoice",
     # "Order", "Receipt") is still an identifier when its values are text.
     # Not "Invoice Amount" or "Order Total": a measure word makes it one.
@@ -136,6 +165,85 @@ def is_id_column(col: str, series=None) -> bool:
     return False
 
 
+# The part of a date a whole number under each name stands for.
+_CALENDAR = {"year": (1900, 2100), "yr": (1900, 2100), "month": (1, 12), "quarter": (1, 4),
+             "qtr": (1, 4), "week": (1, 53), "weekday": (0, 7), "dow": (0, 7), "day": (0, 31),
+             "hour": (0, 23), "hr": (0, 23)}
+_CALENDAR_WITH = {"", "no", "num", "number", "of", "the", "in", "order", "sale", "sales",
+                  "invoice", "transaction", "booking", "purchase", "fiscal", "calendar",
+                  "report", "start", "end"} | set(_CALENDAR)
+
+
+def is_calendar_number(col, series) -> bool:
+    """A year, month, weekday or hour written as a number, few enough to
+    compare by. "Average month 6.4" is not a figure; the busiest month is."""
+    import re as _re
+
+    import pandas as _pd
+    from app.services.column_roles import role_of
+    if (not _pd.api.types.is_numeric_dtype(series) or _pd.api.types.is_bool_dtype(series)
+            or role_of(col, series)):
+        return False
+    name = _re.sub(r'(?<=[a-z0-9])(?=[A-Z])', ' ', str(col)).lower()
+    tokens = set(_re.split(r'[^a-z0-9]+', name))
+    parts = tokens & set(_CALENDAR)
+    if not parts or not tokens <= _CALENDAR_WITH:
+        return False
+    s = series.dropna()
+    if s.empty or not (s == s.round()).all() or s.nunique() > 60:
+        return False
+    return any(low <= s.min() and s.max() <= high for low, high in (_CALENDAR[t] for t in parts))
+
+
+def _only_a_label(col, series) -> bool:
+    """True or false, 0/1, 1/2, or a part of a date."""
+    import pandas as _pd
+    from app.services.column_roles import role_of
+    if _pd.api.types.is_bool_dtype(series):
+        return True
+    if not _pd.api.types.is_numeric_dtype(series) or role_of(col, series):
+        return False
+    if series.nunique() == 2:
+        return {float(v) for v in series.dropna().unique()} in ({0., 1.}, {1., 2.}, {-1., 1.})
+    return is_calendar_number(col, series)
+
+
+def measure_columns(df) -> List[str]:
+    """The columns that hold a quantity: numbers that are not identifiers,
+    0/1 flags or parts of a date."""
+    import pandas as _pd
+    return [c for c in df.columns
+            if _pd.api.types.is_numeric_dtype(df[c]) and not _pd.api.types.is_bool_dtype(df[c])
+            and not is_id_column(c, df[c]) and not _only_a_label(c, df[c])]
+
+
+def group_columns(df) -> List[str]:
+    """The columns that split the rows into groups large enough to compare."""
+    from app.services.dtypes import is_categorical_like
+    found = []
+    for c in df.columns:
+        s = df[c]
+        if (is_categorical_like(s) and not is_id_column(c, s)) or _only_a_label(c, s):
+            k = s.nunique()
+            if 2 <= k <= 60 and s.notna().sum() >= 5 * k:
+                found.append(c)
+    return found
+
+
+def labels_as_text(df):
+    """The table with its flags and parts of a date as text, so that groups
+    are compared by them and nothing averages them."""
+    import pandas as _pd
+    from app.services.column_roles import as_labels
+    out = df.copy(deep=False)
+    for c in df.columns:
+        if _pd.api.types.is_bool_dtype(df[c]):
+            out[c] = df[c].map({True: "Yes", False: "No"}).astype("str")
+        elif _only_a_label(c, df[c]):
+            out[c] = as_labels(df[c])
+    return out
+
+
 def duplicated_key(df) -> "tuple[str, int] | None":
     """The row key that repeats when it should not: (column, repeats).
 
@@ -147,7 +255,8 @@ def duplicated_key(df) -> "tuple[str, int] | None":
     as the key when the table records no events (no date column: one row
     per entity is expected), or when it is nearly unique — a few repeats in
     a column of distinct values is a duplicate, while systematic repetition
-    alongside a date is the same customer coming back.
+    alongside a date is the same customer coming back. An identifier that
+    stands for two rows or more on average names what the rows are about.
     """
     ids = []
     for col in df.columns:
@@ -164,7 +273,7 @@ def duplicated_key(df) -> "tuple[str, int] | None":
     has_events = any(str(t).startswith("datetime") for t in df.dtypes)
     for col, s in ids:
         repeats = int(s.duplicated().sum())
-        if repeats and (not has_events or s.nunique() >= 0.9 * len(s)):
+        if repeats and s.nunique() >= (0.9 if has_events else 0.5) * len(s):
             return str(col), repeats
     return None
 
@@ -339,6 +448,60 @@ def _corr_entry(a, b, r: float, p: float) -> Dict:
             "significant": p < 0.05}
 
 
+def ranks_among(values: np.ndarray, order: np.ndarray, keep: np.ndarray) -> np.ndarray:
+    """The ranks of values[keep] among themselves, ties sharing their average,
+    from the sort order of the whole column."""
+    rows = order[keep[order]]
+    v = values[rows]
+    first = np.flatnonzero(np.r_[True, v[1:] != v[:-1]])
+    size = np.diff(np.r_[first, len(v)])
+    out = np.empty(len(values))
+    out[rows] = np.repeat(first + (size + 1) / 2, size)
+    return out[keep]
+
+
+def _p_of_r(r, n):
+    """The p-value of a rank correlation, by the t-approximation SciPy uses."""
+    r = np.asarray(r, dtype=float)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        t = r * np.sqrt((n - 2) / (1 - r * r))
+    return np.where(np.abs(r) >= 1.0, 0.0, 2 * scipy_stats.t.sf(np.abs(t), n - 2))
+
+
+# Pairs with gaps are ranked again on exactly the rows they share, strongest
+# first: this many of them, and more while the rows ranked stay below this.
+_EXACT_PAIRS, _EXACT_ROWS = 50, 20_000_000
+
+
+def _rank_correlations(df: pd.DataFrame, cols: List[str]):
+    """(r, n) as matrices: every pair of columns correlated by rank on the
+    rows both have, each column ranked once on its own values.
+
+    Exact where neither column has gaps, and close where one has: within a
+    few hundredths, or a tenth when what is missing depends on the value. A
+    sum over the rows, so it is taken a block at a time and the table is
+    never held in memory a second time in full precision."""
+    ranks = np.empty((len(df), len(cols)), dtype=np.float32)     # exact to 8 million rows
+    for j, c in enumerate(cols):
+        ranks[:, j] = df[c].rank().to_numpy()
+    k, middle = len(cols), len(df) / 2
+    n, sx, sxx, sxy = (np.zeros((k, k)) for _ in range(4))
+    for start in range(0, len(df), 50_000):
+        block = ranks[start:start + 50_000].astype(float) / middle - 1     # from -1 to 1
+        has = (~np.isnan(block)).astype(float)
+        block = np.nan_to_num(block, copy=False)
+        n += has.T @ has
+        sx += block.T @ has             # a's sum over the rows b has too
+        sxx += (block * block).T @ has
+        sxy += block.T @ block
+    with np.errstate(divide="ignore", invalid="ignore"):
+        spread = sxx - sx * sx / n
+        r = (sxy - sx * sx.T / n) / np.sqrt(spread * spread.T)
+        # Constant on the rows they share: there is nothing to correlate.
+        r[np.minimum(spread, spread.T) <= 1e-9 * n] = np.nan
+    return np.clip(r, -1.0, 1.0), n
+
+
 def correlations(df: pd.DataFrame, min_r: float = 0.25) -> List[Dict]:
     """
     Spearman correlations — robust to non-normal distributions.
@@ -350,61 +513,45 @@ def correlations(df: pd.DataFrame, min_r: float = 0.25) -> List[Dict]:
     the pairs that passed it, or not at all, let a chance correlation on a
     small file into the executive summary as "'X' and 'Y' rise together".
 
-    Columns with no missing values are ranked once and correlated as one
-    matrix, with p-values from the same t-approximation scipy uses. Called
-    pair by pair, 120 columns meant 7,140 calls to spearmanr and 50 s
-    before a report could start. Pairs involving a column with gaps are
-    still computed one at a time on the rows both have.
+    All pairs are correlated at once. A pair with gaps is ranked again on
+    the rows both have, as SciPy does, if it is among the strongest: done for
+    every pair, 500 columns with gaps took over a minute.
     """
     # Identifiers must not be correlated (a 'Response ID vs X' correlation is
     # spurious). Exclude them up front.
-    num_cols = [c for c in df.select_dtypes(include="number").columns
-                if not is_id_column(c, df[c]) and not pd.api.types.is_bool_dtype(df[c])]
-    if len(num_cols) < 2:
+    cols = [c for c in df.select_dtypes(include="number").columns
+            if not is_id_column(c, df[c]) and not pd.api.types.is_bool_dtype(df[c])
+            and df[c].nunique(dropna=True) >= 2 and not is_calendar_number(c, df[c])]
+    if len(cols) < 2:
         return []
-    results = []
-    complete = [c for c in num_cols if df[c].notna().all() and df[c].nunique() >= 2]
-    gappy = [c for c in num_cols if c not in complete and df[c].nunique(dropna=True) >= 2]
+    R, N = _rank_correlations(df, cols)
+    a, b = np.triu_indices(len(cols), k=1)
+    keep = np.isfinite(R[a, b]) & (N[a, b] >= 10)
+    a, b = a[keep], b[keep]
+    r, n = R[a, b], N[a, b]
 
-    n = len(df)
-    if len(complete) >= 2 and n >= 10:
-        ranks = df[complete].rank().to_numpy(dtype=float)
-        with np.errstate(invalid="ignore", divide="ignore"):
-            R = np.corrcoef(ranks, rowvar=False)
-        iu, ju = np.triu_indices(len(complete), k=1)
-        rs = R[iu, ju]
-        keep = np.isfinite(rs)
-        iu, ju, rs = iu[keep], ju[keep], np.clip(rs[keep], -1.0, 1.0)
-        with np.errstate(divide="ignore", invalid="ignore"):
-            ts = rs * np.sqrt((n - 2) / (1 - rs * rs))
-        ps = np.where(np.abs(rs) >= 1.0, 0.0, 2 * scipy_stats.t.sf(np.abs(ts), n - 2))
-        for i, j, r, p in zip(iu, ju, rs, ps):
-            results.append(_corr_entry(complete[i], complete[j], float(r), float(p)))
+    gaps = N[a, a] != N[b, b]
+    gaps |= n != N[a, a]
+    strongest = np.argsort(-np.abs(r), kind="stable")
+    strongest = strongest[gaps[strongest] & (np.abs(r[strongest]) >= min_r - 0.15)]
+    strongest = strongest[:max(_EXACT_PAIRS, _EXACT_ROWS // len(df))]
+    column = {}
+    for i in strongest:
+        for j in (a[i], b[i]):
+            if j not in column:
+                v = df[cols[j]].to_numpy(dtype=float, na_value=np.nan)
+                column[j] = v, np.argsort(v, kind="stable"), ~np.isnan(v)
+        (va, order_a, has_a), (vb, order_b, has_b) = column[a[i]], column[b[i]]
+        both = has_a & has_b
+        r[i] = np.clip(np.corrcoef(ranks_among(va, order_a, both),
+                                   ranks_among(vb, order_b, both))[0, 1], -1.0, 1.0)
 
-    for a in gappy:
-        for b in complete + gappy:
-            if b == a or (b in gappy and gappy.index(b) < gappy.index(a)):
-                continue
-            common = df[[a, b]].dropna()
-            if len(common) < 10:
-                continue
-            # A constant column has no variance — Spearman is undefined (NaN)
-            # and SciPy emits ConstantInputWarning. Skip it at the source.
-            if common[a].nunique() < 2 or common[b].nunique() < 2:
-                continue
-            try:
-                r, p = scipy_stats.spearmanr(common[a], common[b])
-                r = float(r)
-                if np.isnan(r):
-                    continue
-                results.append(_corr_entry(a, b, r, float(p)))
-            except Exception:
-                logger.warning("Spearman failed for %s/%s", a, b, exc_info=True)
-    if results:
-        from app.services.stat_guards import FDR_Q, bh_adjust
-        for e, q in zip(results, bh_adjust([e["p"] for e in results])):
-            e["q"] = round(float(q), 6)
-            e["significant"] = bool(q < FDR_Q)
+    results = [_corr_entry(cols[i], cols[j], float(x), float(p))
+               for i, j, x, p in zip(a, b, r, _p_of_r(r, n))]
+    from app.services.stat_guards import FDR_Q, bh_adjust
+    for e, q in zip(results, bh_adjust([e["p"] for e in results])):
+        e["q"] = round(float(q), 6)
+        e["significant"] = bool(q < FDR_Q)
     results = [e for e in results if abs(e["r"]) >= min_r]
     results.sort(key=lambda x: abs(x["r"]), reverse=True)
     return results

@@ -66,19 +66,20 @@ def test_the_starting_point_is_the_detected_role_of_every_column(client):
 # ── confirmed roles reach the analyses ────────────────────
 
 def test_a_number_used_as_a_label_stops_being_analysed_as_a_measure(client):
-    ds = _upload(client, _stores())
+    # "branch" is known as a label by its name; "floor" is not.
+    ds = _upload(client, _stores().rename(columns={"branch": "floor"}))
     before = client.get(f"/api/analytics/{ds}/stats").json()
-    assert "branch" in before["numeric_cols"]
+    assert "floor" in before["numeric_cols"]
     roles = {n: {"role": c["role"], "direction": c["direction"]}
              for n, c in _roles(client, ds).items()}
-    roles["branch"] = {"role": "category", "direction": 0}
+    roles["floor"] = {"role": "category", "direction": 0}
     assert _save(client, ds, roles).status_code == 200
     after = client.get(f"/api/analytics/{ds}/stats").json()
-    assert "branch" not in after["numeric_cols"]
-    assert "branch" in after["categorical_cols"]
+    assert "floor" not in after["numeric_cols"]
+    assert "floor" in after["categorical_cols"]
     # Labels, not 7.0
     preview = client.get(f"/api/datasets/{ds}/preview?rows=5").json()
-    assert all("." not in str(r["branch"]) for r in preview["records"])
+    assert all("." not in str(r["floor"]) for r in preview["records"])
 
 
 def test_a_confirmed_identifier_is_excluded_and_a_wrong_guess_is_overruled(client):

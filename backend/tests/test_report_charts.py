@@ -26,7 +26,7 @@ def _hr(n=400, seed=7):
     return pd.DataFrame({
         "employee_id": np.arange(1, n + 1),
         "department": dept,
-        "salary": rng.normal(60_000, 12_000, n).round(0),
+        "salary": (rng.normal(60_000, 12_000, n) + 9_000 * (dept == "HR")).round(0),
         "tenure_years": rng.integers(0, 20, n),
         "hire_date": pd.date_range("2010-01-01", periods=n, freq="9D"),
         "attrition": np.where(rng.random(n) < np.where(dept == "Sales", 0.35, 0.12), "Yes", "No"),

@@ -19,11 +19,11 @@ import pandas as pd
 import pytest
 
 from app.services.stat_guards import (
-    apply_fdr,
     bh_adjust,
     chi2_association,
     chi2_validity,
     cramers_v,
+    significant_findings,
 )
 
 
@@ -85,14 +85,20 @@ def test_bh_adjust_is_monotone_and_never_below_raw_p():
     assert q == sorted(q), "q-values are not monotone in p"
 
 
-def test_apply_fdr_annotates_without_dropping():
-    out = apply_fdr([{"p": 0.01}, {"p": 0.6}])
-    assert len(out) == 2
-    assert all("q" in f for f in out)
+def test_every_test_made_counts_against_a_finding_not_only_those_that_look_good():
+    """p = 0.01 is a finding when it is the only thing tested, and is not when
+    nineteen other columns were tried first. Only columns already past 0.05
+    were corrected, so more than half of all random tables had a "driver"."""
+    assert significant_findings([(0.01, {"factor": "a"})]) == [
+        {"factor": "a", "q_value": pytest.approx(0.01)}]
+    others = [(p, None) for p in np.linspace(0.05, 0.95, 19)]
+    assert significant_findings([(0.01, {"factor": "a"})] + others) == []
+    kept, = significant_findings([(0.001, {"factor": "a"})] + others)
+    assert kept["q_value"] == pytest.approx(0.02)
 
 
-def test_apply_fdr_on_empty_family():
-    assert apply_fdr([]) == []
+def test_no_tests_made_is_no_findings():
+    assert significant_findings([]) == []
 
 
 # ══════════════════════════════════════════════════════════
@@ -174,7 +180,7 @@ def test_root_cause_states_the_direction_the_numbers_show():
     drivers = {d["factor"]: d for d in analyze_root_cause(df, "score").drivers}
     d = drivers["absences"]
     assert d["low_mean"] > d["high_mean"]
-    assert "'absences' averages 17.3 there against 7.56 for the rest" in d["detail"]
+    assert "'absences' averages 17.30 there against 7.56 for the rest" in d["detail"]
     assert "higher" in d["detail"]
     assert "emp_id" not in drivers
 
@@ -199,7 +205,11 @@ def test_bi_reads_lower_is_better_metrics_the_right_way_round():
                        "complaints": rng.poisson(np.where(reg == "G", 6, 1)),
                        "cost": rng.gamma(2, 50, n)})
     rc = analyze_root_cause(df, "complaints")
-    assert "highest 25% of 'complaints'" in rc.group_label    # the worst are the high ones
+    # The worst are the high ones, and the label gives the share of records it
+    # covers: "25%" was printed whatever share had two complaints or more.
+    share = rc.n_low_performers / n * 100
+    assert rc.group_label == f"the highest {share:.0f}% of 'complaints'" and 15 < share < 35
+    assert (df.complaints >= rc.low_performer_threshold).sum() == rc.n_low_performers
     health = {s.segment_name: s for s in analyze_segment_health(df, "region", ["complaints"])}
     assert min(health.values(), key=lambda s: s.health_score).segment_name == "G"
 

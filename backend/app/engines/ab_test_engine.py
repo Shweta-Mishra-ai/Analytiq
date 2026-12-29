@@ -76,6 +76,12 @@ class ABTestResult:
 #  SAMPLE SIZE / POWER
 # ══════════════════════════════════════════════════════════
 
+def _shown(x: float) -> float:
+    """Four decimals; below 1, four significant digits. A click rate of
+    0.000412 against 0.000431 was given as 0.0004 against 0.0004."""
+    return round(x, 4) if abs(x) >= 1 else float("{:.4g}".format(x))
+
+
 def required_sample_size(
     baseline_rate: float,
     min_detectable_effect_pct: float = 10.0,
@@ -268,13 +274,13 @@ def run_conversion_test(
         variant_a_name=variant_a_name, variant_b_name=variant_b_name,
         n_a=n_a, n_b=n_b,
         conversions_a=conversions_a, conversions_b=conversions_b,
-        rate_a=round(rate_a, 4), rate_b=round(rate_b, 4),
+        rate_a=_shown(rate_a), rate_b=_shown(rate_b),
         test_used=test_used, statistic=round(statistic, 4),
         p_value=round(float(p_value), 6), is_significant=is_sig,
         confidence_level=confidence_level,
         relative_uplift=round(relative_uplift, 2),
-        absolute_diff=round(diff, 4),
-        ci_lower=round(ci_lower, 4), ci_upper=round(ci_upper, 4),
+        absolute_diff=_shown(diff),
+        ci_lower=_shown(ci_lower), ci_upper=_shown(ci_upper),
         power=round(power, 3) if power else None,
         min_detectable_effect=min_n,
         sample_size_adequate=sample_adequate,
@@ -441,15 +447,15 @@ def run_continuous_test(
         test_type="continuous", metric_name=metric_name,
         variant_a_name=variant_a_name, variant_b_name=variant_b_name,
         n_a=len(a), n_b=len(b),
-        mean_a=round(mean_a, 4), mean_b=round(mean_b, 4),
-        std_a=round(std_a, 4), std_b=round(std_b, 4),
-        median_a=round(med_a, 4), median_b=round(med_b, 4),
+        mean_a=_shown(mean_a), mean_b=_shown(mean_b),
+        std_a=_shown(std_a), std_b=_shown(std_b),
+        median_a=_shown(med_a), median_b=_shown(med_b),
         test_used=test_used, statistic=round(float(stat), 4),
         p_value=round(float(p_value), 6), is_significant=is_sig,
         confidence_level=confidence_level,
         relative_uplift=round(relative_uplift, 2),
-        absolute_diff=round(diff, 4),
-        ci_lower=round(ci_lower, 4), ci_upper=round(ci_upper, 4),
+        absolute_diff=_shown(diff),
+        ci_lower=_shown(ci_lower), ci_upper=_shown(ci_upper),
         power=round(power, 3) if power else None,
         sample_size_adequate=(power or 0) >= 0.8,
         verdict=verdict, recommendation=recommendation,

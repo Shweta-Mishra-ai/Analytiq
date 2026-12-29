@@ -37,17 +37,17 @@ SCHEMA:
 {{"tool": "<name>", "params": {{...}}, "explanation": "<plain English>"}}
 
 AVAILABLE TOOLS:
-  aggregate       → group_col, value_col, agg_func (sum|mean|count|max|min)
-  filter          → column, operator (>|<|==|!=|contains), value
+  aggregate       → group_col, value_col, agg_func (sum|mean|median|count|max|min)
+  filter          → column, operator (>|>=|<|<=|==|!=|contains), value (a date as YYYY-MM-DD)
   top_n           → sort_col, n, ascending (true|false)
   describe_column → column
   correlation     → col_a, col_b
   count_values    → column
-  plot_bar        → x, y, title
-  plot_line       → x, y, title
-  plot_scatter    → x, y, color (optional), title
-  plot_histogram  → column, nbins, title
-  plot_pie        → names_col, values_col, title
+  plot_bar        → x, y (leave out to count rows), agg (sum|mean|median|count|max|min)
+  plot_line       → x, y, agg (sum|mean|median|count|max|min)
+  plot_scatter    → x, y, color (optional)
+  plot_histogram  → column, nbins
+  plot_pie        → names_col, values_col (leave out to count rows)
   plot_heatmap    → (no params needed)
   none            → (when nothing matches)
 

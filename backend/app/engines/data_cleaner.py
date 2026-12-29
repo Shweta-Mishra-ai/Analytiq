@@ -7,6 +7,7 @@ import numpy as np
 from dataclasses import dataclass, field
 from typing import List, Dict, Any
 from app.services.dtypes import is_text_dtype
+from app.services.duplicates import repeated_rows
 from app.services.wording import agree, count
 
 logger = logging.getLogger(__name__)
@@ -236,8 +237,16 @@ def auto_clean(df: pd.DataFrame) -> tuple[pd.DataFrame, CleaningReport]:
                        sql="ALTER TABLE {{table}} DROP COLUMN {};".format(_q(c)))
 
     # ── 4. Remove duplicate rows ───────────────────────────
+    # Only copies. In a short survey most answers equal somebody else's, and
+    # removing those removes people.
     n_before = len(df)
-    df.drop_duplicates(inplace=True)
+    repeats = repeated_rows(df)
+    if repeats.copies:
+        df.drop_duplicates(inplace=True)
+    elif repeats.alike:
+        report.add("(whole row)", "{:,} rows equal to another row".format(repeats.alike),
+                   "kept: with so few possible rows, records can be alike",
+                   n_before, n_before)
     n_after = len(df)
     dupes_removed = n_before - n_after
     report.duplicates_removed = dupes_removed

@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { apiGet } from '../api/client'
 import { useApp } from '../store/app'
+import { num, pValue } from '../format'
 import { ErrorBox, NeedData, PageHeader, Panel, Spinner } from '../components/Ui'
 
 interface Univariate {
@@ -41,7 +42,6 @@ interface GroupComparison {
   is_significant: boolean
   effect_label?: string
   interpretation: string
-  post_hoc: string[]
 }
 
 interface Vif {
@@ -64,15 +64,30 @@ interface EdaReport {
   n_rows: number
   n_cols: number
   univariate: Record<string, Univariate>
+  /** The strongest of the pairs, and of the comparisons, that were tested. */
   correlations: Bivariate[]
+  pairs_tested: number
+  pairs_linked: number
   group_comparisons: GroupComparison[]
+  groups_tested: number
+  groups_different: number
   multicollinearity: Vif[]
   time_series: TimeSeries[]
   key_findings: string[]
   warnings: string[]
 }
 
-const sig = (p: number) => (p < 0.001 ? 'p < 0.001' : `p = ${p.toFixed(3)}`)
+// p here is adjusted for every pair or comparison that was tested.
+const sig = (p: number) => pValue(p, 'adjusted p')
+// The server stops at 1,000: identical columns have no finite figure.
+const vif = (v: number) => (v >= 1000 ? 'over 1,000' : v.toFixed(1))
+
+/** "7 of 45 pairs of measures are linked by more than chance; the 5 strongest:" */
+function counted(found: number, tested: number, what: string, does: string, shown: number) {
+  if (!found) return `None of the ${tested.toLocaleString()} ${what} ${does} by more than chance.`
+  const more = found > shown ? ` The ${shown} strongest:` : ''
+  return `${found.toLocaleString()} of ${tested.toLocaleString()} ${what} ${does} by more than chance.${more}`
+}
 
 export default function EdaPage() {
   const dataset = useApp((s) => s.dataset)
@@ -90,6 +105,9 @@ export default function EdaPage() {
   }, [ds])
 
   if (!dataset) return <NeedData />
+
+  const linked = report?.correlations.filter((c) => c.is_significant) ?? []
+  const different = report?.group_comparisons.filter((g) => g.is_significant) ?? []
 
   return (
     <div className="page">
@@ -116,6 +134,14 @@ export default function EdaPage() {
             </Panel>
           )}
 
+          {report.warnings.length > 0 && (
+            <ul className="space-y-1 text-xs text-mute">
+              {report.warnings.map((w, i) => (
+                <li key={i}>{w}</li>
+              ))}
+            </ul>
+          )}
+
           <Panel title="Univariate analysis">
             <div className="overflow-x-auto">
               <table className="w-full text-left text-xs">
@@ -132,14 +158,14 @@ export default function EdaPage() {
                   {Object.values(report.univariate).map((u) => (
                     <tr key={u.column} className="border-t border-edge/60 text-mute">
                       <td className="px-2 py-2 font-semibold text-ink">{u.column}</td>
-                      <td className="px-2 py-2">{u.mean?.toLocaleString(undefined, { maximumFractionDigits: 2 }) ?? '—'}</td>
-                      <td className="px-2 py-2">{u.median?.toLocaleString(undefined, { maximumFractionDigits: 2 }) ?? '—'}</td>
-                      <td className="px-2 py-2">{u.std?.toLocaleString(undefined, { maximumFractionDigits: 2 }) ?? '—'}</td>
+                      <td className="px-2 py-2">{num(u.mean)}</td>
+                      <td className="px-2 py-2">{num(u.median)}</td>
+                      <td className="px-2 py-2">{num(u.std)}</td>
                       <td className="px-2 py-2">{u.skew_label ?? '—'}</td>
                       <td className="px-2 py-2">{u.normality_verdict ?? '—'}</td>
                       <td className="px-2 py-2">
                         {u.outliers_iqr > 0 ? (
-                          <span className="text-amber">{u.outliers_iqr} ({u.outlier_pct.toFixed(1)}%)</span>
+                          <span className="text-amber">{u.outliers_iqr.toLocaleString()} ({u.outlier_pct.toFixed(1)}%)</span>
                         ) : ('0')}
                       </td>
                       <td className="px-2 py-2">{u.best_fit_dist ?? '—'}</td>
@@ -151,10 +177,13 @@ export default function EdaPage() {
             </div>
           </Panel>
 
-          {report.correlations.length > 0 && (
-            <Panel title="Significant relationships">
+          {report.pairs_tested > 0 && (
+            <Panel title="Relationships between measures">
+              <p className="mb-3 text-xs text-mute">
+                {counted(report.pairs_linked, report.pairs_tested, 'pairs of measures', 'move together', linked.length)}
+              </p>
               <div className="space-y-2">
-                {report.correlations.map((c, i) => (
+                {linked.map((c, i) => (
                   <div key={i} className="rounded-lg bg-panel2 px-3 py-2 text-xs">
                     <div className="font-semibold text-ink">
                       {c.col_a} ↔ {c.col_b}
@@ -170,24 +199,22 @@ export default function EdaPage() {
             </Panel>
           )}
 
-          {report.group_comparisons.length > 0 && (
+          {report.groups_tested > 0 && (
             <Panel title="Group comparisons">
+              <p className="mb-3 text-xs text-mute">
+                {counted(report.groups_different, report.groups_tested, 'comparisons between groups', 'differ', different.length)}
+              </p>
               <div className="space-y-2">
-                {report.group_comparisons.map((g, i) => (
+                {different.map((g, i) => (
                   <div key={i} className="rounded-lg bg-panel2 px-3 py-2 text-xs">
                     <div className="font-semibold text-ink">
                       {g.numeric_col} across {g.group_col}
                       <span className="ml-2 font-normal text-mute">
-                        {g.test_used} · {sig(g.p_value)} ·{' '}
-                        {g.is_significant ? (
-                          <span className="text-teal">significant</span>
-                        ) : ('not significant')}
+                        {g.test_used} · {sig(g.p_value)}
+                        {g.effect_label && ` · ${g.effect_label} effect`}
                       </span>
                     </div>
                     <div className="mt-0.5 text-mute">{g.interpretation}</div>
-                    {g.post_hoc.length > 0 && (
-                      <div className="mt-1 text-mute">{g.post_hoc.join(' · ')}</div>
-                    )}
                   </div>
                 ))}
               </div>
@@ -205,7 +232,7 @@ export default function EdaPage() {
                         v.verdict === 'OK' ? 'text-teal'
                           : v.verdict === 'Moderate' ? 'text-amber' : 'text-rose'
                       }>
-                        VIF {v.vif.toFixed(1)} — {v.verdict}
+                        VIF {vif(v.vif)} — {v.verdict}
                       </span>
                     </div>
                   ))}
@@ -221,7 +248,7 @@ export default function EdaPage() {
                         {t.column} <span className="font-normal text-mute">over {t.date_col}</span>
                       </div>
                       <div className="mt-0.5 text-mute">
-                        Trend: {t.trend ?? '—'} · Stationary: {t.is_stationary === null ? '—' : t.is_stationary ? 'yes' : 'no'}
+                        Trend: {t.trend ?? '—'} · Stationary: {t.is_stationary == null ? '—' : t.is_stationary ? 'yes' : 'no'}
                         {t.seasonality && ` · ${t.seasonality}`}
                       </div>
                       <div className="mt-0.5 text-mute">{t.interpretation}</div>

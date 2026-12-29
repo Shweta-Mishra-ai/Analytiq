@@ -22,6 +22,7 @@ from app.engines.outliers import HEAVY_SKEW  # noqa: E402
 # ══════════════════════════════════════════════════════════
 
 from app.services.dtypes import text_columns
+from app.services.duplicates import repeated_rows
 from app.services.wording import agree, count
 
 
@@ -90,6 +91,8 @@ class DatasetProfile:
     # Summary for quick access
     n_issues:              int = 0
     data_quality_grade:    str = "A"    # A/B/C/D/F
+    # Rows equal to another one without being a copy of it (duplicates.py).
+    alike_rows:            int = 0
 
 
 # ══════════════════════════════════════════════════════════
@@ -390,9 +393,11 @@ def _missing_measures(df: pd.DataFrame) -> List[str]:
 def _generate_recommendations(
     profiles:     List[ColumnProfile],
     dup_rows:     int,
+    alike_rows:   int,
     missing:      int,
     total:        int,
     n_rows:       int,
+    identifiers:  set,
 ) -> List[str]:
     """
     Senior analyst level recommendations.
@@ -408,6 +413,11 @@ def _generate_recommendations(
             "{:,} duplicate rows ({:.1f}% of the data) — remove them before "
             "analysis; they inflate counts and totals.".format(dup_rows, dup_pct)
         )
+    elif alike_rows:
+        recs.append(
+            "{} the same as another in every column. With so few possible rows that is "
+            "expected, so all of them are counted.".format(
+                count(alike_rows, "row") + " " + agree(alike_rows, "is", "are")))
 
     # Critical: High missing overall
     miss_pct_overall = missing / max(total, 1) * 100
@@ -426,12 +436,11 @@ def _generate_recommendations(
     id_cols     = []
     const_cols  = []
 
-    from app.engines.domains.base import is_id_column
     id_gaps = []
     for p in profiles:
         if p.is_constant:
             const_cols.append(p.name)
-        elif p.is_id_like or is_id_column(p.name):
+        elif p.name in identifiers:
             # "Customer ID" stored as a number with blanks is still an
             # identifier: "fill it with the median" would hand the blank
             # rows to a customer who never placed them.
@@ -594,7 +603,8 @@ def profile_dataset(df: pd.DataFrame) -> DatasetProfile:
 
     total_cells   = df.shape[0] * df.shape[1]
     missing_cells = int(df.isnull().sum().sum())
-    dup_rows      = int(df.duplicated().sum())
+    repeats       = repeated_rows(df)
+    dup_rows      = repeats.copies
 
     # ── Profile each column ────────────────────────────────
     col_profiles = []
@@ -629,8 +639,11 @@ def profile_dataset(df: pd.DataFrame) -> DatasetProfile:
     high_outlier     = [p.name for p in col_profiles if p.outlier_pct > 10]
 
     # ── Recommendations ───────────────────────────────────
+    from app.engines.domains.base import is_id_column
     recs     = _generate_recommendations(
-        col_profiles, dup_rows, missing_cells, total_cells, len(df))
+        col_profiles, dup_rows, repeats.alike, missing_cells, total_cells, len(df),
+        identifiers={p.name for p in col_profiles
+                     if p.is_id_like or is_id_column(p.name, df[p.name])})
     # A measure missing on many rows, said first: its totals and averages
     # cover only part of the data. "87.6% of cells are filled" hid a profit
     # column missing on 37% of rows and on 92% of one region's.
@@ -644,6 +657,7 @@ def profile_dataset(df: pd.DataFrame) -> DatasetProfile:
         missing_cells=missing_cells,
         missing_pct=round(missing_cells / max(total_cells, 1) * 100, 1),
         duplicate_rows=dup_rows,
+        alike_rows=repeats.alike,
         duplicate_pct=round(dup_rows / max(len(df), 1) * 100, 1),
         overall_quality_score=overall,
         column_profiles=col_profiles,

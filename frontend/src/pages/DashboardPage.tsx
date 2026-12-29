@@ -166,8 +166,10 @@ export default function DashboardPage() {
     const col = t.x
     if (!col || !catFields.has(col)) return
     const value = (pt.label ?? pt.x) as string | undefined
-    if (value !== undefined)
-      addFilter({ column: col, op: 'eq', value: String(value) })
+    // "Other (12 more)" is the pie's name for the small slices, not a value
+    // in the data: filtering by it left nothing.
+    if (value === undefined || (t.type === 'pie' && /^Other \(\d+ more\)$/.test(String(value)))) return
+    addFilter({ column: col, op: 'eq', value: String(value) })
   }
 
   const removeTile = (id: string) => {

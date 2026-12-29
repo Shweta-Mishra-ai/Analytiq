@@ -11,12 +11,7 @@ import warnings
 warnings.filterwarnings("ignore")
 
 from scipy import stats as scipy_stats
-from scipy.stats import (
-    shapiro, normaltest, kstest, anderson,
-    ttest_ind, mannwhitneyu, f_oneway, kruskal,
-    chi2_contingency, pointbiserialr, spearmanr, pearsonr,
-    levene, bartlett
-)
+from scipy.stats import anderson, kstest, normaltest, shapiro
 
 from app.services.dtypes import is_categorical_like, MONTH_END, text_columns
 
@@ -103,7 +98,7 @@ class GroupComparisonResult:
     numeric_col:     str
     group_col:       str
     n_groups:        int
-    test_used:       str   # ANOVA or Kruskal-Wallis
+    test_used:       str
     statistic:       float
     p_value:         float
     is_significant:  bool
@@ -111,13 +106,12 @@ class GroupComparisonResult:
     effect_label:    Optional[str]   = None
     group_stats:     Dict = field(default_factory=dict)
     interpretation:  str = ""
-    post_hoc:        List[str] = field(default_factory=list)
 
 
 @dataclass
 class MulticollinearityResult:
     feature:         str
-    vif:             float
+    vif:             float   # at most MAX_VIF
     verdict:         str   # "OK", "Moderate", "High", "Severe"
     interpretation:  str
 
@@ -143,8 +137,14 @@ class EDAReport:
     categorical_cols: List[str]
     datetime_cols:   List[str]
     univariate:      Dict[str, UnivariateResult] = field(default_factory=dict)
+    # The strongest of the pairs, and of the measures by group, that were
+    # tested; and how many were tested and how many differ from chance.
     correlations:    List[BivariateResult]       = field(default_factory=list)
+    pairs_tested:    int = 0
+    pairs_linked:    int = 0
     group_comparisons: List[GroupComparisonResult] = field(default_factory=list)
+    groups_tested:   int = 0
+    groups_different: int = 0
     multicollinearity: List[MulticollinearityResult] = field(default_factory=list)
     time_series:     List[TimeSeriesResult]      = field(default_factory=list)
     key_findings:    List[str]                   = field(default_factory=list)
@@ -165,10 +165,10 @@ def _modified_zscore_outliers(s: pd.Series) -> int:
     return int((np.abs(mz) > 3.5).sum())
 
 
-def _entropy(series: pd.Series) -> float:
-    """Shannon entropy — measures diversity of categories."""
-    vc   = series.value_counts(normalize=True)
-    return float(-np.sum(vc * np.log2(vc + 1e-10)))
+def _entropy(counts: pd.Series) -> float:
+    """Shannon entropy of a column's value counts: how evenly they spread."""
+    share = counts / counts.sum()
+    return float(-np.sum(share * np.log2(share + 1e-10)))
 
 
 def _fit_distribution(s: pd.Series) -> Tuple[Optional[str], Dict]:
@@ -205,17 +205,46 @@ def _fit_distribution(s: pd.Series) -> Tuple[Optional[str], Dict]:
     return best_dist, best_params
 
 
+def normality(s: pd.Series) -> Dict:
+    """Whether a column is normally distributed, by the majority of three
+    tests on the same values: at most 5,000 of them, because on more every one
+    of the tests rejects real data for departures nobody would notice."""
+    sample, out, votes = s.astype(float).sample(min(len(s), 5000), random_state=42), {}, []
+    try:
+        stat, p = shapiro(sample)
+        out.update(shapiro_stat=round(float(stat), 6), shapiro_p=round(float(p), 6))
+        votes.append(p > 0.05)
+    except Exception:
+        logger.warning("normality: Shapiro-Wilk failed", exc_info=True)
+    try:
+        stat, p = normaltest(sample)
+        out.update(dagostino_stat=round(float(stat), 6), dagostino_p=round(float(p), 6))
+        votes.append(p > 0.05)
+    except Exception:
+        logger.warning("normality: D'Agostino failed", exc_info=True)
+    try:
+        test = anderson(sample, dist="norm")
+        stat, critical = float(test.statistic), float(test.critical_values[2])
+        out.update(anderson_stat=round(stat, 6), anderson_critical=round(critical, 6))
+        votes.append(stat < critical)
+    except Exception:
+        logger.warning("normality: Anderson-Darling failed", exc_info=True)
+    out["is_normal"] = bool(votes) and sum(votes) / len(votes) >= 0.5
+    return out
+
+
 def analyze_univariate(series: pd.Series) -> UnivariateResult:
     """Full univariate analysis for one column."""
     name  = str(series.name)
     clean = series.dropna()
     n     = len(clean)
+    unique = int(clean.nunique())
 
     result = UnivariateResult(
         column=name, dtype=str(series.dtype),
-        n=n, missing=int(series.isna().sum()),
-        missing_pct=round(series.isna().mean() * 100, 2),
-        unique_count=int(clean.nunique()),
+        n=n, missing=len(series) - n,
+        missing_pct=round((1 - n / len(series)) * 100, 2) if len(series) else 0.0,
+        unique_count=unique,
     )
 
     if n < 3:
@@ -229,12 +258,11 @@ def analyze_univariate(series: pd.Series) -> UnivariateResult:
         vc = clean.value_counts()
         result.top_value   = str(vc.index[0])[:40] if len(vc) > 0 else None
         result.top_pct     = round(vc.iloc[0] / n * 100, 2) if len(vc) > 0 else None
-        result.entropy     = round(_entropy(clean), 4)
-        uniq_pct           = clean.nunique() / n
-        if uniq_pct > 0.8:
+        result.entropy     = round(_entropy(vc), 4)
+        if unique / n > 0.8:
             result.interpretation = (
                 "A different value on almost every row ({:,} of {:,}), so it names "
-                "records rather than grouping them.".format(clean.nunique(), n))
+                "records rather than grouping them.".format(unique, n))
         elif len(vc) == 2:
             # A two-value column is often the outcome itself (left / stayed,
             # returned / kept); it was dismissed as "low variance, limited
@@ -245,11 +273,11 @@ def analyze_univariate(series: pd.Series) -> UnivariateResult:
         elif result.top_pct and result.top_pct > 80:
             result.interpretation = (
                 "'{}' on {:.0f}% of rows; the other {} values share the rest.".format(
-                    result.top_value, result.top_pct, clean.nunique() - 1))
+                    result.top_value, result.top_pct, unique - 1))
         else:
             result.interpretation = (
-                "{} values; the most common is '{}' ({:.0f}% of rows).".format(
-                    clean.nunique(), result.top_value, result.top_pct or 0))
+                "{:,} values; the most common is '{}' ({:.0f}% of rows).".format(
+                    unique, result.top_value, result.top_pct or 0))
         return result
 
     # ── Dates ─────────────────────────────────────────────
@@ -258,30 +286,31 @@ def analyze_univariate(series: pd.Series) -> UnivariateResult:
     if pd.api.types.is_datetime64_any_dtype(series):
         lo, hi = clean.min(), clean.max()
         result.interpretation = "Dates from {} to {} ({:,} distinct).".format(
-            lo.date(), hi.date(), clean.nunique())
+            lo.date(), hi.date(), unique)
         return result
 
     # ── Numeric ───────────────────────────────────────────
     s = clean.astype(float)
-    if s.nunique() == 1:
+    if unique == 1:
         result.mean = result.median = float(s.iloc[0])
         result.interpretation = "Every value is {:,.6g}, so there is nothing to analyse.".format(
             float(s.iloc[0]))
         return result
 
     # Descriptive
+    p5, q1, median, q3, p95 = (float(v) for v in s.quantile([0.05, 0.25, 0.5, 0.75, 0.95]))
     result.mean     = round(float(s.mean()), 6)
-    result.median   = round(float(s.median()), 6)
+    result.median   = round(median, 6)
     result.std      = round(float(s.std()), 6)
     result.variance = round(float(s.var()), 6)
     result.min_val  = round(float(s.min()), 6)
     result.max_val  = round(float(s.max()), 6)
     result.range_val = round(result.max_val - result.min_val, 6)
-    result.q1       = round(float(s.quantile(0.25)), 6)
-    result.q3       = round(float(s.quantile(0.75)), 6)
+    result.q1       = round(q1, 6)
+    result.q3       = round(q3, 6)
     result.iqr      = round(result.q3 - result.q1, 6)
-    result.p5       = round(float(s.quantile(0.05)), 6)
-    result.p95      = round(float(s.quantile(0.95)), 6)
+    result.p5       = round(p5, 6)
+    result.p95      = round(p95, 6)
     result.cv       = round(result.std / abs(result.mean), 4) if result.mean != 0 else 0
 
     try:
@@ -315,46 +344,8 @@ def analyze_univariate(series: pd.Series) -> UnivariateResult:
     else:
         result.kurtosis_label = "Mesokurtic — normal-like tails"
 
-    # Normality tests
-    sample = s.sample(min(n, 5000), random_state=42)
-    try:
-        sw_stat, sw_p = shapiro(sample)
-        result.shapiro_stat = round(float(sw_stat), 6)
-        result.shapiro_p    = round(float(sw_p), 6)
-    except Exception:
-        logger.warning("analyze_univariate: suppressed exception", exc_info=True)
-
-    try:
-        da_stat, da_p = normaltest(s)
-        result.dagostino_stat = round(float(da_stat), 6)
-        result.dagostino_p    = round(float(da_p), 6)
-    except Exception:
-        logger.warning("analyze_univariate: suppressed exception", exc_info=True)
-
-    try:
-        ad_result = anderson(sample, dist="norm")
-        result.anderson_stat     = round(float(ad_result.statistic), 6)
-        result.anderson_critical = round(float(ad_result.critical_values[2]), 6)
-    except Exception:
-        logger.warning("analyze_univariate: suppressed exception", exc_info=True)
-
-    # Consensus normality — majority of tests
-    normal_votes = 0
-    total_votes  = 0
-    if result.shapiro_p is not None:
-        total_votes += 1
-        if result.shapiro_p > 0.05:
-            normal_votes += 1
-    if result.dagostino_p is not None:
-        total_votes += 1
-        if result.dagostino_p > 0.05:
-            normal_votes += 1
-    if result.anderson_stat is not None and result.anderson_critical is not None:
-        total_votes += 1
-        if result.anderson_stat < result.anderson_critical:
-            normal_votes += 1
-
-    result.is_normal = (normal_votes / max(total_votes, 1)) >= 0.5
+    for name, value in normality(s).items():
+        setattr(result, name, value)
     result.normality_verdict = (
         "NORMAL (p>0.05 majority)" if result.is_normal
         else "NON-NORMAL (p<0.05 majority)"
@@ -397,12 +388,12 @@ def analyze_univariate(series: pd.Series) -> UnivariateResult:
     # (59333.39) and median (59766.00) are close" told a reader nothing.
     from app.engines.chart_exporter import fmt
     parts = ["A typical value is {} (the median); half lie between {} and {}.".format(
-        fmt(result.median), fmt(float(s.quantile(0.25))), fmt(float(s.quantile(0.75))))]
+        fmt(median), fmt(q1), fmt(q3))]
     if rel_diff > 0.1:
-        parts.append("The average, {}, is pulled {} by a few {} values, so quote the "
-                     "median.".format(fmt(result.mean), "up" if result.mean > result.median
-                                      else "down",
-                                      "large" if result.mean > result.median else "small"))
+        parts.append("The average, {}, is {}: the {} values lie further from the middle."
+                     .format(fmt(result.mean),
+                             *(("higher", "large") if result.mean > result.median
+                               else ("lower", "small"))))
     if result.outlier_pct > 5:
         parts.append("{:.0f}% of values sit far from the rest; check a few of them before "
                      "relying on averages.".format(result.outlier_pct))
@@ -415,78 +406,38 @@ def analyze_univariate(series: pd.Series) -> UnivariateResult:
 #  BIVARIATE ANALYSIS
 # ══════════════════════════════════════════════════════════
 
-def _cohens_d(a: np.ndarray, b: np.ndarray) -> float:
-    """Cohen's d effect size for two groups."""
-    pooled_std = np.sqrt(
-        ((len(a) - 1) * a.std()**2 + (len(b) - 1) * b.std()**2)
-        / (len(a) + len(b) - 2)
-    )
-    return float(abs(a.mean() - b.mean()) / pooled_std) if pooled_std > 0 else 0.0
+def _effect_label(r: float) -> str:
+    r = abs(r)
+    return ("Negligible" if r < 0.1 else "Small" if r < 0.3
+            else "Medium" if r < 0.5 else "Large")
 
 
-def _effect_label(d: float) -> str:
-    if d < 0.2:
-        return "Negligible"
-    elif d < 0.5:
-        return "Small"
-    elif d < 0.8:
-        return "Medium"
-    else:
-        return "Large"
+# How many of the pairs, and of the measures by group, are listed.
+MAX_LISTED = 30
 
 
-def analyze_bivariate_numeric(
-    df: pd.DataFrame, col_a: str, col_b: str,
-    is_normal_a: bool, is_normal_b: bool,
-) -> BivariateResult:
-    """
-    Numeric vs Numeric bivariate test.
-    Picks Pearson (normal) or Spearman (non-normal).
-    """
-    common = df[[col_a, col_b]].dropna()
-    a, b   = common[col_a].values, common[col_b].values
+def analyze_relationships(df: pd.DataFrame) -> Tuple[List[BivariateResult], int, int]:
+    """The strongest relationships between measures; how many pairs were
+    tested; how many move together by more than chance.
 
-    if len(common) < 10:
-        return BivariateResult(
-            col_a=col_a, col_b=col_b,
-            test_name="N/A", statistic=0, p_value=1,
-            is_significant=False,
-            interpretation="Insufficient data.")
-
-    if is_normal_a and is_normal_b:
-        r, p       = pearsonr(a, b)
-        test_name  = "Pearson Correlation"
-        effect_s   = abs(r)
-        effect_lbl = ("Negligible" if effect_s < 0.1 else
-                      "Small" if effect_s < 0.3 else
-                      "Medium" if effect_s < 0.5 else "Large")
-    else:
-        r, p       = spearmanr(a, b)
-        test_name  = "Spearman Rank Correlation"
-        effect_s   = abs(r)
-        effect_lbl = ("Negligible" if effect_s < 0.1 else
-                      "Small" if effect_s < 0.3 else
-                      "Medium" if effect_s < 0.5 else "Large")
-
-    res = BivariateResult(
-        col_a=col_a, col_b=col_b,
-        test_name=test_name,
-        statistic=round(float(r), 4),
-        p_value=round(float(p), 6),
-        is_significant=p < 0.05,
-        effect_size=round(float(effect_s), 4),
-        effect_label=effect_lbl,
-    )
-    _describe_correlation(res)
-    return res
+    The same correlations as the report's: this page had a calculation of its
+    own, which compared each column only with the next seven, so the closest
+    pair of a wide table could go unseen."""
+    from app.engines.domains.base import correlations
+    pairs = correlations(df, min_r=0.0)
+    out = []
+    for e in pairs[:MAX_LISTED]:
+        res = BivariateResult(
+            col_a=e["col_a"], col_b=e["col_b"], test_name="Spearman rank correlation",
+            statistic=e["r"], p_value=e["q"], is_significant=e["significant"],
+            effect_size=abs(e["r"]), effect_label=_effect_label(e["r"]))
+        _describe_correlation(res)
+        out.append(res)
+    return out, len(pairs), sum(e["significant"] for e in pairs)
 
 
-def _describe_correlation(res: BivariateResult, adjusted: bool = False) -> None:
-    """Write the text from the result's final p and significance — it is
-    rewritten after the multiple-comparison correction, which used to flip
-    is_significant while the text still described the raw p."""
-    p_txt = "{}{}".format("adjusted p" if adjusted else "p",
-                          "<0.001" if res.p_value < 0.001 else "={:.3f}".format(res.p_value))
+def _describe_correlation(res: BivariateResult) -> None:
+    p_txt = "adjusted p" + p_eq(res.p_value)
     together = "rise together" if res.statistic > 0 else "move in opposite directions"
     if res.is_significant and res.effect_label in ("Medium", "Large"):
         res.interpretation = ("'{}' and '{}' {} (r={:.2f}, {}).".format(
@@ -503,177 +454,150 @@ def _describe_correlation(res: BivariateResult, adjusted: bool = False) -> None:
         res.recommendation = "Treat them as unrelated."
 
 
-def analyze_group_comparison(
-    df: pd.DataFrame,
-    numeric_col: str,
-    group_col: str,
-    is_normal: bool,
-) -> GroupComparisonResult:
-    """
-    Compare numeric column across groups.
-    Uses ANOVA (normal) or Kruskal-Wallis (non-normal).
-    With eta-squared effect size.
-    """
-    groups     = df.groupby(group_col)[numeric_col].apply(
-        lambda x: x.dropna().values
-    )
-    groups     = {k: v for k, v in groups.items() if len(v) >= 3}
-    n_groups   = len(groups)
+def compare_groups(df: pd.DataFrame, measures: List[str], groupings: List[str]
+                   ) -> Tuple[List[GroupComparisonResult], int, int]:
+    """Every measure across every grouping by the Kruskal-Wallis test: the
+    largest differences; how many comparisons were made; how many differ by
+    more than chance.
 
-    if n_groups < 2:
-        return GroupComparisonResult(
-            numeric_col=numeric_col, group_col=group_col,
-            n_groups=n_groups, test_used="N/A",
-            statistic=0, p_value=1, is_significant=False,
-            interpretation="Need at least 2 groups with 3+ samples.")
-
-    group_arrays = list(groups.values())
-
-    # Choose test
-    if is_normal and n_groups >= 2:
-        # Check variance homogeneity first
-        try:
-            _, lev_p = levene(*group_arrays)
-            equal_var = lev_p > 0.05
-        except Exception:
-            equal_var = True
-
-        try:
-            stat, p   = f_oneway(*group_arrays)
-            test_name = "One-Way ANOVA"
-        except Exception:
-            stat, p   = kruskal(*group_arrays)
-            test_name = "Kruskal-Wallis"
-    else:
-        stat, p   = kruskal(*group_arrays)
-        test_name = "Kruskal-Wallis"
-
-    # Eta-squared effect size
-    all_values = np.concatenate(group_arrays)
-    grand_mean = all_values.mean()
-    ss_between = sum(len(g) * (g.mean() - grand_mean)**2 for g in group_arrays)
-    ss_total   = sum((all_values - grand_mean)**2)
-    eta_sq     = ss_between / ss_total if ss_total > 0 else 0
-    eta_lbl    = ("Negligible" if eta_sq < 0.01 else
-                  "Small" if eta_sq < 0.06 else
-                  "Medium" if eta_sq < 0.14 else "Large")
-
-    # Group stats
-    group_stats = {}
-    for grp, vals in groups.items():
-        group_stats[str(grp)] = {
-            "n":      len(vals),
-            "mean":   round(float(vals.mean()), 4),
-            "median": round(float(np.median(vals)), 4),
-            "std":    round(float(vals.std()), 4),
-        }
-
-    sig = p < 0.05
-    res = GroupComparisonResult(
-        numeric_col=numeric_col, group_col=group_col,
-        n_groups=n_groups, test_used=test_name,
-        statistic=round(float(stat), 4),
-        p_value=round(float(p), 6),
-        is_significant=sig,
-        effect_size=round(float(eta_sq), 4),
-        effect_label=eta_lbl,
-        group_stats=group_stats,
-    )
-    _describe_group_comparison(res)
-    return res
+    Only the first three measures and groupings in the file used to be
+    compared, whichever they were. Each measure is sorted once; the test is
+    then a sum of its ranks by group. p is adjusted for every comparison
+    made, not only for those listed."""
+    from app.engines.domains.base import ranks_among
+    from app.services.stat_guards import FDR_Q, bh_adjust
+    codes = {}
+    for g in groupings:
+        c, names = pd.factorize(df[g])
+        codes[g] = (c, len(names))
+    found = []
+    for m in measures:
+        values = df[m].to_numpy(dtype=float, na_value=np.nan)
+        present, order = ~np.isnan(values), np.argsort(values, kind="stable")
+        whole = None             # its ranks when every value is in a group
+        for g, (code, n_names) in codes.items():
+            rows = present & (code >= 0)
+            size = np.bincount(code[rows], minlength=n_names)
+            big = size >= 5      # groups that can be tested
+            if big.sum() < 2:
+                continue
+            rows &= big[code]
+            if size[big].sum() == present.sum():
+                whole = ranks_among(values, order, present) if whole is None else whole
+                ranks = whole
+            else:
+                ranks = ranks_among(values, order, rows)
+            size, total = size[big], np.bincount(code[rows], ranks, n_names)[big]
+            spread = float(((ranks - ranks.mean()) ** 2).sum())
+            if not spread:
+                continue
+            # Epsilon squared, the share of the spread in the ranks that the
+            # groups account for; and the statistic, corrected for ties.
+            share = float((size * (total / size - ranks.mean()) ** 2).sum()) / spread
+            if share > 1 - 1e-9:
+                continue       # fixed for each group (a rep's quota): not an outcome
+            stat = (len(ranks) - 1) * share
+            found.append((share, stat, float(scipy_stats.chi2.sf(stat, len(size) - 1)),
+                          m, g, len(size)))
+    if not found:
+        return [], 0, 0
+    adjusted = bh_adjust([f[2] for f in found])
+    different = [q < FDR_Q for q in adjusted]
+    out = []
+    for i in sorted(range(len(found)), key=lambda i: -found[i][0])[:MAX_LISTED]:
+        share, stat, _p, m, g, n_groups = found[i]
+        table = (df[[m, g]].dropna().groupby(g, observed=True)[m]
+                 .agg(["size", "mean", "median", "std"]))
+        table = table[table["size"] >= 5]
+        res = GroupComparisonResult(
+            numeric_col=m, group_col=g, n_groups=n_groups, test_used="Kruskal-Wallis",
+            statistic=round(stat, 4), p_value=round(float(adjusted[i]), 6),
+            is_significant=bool(different[i]), effect_size=round(share, 4),
+            effect_label=("Negligible" if share < 0.01 else "Small" if share < 0.06
+                          else "Medium" if share < 0.14 else "Large"),
+            group_stats={str(k): {"n": int(r["size"]), "mean": round(float(r["mean"]), 4),
+                                  "median": round(float(r["median"]), 4),
+                                  "std": round(float(r["std"]), 4)}
+                         for k, r in table.iterrows()})
+        _describe_group_comparison(res)
+        out.append(res)
+    return out, len(found), sum(different)
 
 
-def _describe_group_comparison(res: GroupComparisonResult, adjusted: bool = False) -> None:
-    sig = res.is_significant
-    p_name = "adjusted p" if adjusted else "p"
-    p_txt = "{}{}".format(p_name, "<0.001" if res.p_value < 0.001
-                          else "={:.2f}".format(res.p_value))
-    if sig:
-        res.interpretation = (
-            "'{}' differs between the {} '{}' groups by more than chance would explain "
-            "({}; the groups account for {:.0f}% of its variation).".format(
-                res.numeric_col, res.n_groups, res.group_col, p_txt,
-                (res.effect_size or 0) * 100))
-    else:
+def _describe_group_comparison(res: GroupComparisonResult) -> None:
+    from app.engines.chart_exporter import fmt_pair
+    p_txt = "adjusted p" + p_eq(res.p_value)
+    if not res.is_significant:
         res.interpretation = (
             "'{}' does not differ between the {} '{}' groups by more than chance "
             "({}).".format(res.numeric_col, res.n_groups, res.group_col, p_txt))
-    res.post_hoc = []
-    if sig and res.n_groups > 2:
-        res.post_hoc.append(
-            "The groups are not all alike; the group averages show which ones "
-            "stand apart.")
-    elif sig and res.n_groups == 2:
-        # Kruskal-Wallis compares typical values, so the direction comes
-        # from the medians; the means can disagree when extremes differ.
-        key = "median" if "Kruskal" in res.test_used else "mean"
-        (g1, s1), (g2, s2) = list(res.group_stats.items())[:2]
-        hi, lo = ((g1, g2) if s1[key] > s2[key] else (g2, g1))
-        res.post_hoc.append(
-            "'{}' has significantly higher {} '{}' than '{}' ({:.2f} vs {:.2f}).".format(
-                hi, "typical" if key == "median" else "average", res.numeric_col, lo,
-                max(s1[key], s2[key]), min(s1[key], s2[key])))
+        return
+    if res.effect_label == "Negligible":
+        # With enough rows a difference nobody would notice is "significant".
+        res.interpretation = (
+            "'{}' is nearly the same in the {} '{}' groups: they differ by more than "
+            "chance ({}), but too little to matter.".format(
+                res.numeric_col, res.n_groups, res.group_col, p_txt))
+        return
+    # The test compares typical values; a scale of a few whole numbers can
+    # have the same median in every group, and then the averages say it.
+    stats = res.group_stats
+    key, word = ("median", "Typical")
+    if len({s["median"] for s in stats.values()}) == 1:
+        key, word = ("mean", "Average")
+    high = max(stats, key=lambda g: stats[g][key])
+    low = min(stats, key=lambda g: stats[g][key])
+    shown_high, shown_low = fmt_pair(stats[high][key], stats[low][key])
+    res.interpretation = (
+        "{} '{}' is highest in '{}' ({}) and lowest in '{}' ({}) of the {} '{}' groups, "
+        "a gap larger than chance ({}).".format(
+            word, res.numeric_col, high, shown_high, low, shown_low,
+            res.n_groups, res.group_col, p_txt))
 
 
 # ══════════════════════════════════════════════════════════
 #  MULTICOLLINEARITY — VIF
 # ══════════════════════════════════════════════════════════
 
+# A column the others determine completely (a copy, a total beside its parts)
+# has an infinite VIF, which cannot be sent to the page and stopped it.
+MAX_VIF = 1000.0
+
+
 def analyze_vif(df: pd.DataFrame) -> List[MulticollinearityResult]:
     """
     Variance Inflation Factor for numeric columns.
     VIF > 10 = serious multicollinearity.
-    """
-    from sklearn.linear_model import LinearRegression
-    from sklearn.preprocessing import StandardScaler
-    from sklearn.impute import SimpleImputer
 
-    # A column with no values or a single value has no variance to share:
-    # SimpleImputer drops all-empty columns (so the frame no longer matched
-    # its column list and the whole section was lost), and a constant column
-    # scored R^2=1 and was called "severe multicollinearity".
+    The diagonal of the inverse of the correlation matrix, which is what a
+    regression of each column on the others gives; fitting those on every row
+    took 8 s for 30 columns of 250,000 rows. The hair added to the matrix's
+    diagonal keeps it invertible when columns determine each other, and
+    changes a VIF of 1,000 by less than one.
+    """
+    # A column with no values or a single value has no variance to share.
     num_cols = [c for c in df.select_dtypes(include="number").columns
                 if df[c].nunique(dropna=True) > 1]
     if len(num_cols) < 2:
         return []
-
-    # Prep
-    X = df[num_cols].copy()
-    X = pd.DataFrame(
-        SimpleImputer(strategy="median").fit_transform(X),
-        columns=num_cols
-    )
+    X = df[num_cols].astype(float)
+    R = np.corrcoef(X.fillna(X.median()).to_numpy(), rowvar=False)
+    inverse = np.linalg.inv(R + 1e-8 * np.eye(len(num_cols)))
 
     results = []
-    for i, col in enumerate(num_cols):
-        try:
-            y      = X[col].values
-            X_rest = X.drop(columns=[col]).values
-            r2     = LinearRegression().fit(X_rest, y).score(X_rest, y)
-            vif    = 1 / (1 - r2) if r2 < 1 else float("inf")
-            vif    = round(float(vif), 2)
-
-            if vif < 5:
-                verdict = "OK"
-                interp  = "No multicollinearity issue."
-            elif vif < 10:
-                verdict = "Moderate"
-                interp  = "Some correlation with other features — monitor."
-            elif vif < 20:
-                verdict = "High"
-                interp  = "High multicollinearity — consider removing or combining."
-            else:
-                verdict = "Severe"
-                interp  = "Severe multicollinearity — remove from model."
-
-            results.append(MulticollinearityResult(
-                feature=col, vif=vif,
-                verdict=verdict, interpretation=interp,
-            ))
-        except Exception:
-            logger.warning("analyze_vif: suppressed exception", exc_info=True)
-            continue
-
+    for col, vif in zip(num_cols, np.clip(np.diag(inverse), 1.0, MAX_VIF)):
+        if vif < 5:
+            verdict, interp = "OK", "No multicollinearity issue."
+        elif vif < 10:
+            verdict, interp = "Moderate", "Some correlation with other features — monitor."
+        elif vif < 20:
+            verdict, interp = "High", "High multicollinearity — consider removing or combining."
+        elif vif < MAX_VIF:
+            verdict, interp = "Severe", "Severe multicollinearity — remove from model."
+        else:
+            verdict, interp = "Severe", "The other columns determine it: it adds nothing to them."
+        results.append(MulticollinearityResult(
+            feature=col, vif=round(float(vif), 2), verdict=verdict, interpretation=interp))
     return sorted(results, key=lambda x: x.vif, reverse=True)
 
 
@@ -774,28 +698,21 @@ def _generate_key_findings(report: "EDAReport") -> List[str]:
                 "has" if len(skewed) == 1 else "have",
                 "its" if len(skewed) == 1 else "their", "its" if len(skewed) == 1 else "their"))
 
-    # Strong correlations
-    strong_corr = [
-        r for r in report.correlations
-        if r.is_significant and r.effect_size and r.effect_size >= 0.5
-    ]
-    if strong_corr:
-        top = strong_corr[0]
-        findings.append(
-            "'{}' and '{}' {} closely (r={:.2f}).".format(
-                top.col_a, top.col_b,
-                "rise and fall together" if top.statistic > 0 else "move in opposite directions",
-                top.statistic)
-        )
-
-    # Group differences
-    sig_groups = [r for r in report.group_comparisons if r.is_significant]
-    if sig_groups:
-        top = sig_groups[0]
-        findings.append(
-            "'{}' differs between '{}' groups by more than chance would explain "
-            "(p{}).".format(top.numeric_col, top.group_col, p_eq(top.p_value))
-        )
+    # Relationships and differences large enough to matter, leaving out pairs
+    # that follow from what the columns are (a price and a revenue).
+    from app.engines.story_engine import is_obvious_pair
+    for r in report.correlations:
+        if (r.is_significant and 0.5 <= abs(r.statistic) < 0.99
+                and not is_obvious_pair(r.col_a, r.col_b)):
+            findings.append("'{}' and '{}' {} closely (r={:.2f}).".format(
+                r.col_a, r.col_b,
+                "rise and fall together" if r.statistic > 0 else "move in opposite directions",
+                r.statistic))
+            break
+    for g in report.group_comparisons:
+        if g.is_significant and g.effect_label != "Negligible":
+            findings.append(g.interpretation)
+            break
 
     # VIF issues
     severe_vif = [r for r in report.multicollinearity if r.vif >= 10]
@@ -813,19 +730,24 @@ def _generate_key_findings(report: "EDAReport") -> List[str]:
 #  MAIN ENTRY POINT
 # ══════════════════════════════════════════════════════════
 
-def run_eda(df: pd.DataFrame, max_rows: int = 50_000) -> EDAReport:
-    """
-    Full EDA pipeline.
-    Returns EDAReport with all analyses.
-    """
-    if len(df) > max_rows:
-        df = df.sample(n=max_rows, random_state=42).reset_index(drop=True)
+MAX_DESCRIBED = 30
 
-    # Measures only: identifiers and booleans are not quantities, and an ID
-    # sorted by date reads as a "trend".
-    from app.engines.domains.base import is_id_column
-    num_cols  = [c for c in df.select_dtypes(include="number").columns
-                 if not pd.api.types.is_bool_dtype(df[c]) and not is_id_column(c, df[c])]
+
+def run_eda(df: pd.DataFrame) -> EDAReport:
+    """
+    Full EDA pipeline, on every row.
+
+    It looked at 50,000 rows picked at random from a longer table and gave
+    their counts of rows, blanks, unusual and distinct values, their lowest
+    and highest, as the table's; and a row number with gaps in it no longer
+    looked like one, so it was analysed as a measure.
+    """
+    # Measures only: identifiers, flags and the month a row belongs to are
+    # not quantities, and an ID sorted by date reads as a "trend".
+    from app.engines.domains.base import (
+        group_columns, is_id_column, labels_as_text, measure_columns)
+    df = labels_as_text(df)
+    num_cols  = measure_columns(df)
     cat_cols  = [c for c in text_columns(df) if not is_id_column(c, df[c])]
     dt_cols   = df.select_dtypes(include="datetime").columns.tolist()
 
@@ -835,8 +757,12 @@ def run_eda(df: pd.DataFrame, max_rows: int = 50_000) -> EDAReport:
         datetime_cols=dt_cols,
     )
 
-    # 1. Univariate — all columns
-    for col in df.columns[:30]:
+    # 1. Univariate
+    if len(df.columns) > MAX_DESCRIBED:
+        report.warnings.append("The first {} of {} columns are described one by one; the "
+                               "relationships and group differences below cover all of "
+                               "them.".format(MAX_DESCRIBED, len(df.columns)))
+    for col in df.columns[:MAX_DESCRIBED]:
         try:
             r = analyze_univariate(df[col])
             if is_id_column(col, df[col]):
@@ -853,65 +779,21 @@ def run_eda(df: pd.DataFrame, max_rows: int = 50_000) -> EDAReport:
             logger.warning("run_eda: suppressed exception", exc_info=True)
             continue
 
-    # 2. Correlations — numeric pairs. Only columns that vary: an empty
-    # column was reported as "no link (r=0.00)" — a coefficient invented for
-    # data that is not there — a constant one as "r=nan", and both padded
-    # the multiple-testing family that real pairs are adjusted against.
-    normality = {
-        col: report.univariate[col].is_normal or False
-        for col in num_cols if col in report.univariate
-    }
+    # 2. Relationships between measures
+    try:
+        report.correlations, report.pairs_tested, report.pairs_linked = \
+            analyze_relationships(df[num_cols])
+    except Exception:
+        logger.warning("run_eda: suppressed exception", exc_info=True)
+
+    # 3. Measures across groups
+    groupings = group_columns(df)
     varying = [c for c in num_cols if df[c].nunique(dropna=True) > 1]
-    for i in range(len(varying)):
-        for j in range(i+1, min(len(varying), i+8)):
-            col_a, col_b = varying[i], varying[j]
-            try:
-                res = analyze_bivariate_numeric(
-                    df, col_a, col_b,
-                    normality.get(col_a, False),
-                    normality.get(col_b, False),
-                )
-                report.correlations.append(res)
-            except Exception:
-                logger.warning("run_eda: suppressed exception", exc_info=True)
-                continue
-
-    # Benjamini-Hochberg across the whole family of pairwise tests:
-    # is_significant is re-decided on adjusted p, so testing many pairs
-    # doesn't manufacture "significant" findings.
-    if report.correlations:
-        from app.services.stat_guards import FDR_Q, bh_adjust
-        qvals = bh_adjust([c.p_value for c in report.correlations])
-        for c, q in zip(report.correlations, qvals):
-            c.is_significant = bool(q < FDR_Q)
-            c.p_value = round(float(q), 6)   # store adjusted p (q-value)
-            _describe_correlation(c, adjusted=True)
-
-    report.correlations.sort(
-        key=lambda x: abs(x.statistic), reverse=True
-    )
-
-    # 3. Group comparisons — top numeric vs top categorical
-    useful_cats = [c for c in cat_cols if 2 <= df[c].nunique() <= 15]
-    for cat in useful_cats[:3]:
-        for num in varying[:3]:
-            try:
-                res = analyze_group_comparison(
-                    df, num, cat, normality.get(num, False)
-                )
-                report.group_comparisons.append(res)
-            except Exception:
-                logger.warning("run_eda: suppressed exception", exc_info=True)
-                continue
-
-    # The same correction for the group comparisons, which are also a family.
-    tested = [g for g in report.group_comparisons if g.test_used != "N/A"]
-    if tested:
-        from app.services.stat_guards import FDR_Q, bh_adjust
-        for g, q in zip(tested, bh_adjust([g.p_value for g in tested])):
-            g.is_significant = bool(q < FDR_Q)
-            g.p_value = round(float(q), 6)
-            _describe_group_comparison(g, adjusted=True)
+    try:
+        report.group_comparisons, report.groups_tested, report.groups_different = \
+            compare_groups(df, varying, groupings)
+    except Exception:
+        logger.warning("run_eda: suppressed exception", exc_info=True)
 
     # 4. Multicollinearity
     if len(num_cols) >= 2:

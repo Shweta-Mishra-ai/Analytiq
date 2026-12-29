@@ -1,5 +1,6 @@
 import { Calendar } from 'lucide-react'
 import type { TableData } from '../api/client'
+import { num } from '../format'
 
 function isNumericCol(dtype: string | undefined): boolean {
   return !!dtype && (dtype.startsWith('float') || dtype.startsWith('int'))
@@ -59,9 +60,7 @@ export default function DataTable({
                     {row[c] === null || row[c] === undefined
                       ? '—'
                       : numeric
-                        ? Number(row[c]).toLocaleString(undefined, {
-                            maximumFractionDigits: 2,
-                          })
+                        ? num(Number(row[c]))
                         : String(row[c])}
                   </td>
                 )

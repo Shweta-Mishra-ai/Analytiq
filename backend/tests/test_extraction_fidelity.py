@@ -154,8 +154,7 @@ def test_frames_that_failed_extraction_are_disclosed():
     know that before trusting a total."""
     f1 = _frame(["a"], [["1"]])
     _merged, warnings = _merge_frame_tables([(f1, [])], 4)
-    assert any("skipped" in w for w in warnings), warnings
-    assert any("missing" in w for w in warnings), warnings
+    assert any("in 3 of 4 video frames" in w and "missing" in w for w in warnings), warnings
 
 
 def test_per_frame_warnings_survive_the_merge():

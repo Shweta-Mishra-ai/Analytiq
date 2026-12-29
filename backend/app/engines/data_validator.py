@@ -22,10 +22,10 @@ MAX_ROWS          = config.max_rows
 MIN_ROWS          = 2
 MIN_COLS          = 1
 MAX_COLS          = 500
-SAMPLE_THRESHOLD  = 100_000   # rows above this → auto-sample for heavy ops
 
 
 from app.services.dtypes import text_columns
+from app.services.duplicates import repeated_rows
 from app.services.wording import agree, count
 
 
@@ -34,9 +34,6 @@ class ValidationResult:
     is_valid: bool
     errors:   List[str] = field(default_factory=list)   # blocking issues
     warnings: List[str] = field(default_factory=list)   # non-blocking
-    was_sampled: bool    = False
-    sample_size: int     = 0
-    original_rows: int   = 0
     memory_mb: float     = 0.0
 
 
@@ -56,7 +53,6 @@ def validate_dataframe(df: pd.DataFrame) -> ValidationResult:
     Returns ValidationResult — caller decides whether to proceed.
     """
     result = ValidationResult(is_valid=True)
-    result.original_rows = len(df)
 
     # Memory estimate
     try:
@@ -131,7 +127,7 @@ def validate_dataframe(df: pd.DataFrame) -> ValidationResult:
                 count(all_null_rows, "fully empty row"), agree(all_null_rows, "it", "them")))
 
     # Duplicate rows
-    dup_count = df.duplicated().sum()
+    dup_count = repeated_rows(df).copies
     if dup_count > 0:
         dup_pct = dup_count / len(df) * 100
         result.warnings.append(
@@ -202,15 +198,6 @@ def validate_dataframe(df: pd.DataFrame) -> ValidationResult:
             "Dataset uses {:.0f} MB in memory — "
             "some operations may be slow.".format(result.memory_mb))
 
-    # Large row count → will be sampled
-    if len(df) > SAMPLE_THRESHOLD:
-        result.was_sampled  = True
-        result.sample_size  = SAMPLE_THRESHOLD
-        result.warnings.append(
-            "Dataset has {:,} rows. Heavy analysis operations will use "
-            "a representative sample of {:,} rows for performance.".format(
-                len(df), SAMPLE_THRESHOLD))
-
     return result
 
 
@@ -251,15 +238,3 @@ def sanitize_dataframe(df: pd.DataFrame) -> pd.DataFrame:
         df[num_cols] = df[num_cols].replace([np.inf, -np.inf], np.nan)
 
     return df
-
-
-def get_analysis_sample(df: pd.DataFrame, n: int = SAMPLE_THRESHOLD,
-                         random_state: int = 42) -> pd.DataFrame:
-    """
-    Return full df if small, else a stratified sample.
-    Always reproducible via random_state.
-    """
-    if len(df) <= n:
-        return df
-    return df.sample(n=n, random_state=random_state).reset_index(drop=True)
-

@@ -35,6 +35,7 @@ import pandas as pd
 
 from app.engines.domains.base import is_id_column
 from app.services.dtypes import is_text_dtype, text_columns
+from app.services.duplicates import MINOR_SHARE, repeated_rows
 from app.services.wording import agree, count
 
 logger = logging.getLogger(__name__)
@@ -230,17 +231,23 @@ def _check_missing(df: pd.DataFrame, issues: List[ReadinessIssue]) -> None:
 
 
 def _check_duplicates(df: pd.DataFrame, issues: List[ReadinessIssue]) -> None:
-    exact = int(df.duplicated().sum())
+    exact = repeated_rows(df).copies
     if exact:
+        # Two rows in 1,500 were "not ready to analyse", on the page that
+        # gave the same file grade A.
+        few = exact < MINOR_SHARE * len(df)
         issues.append(ReadinessIssue(
             column="(all columns)",
-            issue=f"{exact:,} duplicate rows ({exact / max(len(df), 1) * 100:.1f}%)",
+            issue="{} ({:.1f}%)".format(count(exact, "duplicate row"),
+                                        exact / max(len(df), 1) * 100),
             consequence=(
+                "The repeated rows are counted twice; so few move no total or "
+                "average by much." if few else
                 "Every count, sum and average is inflated by the repeated "
                 "rows, and a segment that happens to be duplicated looks "
                 "larger than it is."),
             fix="Remove exact duplicates (auto-clean does this).",
-            blocking=True))
+            blocking=not few))
 
     from app.engines.domains.base import duplicated_key
     found = duplicated_key(df)

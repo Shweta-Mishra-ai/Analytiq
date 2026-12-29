@@ -50,7 +50,6 @@ logger = logging.getLogger(__name__)
 # Text pasted into a tool call travels as tokens; beyond this a file belongs
 # in the web app or behind a link.
 MAX_CSV_TEXT = 200_000
-MAX_URL_BYTES = 50 * 1024 * 1024
 MAX_FETCH_SEC = 120
 MAX_TABLE_ROWS = 15
 DOWNLOAD_TTL = 3600
@@ -253,6 +252,7 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 def _fetch(url: str) -> tuple[str, bytes]:
+    from app.config import config
     parts = urllib.parse.urlsplit(url)
     if parts.scheme != "https" or not parts.hostname:
         raise ValueError("Only https links can be loaded.")
@@ -260,14 +260,14 @@ def _fetch(url: str) -> tuple[str, bytes]:
         raise ValueError("That link points to a private or local address.")
     opener = urllib.request.build_opener(_NoRedirect)
     req = urllib.request.Request(url, headers={"User-Agent": "Analytiq-MCP"})
-    chunks, size = [], 0
+    chunks, size, limit = [], 0, config.max_file_mb * 1024 * 1024       # as for an upload
     try:
         with opener.open(req, timeout=30) as resp:
             # The timeout is for each wait on the network. A site that sent
             # a byte every few seconds could hold this open for days, so the
             # whole download has a limit too.
             give_up = time.monotonic() + MAX_FETCH_SEC
-            while size <= MAX_URL_BYTES:
+            while size <= limit:
                 chunk = resp.read1(1 << 18)
                 if not chunk:
                     break
@@ -283,8 +283,8 @@ def _fetch(url: str) -> tuple[str, bytes]:
     except (OSError, http.client.HTTPException) as e:
         raise ValueError("The file at that link could not be downloaded: "
                          f"{getattr(e, 'reason', None) or e}.")
-    if size > MAX_URL_BYTES:
-        raise ValueError("The file at that link is larger than 50 MB.")
+    if size > limit:
+        raise ValueError(f"The file at that link is larger than {config.max_file_mb} MB.")
     name = os.path.basename(urllib.parse.unquote(parts.path)) or "download.csv"
     return name, b"".join(chunks)
 
@@ -430,7 +430,8 @@ def query(ctx: Context, dataset_id: str, operation: str, column: str = "",
 
     operation:
     - aggregate: `agg` (sum, mean, median, count, min, max) of `column` by `group_by`
-    - filter: rows where `column` `operator` (>, <, ==, !=, contains) `value`
+    - filter: rows where `column` `operator` (>, >=, <, <=, ==, !=, contains)
+      `value` (a date as YYYY-MM-DD)
     - top_n: the `n` rows with the highest (or `ascending` lowest) `column`
     - describe_column: typical value, spread and range of `column`
     - correlation: whether `column` and `other_column` move together (tested)
@@ -480,8 +481,7 @@ def find_drivers(ctx: Context, dataset_id: str, outcome: str = "") -> str:
         raise ValueError(f"'{target}' could not be modelled: it needs two classes and enough rows.")
     lines = [f"**Outcome:** {target} = '{res.event_label}' "
              f"(base rate {res.base_rate:.1f}%, {res.n_rows:,} rows)."]
-    if res.verdict:
-        lines.append(res.verdict)
+    lines += [line for line in (res.verdict, res.note) if line]
     if res.signal in ("useful", "weak") and res.top_drivers:
         lines.append("\n| Factor | Share of what the model used |\n|---|---|")
         lines += [f"| {f} | {imp:.0f}% |" for f, imp in res.top_drivers[:8]]

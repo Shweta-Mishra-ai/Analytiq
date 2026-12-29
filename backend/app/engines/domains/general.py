@@ -7,11 +7,11 @@ from __future__ import annotations
 import logging
 from typing import Dict, List
 
-import numpy as np
 import pandas as pd
 
 from app.engines.domains.base import Insight, build_insight, col_stats, correlations
 from app.engines.domains.general_depth import run_general_depth
+from app.engines.chart_exporter import fmt_pair
 from app.services.stat_guards import p_eq
 
 logger = logging.getLogger(__name__)
@@ -34,14 +34,13 @@ MIN_SEGMENT_EFFECT = 0.25
 
 
 def _insights_general(df: pd.DataFrame, stats: Dict, corrs: List) -> Dict:
-    from app.engines.domains.base import is_id_column
+    from app.engines.domains.base import measure_columns
     findings, risks, opps, actions = [], [], [], []
     insights = []
 
-    # Identifiers are not measures — exclude from every analysis below.
-    num_cols = [c for c in df.select_dtypes(include="number").columns
-                if not is_id_column(c, df[c])]
-    analysable = [c for c in stats.keys() if not is_id_column(c, df[c] if c in df else None)]
+    # Identifiers, flags and parts of a date are not measures.
+    num_cols = measure_columns(df)
+    analysable = [c for c in stats if c in num_cols]
 
     for col in analysable[:8]:
         st = stats.get(col, {})
@@ -76,10 +75,13 @@ def _insights_general(df: pd.DataFrame, stats: Dict, corrs: List) -> Dict:
                 severity="info", category="data_quality"
             ))
         if abs(skew) > 1.5:
+            # "Report median for this column" was a note to an analyst.
+            average, typical = fmt_pair(mean, median)
             findings.append(
-                "'{}' is {}-skewed (mean {:.2f} vs median {:.2f}). "
-                "Report median for this column.".format(
-                    col, "right" if skew > 0 else "left", mean, median))
+                ("'{}' has a few large values: its average ({}) is above the typical record "
+                 "({})." if skew > 0 else
+                 "'{}' has a few small values: its average ({}) is below the typical record "
+                 "({}).").format(col, average, typical))
 
     for corr in corrs[:3]:
         if corr.get("strength") in ("strong", "moderate"):
@@ -320,56 +322,36 @@ def _reverses_within(df: pd.DataFrame, seg: dict, min_rows: int = 10) -> str | N
     return None
 
 
-def _best_segment_difference(df: pd.DataFrame, num_cols) -> dict | None:
+def _best_segment_difference(df: pd.DataFrame, num_cols: List[str]
+                             ) -> tuple[dict | None, dict | None]:
     """
-    Find the categorical × numeric pair with the strongest group difference
-    that survives a correction for the number of pairs tested. Returns a
-    dict of display fields, or None when nothing defensible exists. Skips
-    mechanically obvious pairs (age-by-seniority) so the report never
-    headlines a truism.
+    The measure and grouping with the largest difference between groups that
+    is more than chance and large enough to act on, as a dict of display
+    fields; and the largest one that reverses within another column
+    (Simpson's paradox). None for either when there is none.
 
-    Up to 30 pairs are tested. Taking the best of 30 raw p-values at 0.01
-    found a "significant" segment in about a quarter of pure-noise datasets
-    and made it the report's headline; the p-values are now adjusted
-    (Benjamini-Hochberg) across every pair that was tested.
+    Every measure is compared across every grouping by the same test as on
+    the other pages, with p adjusted for all of them. The first five
+    groupings and six measures of the file were compared, up to twelve
+    groups each: 45 shops with very different sales were not.
     """
-    from scipy import stats as scipy_stats
-    from app.services.stat_guards import bh_adjust
-    cat_cols = [c for c in df.select_dtypes(include=["object", "string"]).columns
-                if 2 <= df[c].nunique(dropna=True) <= 12]
-    tested = []
-    for cat in cat_cols[:5]:
-        for num in num_cols[:6]:
-            if _is_obvious_segment_pair(cat, num):
-                continue
-            try:
-                sub = df[[cat, num]].dropna()
-                if len(sub) < 60:
-                    continue
-                groups = [g[num].values for _, g in sub.groupby(cat) if len(g) >= 15]
-                if len(groups) < 2:
-                    continue
-                # A value fixed for each group (a rep's quota, a region's
-                # tax rate) is an attribute of the group, not an outcome
-                # that differs between them.
-                if all(np.unique(g).size == 1 for g in groups):
-                    continue
-                h, p = scipy_stats.kruskal(*groups)
-                if np.isnan(h):
-                    continue
-                tested.append((cat, num, sub, len(groups), float(h), float(p)))
-            except Exception:
-                logger.warning("segment difference test failed (%s × %s)",
-                               cat, num, exc_info=True)
-    if not tested:
-        return None, None
-    qvals = bh_adjust([t[5] for t in tested])
+    from app.engines.domains.base import group_columns
+    from app.engines.eda_engine import compare_groups
+    pairs, tested, _ = compare_groups(df, num_cols, group_columns(df))
     best = reversal = None
-    for (cat, num, sub, k, h, _p), q in zip(tested, qvals):
-        if q >= 0.01:
+    for r in pairs:                          # the largest effect first
+        if best and reversal:
+            break
+        cat, num = r.group_col, r.numeric_col
+        if not r.is_significant or r.p_value >= 0.01 or _is_obvious_segment_pair(str(cat), str(num)):
             continue
-        med = sub.groupby(cat)[num].median().sort_values()
-        lo, hi = float(med.iloc[0]), float(med.iloc[-1])
+        large = {name: g for name, g in r.group_stats.items() if g["n"] >= 15}
+        n = sum(g["n"] for g in large.values())
+        if len(large) < 2 or n < 60:
+            continue
+        lo_key = min(large, key=lambda k: large[k]["median"])
+        hi_key = max(large, key=lambda k: large[k]["median"])
+        lo, hi = large[lo_key]["median"], large[hi_key]["median"]
         if hi == lo:
             continue
         ratio = abs(hi / lo) if lo != 0 else float("inf")
@@ -380,32 +362,23 @@ def _best_segment_difference(df: pd.DataFrame, num_cols) -> dict | None:
         # would act on — often produced by a handful of outliers in the
         # other group. The effect has to be large enough to matter as well
         # as unlikely enough to be real.
-        spread = float(sub[num].std())
-        if spread <= 0:
-            continue
-        standardised = abs(hi - lo) / spread
-        if ratio < MIN_SEGMENT_RATIO and standardised < MIN_SEGMENT_EFFECT:
+        spread = float(df[num].std())
+        if spread <= 0 or (ratio < MIN_SEGMENT_RATIO
+                           and abs(hi - lo) / spread < MIN_SEGMENT_EFFECT):
             continue
         cand = {
-            "cat": cat, "num": num, "h": h,
-            "ptxt": "p" + p_eq(q),
-            "m": len(tested),
-            "k": k, "n": len(sub),
-            "lo_seg": str(med.index[0])[:30], "hi_seg": str(med.index[-1])[:30],
-            "lo_key": str(med.index[0]), "hi_key": str(med.index[-1]),
-            "lo": lo, "hi": hi,
-            "ratio": min(ratio, 999.0),
+            "cat": cat, "num": num, "h": r.statistic, "ptxt": "p" + p_eq(r.p_value),
+            "m": tested, "k": len(large), "n": n,
+            "lo_seg": lo_key[:30], "hi_seg": hi_key[:30], "lo_key": lo_key, "hi_key": hi_key,
+            "lo": lo, "hi": hi, "ratio": min(ratio, 999.0),
         }
         # A gap that reverses inside every group of another column is a mix
-        # effect (Simpson's paradox); headlined, it named the wrong segment
-        # as the weak one.
+        # effect; headlined, it named the wrong segment as the weak one.
         z = _reverses_within(df, cand)
         if z:
-            if reversal is None or h > reversal["h"]:
-                reversal = {**cand, "z": z}
-            continue
-        if best is None or h > best["h"]:
-            best = cand
+            reversal = reversal or {**cand, "z": z}
+        else:
+            best = best or cand
     return best, reversal
 
 

@@ -3,6 +3,7 @@ import { FlaskRound } from 'lucide-react'
 import { apiGet, apiPost } from '../api/client'
 import { useApp } from '../store/app'
 import { Btn, ErrorBox, NeedData, PageHeader, Panel, Spinner } from '../components/Ui'
+import { num } from '../format'
 
 interface Fields {
   group_columns: string[]
@@ -38,9 +39,6 @@ interface AbResult {
   recommendation: string
   warnings: string[]
 }
-
-const num = (v: number | null, digits = 2) =>
-  v == null ? '—' : v.toLocaleString(undefined, { maximumFractionDigits: digits })
 
 export default function AbTestPage() {
   const dataset = useApp((s) => s.dataset)
@@ -172,7 +170,7 @@ export default function AbTestPage() {
           </Panel>
 
           <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
-            <Stat label="p-value" value={result.p_value.toFixed(4)} />
+            <Stat label="p-value" value={result.p_value < 0.0001 ? '< 0.0001' : result.p_value.toFixed(4)} />
             <Stat
               label="Difference"
               value={
@@ -182,8 +180,12 @@ export default function AbTestPage() {
               }
             />
             <Stat
-              label="95% CI on difference"
-              value={`${num(result.ci_lower, 3)} … ${num(result.ci_upper, 3)}`}
+              label={`${num(result.confidence_level * 100)}% CI on difference`}
+              value={
+                result.test_type === 'conversion'
+                  ? `${(result.ci_lower * 100).toFixed(2)} … ${(result.ci_upper * 100).toFixed(2)} pp`
+                  : `${num(result.ci_lower, 3)} … ${num(result.ci_upper, 3)}`
+              }
             />
             <Stat
               label="Power"

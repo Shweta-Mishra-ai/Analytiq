@@ -49,11 +49,6 @@ def to_jsonable(obj: Any, _depth: int = 0) -> Any:
         return {str(k): to_jsonable(v, _depth + 1) for k, v in obj.items()}
     if isinstance(obj, (list, tuple, set)):
         return [to_jsonable(x, _depth + 1) for x in obj]
-    # plotly figure
-    if hasattr(obj, "to_plotly_json"):
-        import plotly.io as pio
-        import json
-        return json.loads(pio.to_json(obj))
     if hasattr(obj, "__dict__"):
         return {k: to_jsonable(v, _depth + 1)
                 for k, v in vars(obj).items() if not k.startswith("_")}

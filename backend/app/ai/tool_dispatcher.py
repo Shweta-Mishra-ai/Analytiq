@@ -1,10 +1,16 @@
+"""
+What a question in chat (or a connector's `query`) is answered with: the
+model names a tool and columns, the figures and the words come from here.
+"""
 import logging
 import pandas as pd
 
-from app.engines.chart_exporter import fmt
+from app.engines.chart_exporter import fmt, is_additive
 from dataclasses import dataclass
 from typing import Optional, Any
 from app.engines import chart_engine
+from app.services.dtypes import is_categorical_like
+from app.services.filters import FilterError, matches
 
 logger = logging.getLogger(__name__)
 
@@ -62,6 +68,8 @@ def dispatch(df: pd.DataFrame, tool: str, params: dict, explanation: str = "") -
             error=f"Column not found: {e}. Available: {list(df.columns)}",
             explanation=explanation
         )
+    except (chart_engine.ChartError, FilterError) as e:
+        return ToolResult(success=False, error=str(e), explanation=explanation)
     except Exception as e:
         return ToolResult(
             success=False,
@@ -72,7 +80,8 @@ def dispatch(df: pd.DataFrame, tool: str, params: dict, explanation: str = "") -
 
 # ── DATA TOOLS ────────────────────────────────────────────
 
-_AGG_FUNCS = {"sum", "mean", "count", "max", "min", "median"}
+_WHAT = {"sum": "total", "mean": "average", "median": "median", "count": "count of",
+         "max": "highest", "min": "lowest"}
 
 
 def _aggregate(df, p):
@@ -81,32 +90,51 @@ def _aggregate(df, p):
     agg = p.get("agg_func", "sum")
     # The model chooses this string and pandas looks it up by name, so it
     # is held to the functions the prompt offers.
-    if agg not in _AGG_FUNCS:
+    if agg not in _WHAT:
         return ToolResult(success=False, error=f"Unsupported aggregation '{agg}'")
+    res    = chart_engine.aggregate(df, grp, val, agg)
+    period = res.attrs.get("period")
+    text   = _finding(df, res, grp, val, agg)
+    # The latest periods, or the highest groups.
+    shown  = res.tail(15) if period else res.head(15)
+    more   = f"- … and {len(res) - 15:,} {'before that' if period else 'more'}\n" if len(res) > 15 else ""
+    lines  = [f"- {_group(g, period)}: {fmt(v)}\n" for g, v in zip(shown[grp], shown[val])]
+    listed = (more + "".join(lines)) if period else ("".join(lines) + more)
+    return ToolResult(success=True, text_output=(text + "\n\n" + listed).strip(), dataframe=res)
 
-    res  = df.groupby(grp)[val].agg(agg).reset_index()
-    res  = res.sort_values(val, ascending=False)
-    # Lead with what the numbers say, as an analyst would, then the list.
-    what = {"sum": "total", "mean": "average", "median": "median", "count": "count of",
-            "max": "highest", "min": "lowest"}[agg]
-    if len(res) >= 2:
-        top, low = res.iloc[0], res.iloc[-1]
-        text = (f"**{top[grp]}** has the highest {what} {val} ({fmt(top[val])}) and "
-                f"**{low[grp]}** the lowest ({fmt(low[val])}), across {len(res):,} "
-                f"{grp} groups.")
-        p_val = _groups_differ_p(df, grp, val, agg)
-        if p_val is not None and p_val >= 0.05:
-            # The ranking was stated as a finding however small the gaps.
-            text += (f" The gaps are within what chance produces (p={p_val:.2f}), so "
-                     f"this order should not be relied on.")
-        text += "\n\n"
-    else:
-        text = ""
-    for _, row in res.head(15).iterrows():
-        text += f"- {row[grp]}: {fmt(row[val])}\n"
-    if len(res) > 15:
-        text += f"- … and {len(res) - 15:,} more\n"
-    return ToolResult(success=True, text_output=text.strip(), dataframe=res)
+
+def _group(g, period=None) -> str:
+    """A group's name as a reader writes it: March 2024, 9 and not 9.0."""
+    if period:
+        return chart_engine.period_name(g, period)
+    return "{:,.10g}".format(g) if isinstance(g, float) else str(g)
+
+
+def _finding(df, res, grp, val, agg) -> str:
+    """What the figures per group say, as an analyst would lead with it."""
+    if len(res) < 2:
+        return ""
+    what, period = _WHAT[agg], res.attrs.get("period")
+    if period:
+        def at(row):
+            return "{} {} {}".format(fmt(row[val]), "on" if period == "day" else "in",
+                                     _group(row[grp], period))
+        first, last, top = res.iloc[0], res.iloc[-1], res.loc[res[val].idxmax()]
+        text = (f"The {what} {val} per {period} went from **{at(first)}** to **{at(last)}**, "
+                f"with its highest, {at(top)}.")
+        left_out = res.attrs.get("left_out")
+        return text + (f" ({left_out[0].upper()}{left_out[1:]}.)" if left_out else "")
+    top, low = res.iloc[0], res.iloc[-1]
+    of = "" if is_categorical_like(df[grp]) else f"{grp} "          # "quantity 9", not "9"
+    text = (f"**{of}{_group(top[grp])}** has the highest {what} {val} ({fmt(top[val])}) and "
+            f"**{of}{_group(low[grp])}** the lowest ({fmt(low[val])}), across {len(res):,} "
+            f"{grp} groups.")
+    p_val = _groups_differ_p(df, grp, val, agg)
+    if p_val is not None and p_val >= 0.05:
+        # The ranking was stated as a finding however small the gaps.
+        text += (f" The gaps are within what chance produces (p={p_val:.2f}), so "
+                 f"this order should not be relied on.")
+    return text
 
 
 def _groups_differ_p(df, grp, val, agg):
@@ -132,22 +160,21 @@ def _groups_differ_p(df, grp, val, agg):
     return min(1.0, min(tests) * len(tests))          # Bonferroni over the two
 
 
+_OPERATORS = {">": "gt", "<": "lt", ">=": "gte", "<=": "lte", "==": "eq", "=": "eq",
+              "!=": "ne", "contains": "contains"}
+
+
 def _filter(df, p):
-    col = p["column"]
-    op  = p["operator"]
-    val = p["value"]
-
-    if op == ">":        mask = df[col] > float(val)
-    elif op == "<":      mask = df[col] < float(val)
-    elif op == "==":     mask = df[col].astype(str) == str(val)
-    elif op == "!=":     mask = df[col].astype(str) != str(val)
-    elif op == "contains":
-        mask = df[col].astype(str).str.contains(str(val), case=False, na=False,
-                                                regex=False)
-    else:
+    col, op, val = p["column"], p["operator"], p["value"]
+    if op not in _OPERATORS:
         return ToolResult(success=False, error=f"Unknown operator: {op}")
-
-    filtered = df[mask]
+    try:
+        filtered = df[matches(df[col], _OPERATORS[op], val)]
+    except (TypeError, ValueError, OverflowError) as e:
+        if isinstance(e, FilterError):
+            raise
+        kind = "dates" if pd.api.types.is_datetime64_any_dtype(df[col]) else "numbers"
+        raise FilterError(f"{col} holds {kind}, and '{val}' is not one.") from e
     share = len(filtered) / max(len(df), 1) * 100
     return ToolResult(
         success=True,
@@ -183,8 +210,9 @@ def _describe_col(df, p):
                 f"between {fmt(q1)} and {fmt(q3)}, and the full range is {fmt(c.min())} to "
                 f"{fmt(c.max())}.")
         if med and abs(c.mean() - med) / abs(med) > 0.1:
-            text += (f" The average, {fmt(c.mean())}, is pulled "
-                     f"{'up' if c.mean() > med else 'down'} by a few extreme values.")
+            higher = c.mean() > med
+            text += (f" The average, {fmt(c.mean())}, is {'higher' if higher else 'lower'}: the "
+                     f"{'large' if higher else 'small'} values lie further from the middle.")
     elif len(c):
         vc = c.value_counts()
         text = (f"{name} has {len(vc):,} different values; the most common is "
@@ -199,6 +227,13 @@ def _describe_col(df, p):
 
 def _correlation(df, p):
     a, b      = p["col_a"], p["col_b"]
+    for c in (a, b):
+        if is_categorical_like(df[c]) or pd.api.types.is_datetime64_any_dtype(df[c]):
+            raise chart_engine.ChartError(
+                f"A correlation is between two numbers, and {c} does not hold numbers. Ask for "
+                f"an average by {c} instead.")
+    if a == b:
+        raise chart_engine.ChartError("A column always moves with itself: pick two different ones.")
     both      = df[[a, b]].dropna()
     n         = len(both)
     if n < 3 or both[a].nunique() < 2 or both[b].nunique() < 2:
@@ -207,9 +242,15 @@ def _correlation(df, p):
         return ToolResult(success=True, text_output=(
             f"A correlation between {a} and {b} cannot be measured: one of them has "
             f"fewer than two different values on the {n:,} rows where both are filled."))
-    from scipy.stats import pearsonr
-    r, p_val  = (float(x) for x in pearsonr(both[a], both[b]))
-    if p_val >= 0.05:
+    # Rank correlation, as the pages and the report quote it. Pearson's gave
+    # the same two columns a second figure.
+    from scipy.stats import spearmanr
+    r, p_val  = (float(x) for x in spearmanr(both[a].astype(float), both[b].astype(float)))
+    if n < 10:
+        # Three points in a row are in order one time in three by chance.
+        text = (f"There is no reliable link between {a} and {b} in this data: {n:,} rows are "
+                f"too few to tell one from chance (r = {r:.2f}).")
+    elif p_val >= 0.05:
         # r = 0.45 on five rows is chance; the size alone was reported.
         text = (f"There is no reliable link between {a} and {b} in this data "
                 f"(r = {r:.2f}, p = {p_val:.2f}, {n:,} rows).")
@@ -234,30 +275,100 @@ def _count_values(df, p):
 
 
 # ── CHART TOOLS ───────────────────────────────────────────
+# Each chart comes with the sentence its figures support. The model's own
+# line is written before they are known.
+
+def _figures_for(df, p, x, y):
+    """(figures per group, their name, the chart's title) for a chart of `y`
+    by `x`. Without a stated way to combine rows, they are added up only when
+    a total means something: a bar chart of unit prices showed their sum."""
+    if not y:
+        y  = "records" if x != "records" else "rows"
+        df = pd.DataFrame({x: df[x], y: 1})
+        agg, name = "count", "Records"
+    else:
+        agg = p.get("agg")
+        if agg not in _WHAT:
+            agg = ("count" if is_categorical_like(df[y]) else "sum" if is_additive(y) else "mean")
+        name = f"{_WHAT[agg]} {y}"
+        name = name[0].upper() + name[1:]
+    res = chart_engine.aggregate(df, x, y, agg)
+    return df, res, y, agg, name, f"{name} by {res.attrs.get('period') or x}"
+
 
 def _plot_bar(df, p):
-    return ToolResult(success=True,
-        figure=chart_engine.make_bar(df, p["x"], p["y"], p.get("title", "")))
+    x = p["x"]
+    df, res, y, agg, name, title = _figures_for(df, p, x, p.get("y"))
+    text = _finding(df, res, x, y, agg)
+    if not res.attrs.get("period") and len(res) > chart_engine.MAX_BARS:
+        left_out = f"{chart_engine.MAX_BARS} highest of {len(res):,}"
+        res = res.head(chart_engine.MAX_BARS)
+        res.attrs["left_out"] = left_out
+    return ToolResult(success=True, text_output=text,
+                      figure=chart_engine.make_bar(res, x, y, title, name))
+
 
 def _plot_line(df, p):
-    return ToolResult(success=True,
-        figure=chart_engine.make_line(df, p["x"], p["y"], p.get("title", "")))
+    x, y = p["x"], p["y"]
+    if x != y and not is_categorical_like(df[x]) and not pd.api.types.is_datetime64_any_dtype(
+            df[x]) and df[x].nunique() > 200:
+        return _plot_scatter(df, p)          # a line through every record is a scribble
+    df, res, y, agg, name, title = _figures_for(df, p, x, y)
+    return ToolResult(success=True, text_output=_finding(df, res, x, y, agg),
+                      figure=chart_engine.make_line(res, x, y, title, name=name))
+
 
 def _plot_scatter(df, p):
-    return ToolResult(success=True,
-        figure=chart_engine.make_scatter(df, p["x"], p["y"], p.get("color"), p.get("title", "")))
+    x, y, color = p["x"], p["y"], p.get("color") or None
+    figure = chart_engine.make_scatter(df, x, y, color if color in df.columns else None,
+                                       f"{y} against {x}")
+    numbers = x != y and not any(is_categorical_like(df[c]) or
+                                 pd.api.types.is_datetime64_any_dtype(df[c]) for c in (x, y))
+    text = _correlation(df, {"col_a": x, "col_b": y}).text_output if numbers else None
+    return ToolResult(success=True, text_output=text, figure=figure)
+
 
 def _plot_histogram(df, p):
-    return ToolResult(success=True,
-        figure=chart_engine.make_histogram(df, p["column"], int(p.get("nbins", 30)), p.get("title", "")))
+    col, bins = p["column"], p.get("nbins")
+    bins = min(max(int(bins), 1), 200) if isinstance(bins, (int, float)) else 30
+    about = _count_values if is_categorical_like(df[col]) else _describe_col
+    return ToolResult(success=True, text_output=about(df, {"column": col}).text_output,
+                      figure=chart_engine.make_histogram(df, col, bins, f"Distribution of {col}"))
+
 
 def _plot_pie(df, p):
-    return ToolResult(success=True,
-        figure=chart_engine.make_pie(df, p["names_col"], p["values_col"], p.get("title", "")))
+    x, y = p["names_col"], p.get("values_col")
+    if y and not is_categorical_like(df[y]) and (
+            not is_additive(y) if p.get("agg") not in _WHAT else p["agg"] not in ("sum", "count")):
+        bar = _plot_bar(df, {**p, "x": x, "y": y})
+        bar.text_output = (f"{y} does not add up to a whole that could be shared out, so this is "
+                           f"a bar chart. " + (bar.text_output or ""))
+        return bar
+    df, res, y, agg, name, title = _figures_for(df, p, x, y)
+    whole, top = float(res[y].sum()), res.iloc[0]
+    named = "records" if name == "Records" else f"{_WHAT[agg]} {y}"
+    text = (f"**{_group(top[x])}** has the largest share of {named}: {top[y] / whole * 100:.0f}%."
+            if whole else "")
+    return ToolResult(success=True, text_output=text,
+                      figure=chart_engine.make_pie(res, x, y, title))
+
 
 def _plot_heatmap(df, p):
-    return ToolResult(success=True,
-        figure=chart_engine.make_heatmap(df))
+    from app.engines.chart_exporter import _measures
+    from app.engines.domains.base import correlations
+    from app.engines.story_engine import is_obvious_pair
+    cols   = _measures(df)[:12]
+    figure = chart_engine.make_heatmap(df[cols])
+    linked = [e for e in correlations(df[cols], min_r=0.2) if e["significant"]]
+    told   = [e for e in linked if not is_obvious_pair(e["col_a"], e["col_b"])
+              and abs(e["r"]) < 0.99]
+    text   = ("The closest link that does not follow from what the columns are is between "
+              "{col_a} and {col_b} (r = {r:.2f}).".format(**told[0]) if told else
+              "The only measures that move together are ones that follow from each other, such as "
+              "{col_a} and {col_b}.".format(**linked[0]) if linked else
+              "No two of these measures move together enough to matter.")
+    return ToolResult(success=True, text_output=text, figure=figure)
+
 
 def _no_tool(df, p):
     return ToolResult(

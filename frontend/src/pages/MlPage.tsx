@@ -3,6 +3,7 @@ import { Brain, FlaskConical } from 'lucide-react'
 import { ApiError, apiGet, apiPost } from '../api/client'
 import { useApp } from '../store/app'
 import { Btn, ErrorBox, NeedData, PageHeader, Panel, Spinner } from '../components/Ui'
+import { num } from '../format'
 
 interface Target {
   column: string
@@ -109,8 +110,6 @@ function WhatIfPanel({ ds, report }: { ds: string; report: MlReport }) {
       setBusy(false)
     }
   }
-
-  const num = (v: number) => v.toLocaleString(undefined, { maximumFractionDigits: 2 })
 
   return (
     <Panel title={`What-if: predict ${report.target_col} for one profile`}>
@@ -408,7 +407,7 @@ export default function MlPage() {
                         {m.overfit_label}
                       </td>
                       <td className="px-2 py-2 text-mute">
-                        {m.mae != null && `MAE ${m.mae.toLocaleString(undefined, { maximumFractionDigits: 2 })}`}
+                        {m.mae != null && `MAE ${num(m.mae)}`}
                         {m.roc_auc != null && ` AUC ${m.roc_auc.toFixed(3)}`}
                       </td>
                     </tr>

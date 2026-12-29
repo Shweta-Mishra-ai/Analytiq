@@ -219,6 +219,11 @@ def _is_accounting_pair(a: str, b: str) -> bool:
             or (has(b, _REVENUE_WORDS) and has(a, _DERIVED_WORDS)))
 
 
+def is_obvious_pair(a, b) -> bool:
+    """Two columns whose link follows from what they are."""
+    return _is_tautological_pair(str(a), str(b)) or _is_accounting_pair(str(a), str(b))
+
+
 def _first_meaningful_corr(corrs: List[Dict]) -> Optional[Dict]:
     """Strongest correlation that is NOT a tautology.
 
@@ -238,7 +243,7 @@ def _first_meaningful_corr(corrs: List[Dict]) -> Optional[Dict]:
             continue
         # Not chance: a "strong" r on a dozen rows can be noise.
         if (c.get("strength") == "strong" and c.get("significant")
-                and not _is_tautological_pair(c["col_a"], c["col_b"])):
+                and not is_obvious_pair(c["col_a"], c["col_b"])):
             return c
     return None
 
@@ -262,16 +267,27 @@ def _build_narrative_summary(
     # ── HEADLINE: pick the single most important claim ─────────────────────
     headline = None
 
-    if attrition is not None and attrition.severity in ("critical", "high"):
-        cohort_note = ""
-        if attrition.top_drivers:
-            d = attrition.top_drivers[0]
-            cohort_note = f", concentrated among {d.get('label', 'a specific cohort')}"
+    if attrition is not None and attrition.rate > 0:
         headline = (
             f"{attrition.n_left:,} of {attrition.n_total:,} employees left — an "
-            f"attrition rate of {attrition.rate:.1f}%{cohort_note}. It is the largest "
-            f"signal in this dataset."
+            f"attrition rate of {attrition.rate:.1f}%."
         )
+        # Who they are. It said "concentrated among a specific cohort"
+        # whenever any factor differed, and never which; at a lower rate it
+        # said only that "the findings break it down by group".
+        lead = attrition.top_drivers[0] if attrition.top_drivers else None
+        gap = next((i for i in deduped if i.category in ("department", "pay")), None)
+        if lead and lead["type"] == "categorical":
+            headline += (f" It is highest where '{lead['factor']}' is '{lead['worst_cat']}': "
+                         f"{lead['worst_rate']:.0f}%, against {lead['best_rate']:.0f}% where "
+                         f"it is '{lead['best_cat']}'.")
+        elif lead:
+            headline += (f" Leavers and stayers differ most on '{lead['factor']}': it "
+                         f"{lead['detail']}.")
+        elif gap:
+            headline += f" {gap.problem}"
+        else:
+            headline += " No factor in this data clearly separates leavers from stayers."
     elif n_crit > 0:
         top_critical = next((i for i in deduped if i.severity == "critical"), None)
         if top_critical:
@@ -285,12 +301,7 @@ def _build_narrative_summary(
              and i.category not in ("correlation", "data_quality")),
             None,
         )
-        if attrition is not None and attrition.rate > 0:
-            headline = (
-                f"Attrition is {attrition.rate:.1f}% ({attrition.n_left:,} of "
-                f"{attrition.n_total:,}); the findings break it down by group."
-            )
-        elif top_business is not None:
+        if top_business is not None:
             headline = f"{top_business.problem}."
             headline = headline.replace("..", ".")
 

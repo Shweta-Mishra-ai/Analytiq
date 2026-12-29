@@ -14,8 +14,9 @@ from scipy import stats as scipy_stats
 from app.engines.domains.base import (Insight, AttritionAnalysis, build_insight,
                                col_stats, correlations, infer_scale_bounds,
                                is_id_column)
-from app.services.dtypes import is_text_dtype
-from app.services.stat_guards import apply_fdr, chi2_association
+from app.services.dtypes import is_categorical_like, is_text_dtype
+from app.services.stat_guards import (
+    MIN_STRENGTH, chi2_association, significant_findings, value_gap)
 
 logger = logging.getLogger(__name__)
 
@@ -95,7 +96,8 @@ def group_exit_gap(groups: pd.Series, left_mask: pd.Series, min_n: int = 20):
     Returns None unless at least two groups have ``min_n`` people and the
     chi-square test can be run on them. Otherwise a dict with ``rates``
     (group -> exit %, highest first), ``sizes``, ``worst``, ``best`` and
-    ``p``. A gap between the highest and lowest group is a finding only when
+    ``p`` and ``strength`` (Cramér's V). A gap between the highest and lowest
+    group is a finding only when
     ``p`` is small: with four groups of ~120, ranges of 5–10 points turn up
     by chance alone, and reporting one as "the department with the highest
     attrition" was reporting noise.
@@ -114,6 +116,7 @@ def group_exit_gap(groups: pd.Series, left_mask: pd.Series, min_n: int = 20):
             return None
         rates = (left.groupby(g).mean() * 100).sort_values(ascending=False)
         return {"rates": rates, "sizes": sizes[big], "p": float(test["p"]),
+                "strength": test["cramers_v"],
                 "worst": str(rates.index[0]), "best": str(rates.index[-1])}
     except Exception:
         logger.warning("group exit gap failed", exc_info=True)
@@ -158,6 +161,39 @@ def compute_flight_risk(df: pd.DataFrame, left_mask=None):
     return n_flight, flight_pct, sat_col
 
 
+def _driver_test(values: pd.Series, left: pd.Series, col: str) -> list:
+    """[(p, driver or None)]: whether the people who left differ from those
+    who stayed in this column; [] where that cannot be tested."""
+    if is_categorical_like(values):
+        gap = group_exit_gap(values, left) if values.nunique() <= 20 else None
+        if gap is None:
+            return []
+        if gap["strength"] < MIN_STRENGTH:
+            return [(gap["p"], None)]
+        high, low = float(gap["rates"].iloc[0]), float(gap["rates"].iloc[-1])
+        return [(gap["p"], {
+            "factor": col, "type": "categorical", "strength": gap["strength"],
+            "worst_cat": gap["worst"], "worst_rate": high,
+            "best_cat": gap["best"], "best_rate": low, "p_value": gap["p"],
+            "rates": describe_rates(gap),
+            "detail": "{:.0f}% of '{}' left against {:.0f}% of '{}'".format(
+                high, gap["worst"], low, gap["best"])})]
+    if not pd.api.types.is_numeric_dtype(values):
+        return []
+    from app.engines.chart_exporter import fmt_pair
+    v, gone = values.to_numpy(dtype=float, na_value=np.nan), left.to_numpy()
+    found = value_gap(v[gone], v[~gone])
+    if found is None:
+        return []
+    p, gap = found
+    return [(p, gap and {
+        "factor": col, "type": "numeric", "strength": gap["strength"],
+        "direction": "higher" if gap["here"] > gap["rest"] else "lower",
+        "left_mean": gap["here"], "stay_mean": gap["rest"], "p_value": p,
+        "detail": "averages {} for those who left against {} for those who stayed".format(
+            *fmt_pair(gap["here"], gap["rest"]))})]
+
+
 def _run_attrition(df: pd.DataFrame) -> Optional[AttritionAnalysis]:
     attr_col = next((c for c in df.columns
                      if "attrition" in c.lower()
@@ -176,83 +212,21 @@ def _run_attrition(df: pd.DataFrame) -> Optional[AttritionAnalysis]:
     severity = ("critical" if rate > 25 else "high" if rate > 18
                 else "warning" if rate > 12 else "normal")
 
-    # Numeric drivers
-    # Identifiers are not drivers: an employee number ranked 1..n differs
-    # between leavers and stayers whenever the file is sorted by anything,
-    # and was reported as "the factor most associated with leaving".
-    num_cols = [c for c in df.select_dtypes(include="number").columns
-                if c != attr_col and not is_id_column(c, df[c])
-                and not pd.api.types.is_bool_dtype(df[c])]
-    top_drivers = []
-    for col in num_cols[:12]:
-        try:
-            lv = df.loc[left_mask, col].dropna()
-            sv = df.loc[~left_mask, col].dropna()
-            if len(lv) < 5 or len(sv) < 5: continue
-            _, p = scipy_stats.mannwhitneyu(lv, sv, alternative="two-sided")
-            if p < 0.05:
-                diff_pct = abs(lv.mean()-sv.mean())/abs(sv.mean())*100 if sv.mean()!=0 else 0
-                top_drivers.append({
-                    "factor":    col,
-                    "type":      "numeric",
-                    "impact":    round(diff_pct,1),
-                    "direction": "lower" if lv.mean()<sv.mean() else "higher",
-                    "left_mean": round(float(lv.mean()),3),
-                    "stay_mean": round(float(sv.mean()),3),
-                    "p_value":   round(float(p),4),
-                    "detail":    "Leavers avg {:.2f} vs stayers {:.2f} ({:.0f}% diff)".format(
-                        lv.mean(), sv.mean(), diff_pct),
-                })
-        except Exception:
-            logger.warning("%s unexpected failure", exc_info=True)
+    # Drivers: every column, strongest first. The first twelve measures and
+    # six categories were tested, and overtime, the strongest of all in a
+    # common HR export, is its eighth category. Identifiers are not drivers:
+    # an employee number differs between leavers and stayers whenever the
+    # file is sorted by anything.
+    tested = []
+    for col in df.columns:
+        if col == attr_col or is_id_column(col, df[col]):
             continue
-
-    # Categorical drivers
-    cat_cols = [c for c in df.select_dtypes(include=["object", "string"]).columns
-                if c != attr_col and df[c].nunique() <= 20]
-    for col in cat_cols[:6]:
         try:
-            ct = pd.crosstab(df[col], left_mask)
-            if ct.shape[1] < 2: continue
-            # Verified chi-square: skips tables whose expected cell counts
-            # are too small for the p-value to mean anything, and gives an
-            # effect size so a large-n table can't turn a trivial difference
-            # into a headline "attrition driver".
-            assoc = chi2_association(ct)
-            if assoc is None:
-                continue
-            p = assoc["p"]
-            if p < 0.05 and assoc["cramers_v"] >= 0.1:
-                rates = {str(k): round(left_mask[df[col]==k].mean()*100,1)
-                         for k in df[col].dropna().unique()}
-                worst = max(rates, key=rates.get)
-                best  = min(rates, key=rates.get)
-                top_drivers.append({
-                    "factor":     col, "type": "categorical",
-                    "impact":     round(rates[worst]-rates[best],1),
-                    "worst_cat":  worst, "worst_rate": rates[worst],
-                    "best_cat":   best,  "best_rate":  rates[best],
-                    "p_value":    round(float(p),4),
-                    "detail":     "'{}' = {:.0f}% vs '{}' = {:.0f}%".format(
-                        worst, rates[worst], best, rates[best]),
-                })
+            tested += _driver_test(df[col], left_mask, col)
         except Exception:
-            logger.warning("%s unexpected failure", exc_info=True)
-            continue
-
-    # Up to 12 numeric plus 6 categorical columns are tested here, each at
-    # α=0.05 — across ~18 tests about one spurious "attrition driver" is
-    # expected from chance alone, and it would be presented as a cause.
-    # Benjamini-Hochberg controls the false-discovery rate over the family.
-    if top_drivers:
-        top_drivers = apply_fdr(top_drivers, p_key="p_value", q_key="q_value")
-        survivors = [d for d in top_drivers if d["q_value"] < 0.05]
-        if not survivors:
-            logger.info("attrition: %d candidate driver(s) failed FDR "
-                        "correction — reporting none", len(top_drivers))
-        top_drivers = survivors
-
-    top_drivers.sort(key=lambda x: x["impact"], reverse=True)
+            logger.warning("attrition: '%s' could not be tested", col, exc_info=True)
+    top_drivers = sorted(significant_findings(tested), key=lambda d: d["strength"],
+                         reverse=True)
 
     # Segment breakdown
     dept_col = next((c for c in df.columns
@@ -313,7 +287,7 @@ def _run_attrition(df: pd.DataFrame) -> Optional[AttritionAnalysis]:
             rate, n_left,
             " The factor most associated with leaving is '{}'.".format(
                 top_drivers[0]["factor"]) if top_drivers else
-            " No factor in this data separates leavers from stayers beyond chance."),
+            " No factor in this data clearly separates leavers from stayers."),
     )
 
 
@@ -326,8 +300,35 @@ SHRM_VOLUNTARY = 23.0
 SHRM_TOTAL = 30.0
 
 
-def _q_text(q: float) -> str:
-    return "q<0.001" if q < 0.001 else "q={:.3f}".format(q)
+def _lead_insight(lead: Dict):
+    """The card for what goes most with leaving."""
+    name, p = lead["factor"], "adjusted p" + p_eq(lead["q_value"])
+    cause = ("Of every column in this file, '{}' is the one that goes most with leaving. "
+             "That is an association; it does not show that it makes people leave.".format(name))
+    if lead["type"] == "numeric":
+        from app.engines.chart_exporter import fmt_pair
+        left, stayed = fmt_pair(lead["left_mean"], lead["stay_mean"])
+        return build_insight(
+            title="Leavers average {} on '{}', against {} for those who stayed".format(
+                left, name, stayed),
+            problem="Those who left are {} on '{}' than those who stayed.".format(
+                lead["direction"], name),
+            cause=cause,
+            evidence="Average {} against {}; {}.".format(left, stayed, p),
+            action="Compare exit rates across the range of '{}' to see where leaving starts to "
+                   "rise, and ask in exit interviews about it.".format(name),
+            impact="", severity="warning", category="attrition")
+    worst, best, high = lead["worst_cat"], lead["best_cat"], lead["worst_rate"]
+    return build_insight(
+        title="'{}': {:.0f}% of '{}' left, against {:.0f}% of '{}'".format(
+            name, high, worst, lead["best_rate"], best),
+        problem="Leaving is most common where '{}' is '{}'.".format(name, worst),
+        cause=cause,
+        evidence="Exit rate by '{}': {}; {}.".format(name, lead["rates"], p),
+        action="Ask in exit interviews what '{}' = '{}' means for the work, and compare these "
+               "people with the rest on role, pay and tenure before changing anything.".format(
+                   name, worst),
+        impact="", severity="critical" if high > 25 else "warning", category="attrition")
 
 
 def _insights_hr(df: pd.DataFrame, stats: Dict,
@@ -416,7 +417,7 @@ def _insights_hr(df: pd.DataFrame, stats: Dict,
                               attrition.top_drivers[0]["factor"],
                               attrition.top_drivers[0]["detail"])
                           if attrition.top_drivers else
-                          "No measured factor separates leavers from stayers beyond chance."),
+                          "No measured factor clearly separates leavers from stayers."),
                 action="Interview leavers where possible to learn why they left, and "
                        "compare pay with the market for the roles with the most exits.",
                 impact=attrition.cost_estimate + ".",
@@ -431,25 +432,6 @@ def _insights_hr(df: pd.DataFrame, stats: Dict,
             findings.append("Attrition rate {:.1f}% is below SHRM's 2022 all-industry average "
                             "voluntary turnover of 23% (US; rates differ widely by "
                             "sector).".format(rate))
-
-        # The strongest tested driver belongs beside the rate in the summary.
-        # It was only in the drivers table on a later page, while the
-        # summary's other lines were the shape of the tenure distribution.
-        lead = attrition.top_drivers[0] if attrition.top_drivers else None
-        if lead and lead["type"] == "categorical":
-            findings.append(
-                "Leaving is most strongly associated with '{}': {:.0f}% of '{}' left, "
-                "against {:.0f}% of '{}' ({}, corrected for the number of factors "
-                "tested). This is an association, not proof of cause.".format(
-                    lead["factor"], lead["worst_rate"], lead["worst_cat"],
-                    lead["best_rate"], lead["best_cat"], _q_text(lead["q_value"])))
-        elif lead:
-            findings.append(
-                "Leaving is most strongly associated with '{}': leavers average {:.2f} "
-                "against {:.2f} for those who stayed ({}, corrected for the number of "
-                "factors tested).".format(
-                    lead["factor"], lead["left_mean"], lead["stay_mean"],
-                    _q_text(lead["q_value"])))
 
         # Department and pay-band gaps. Each is reported only when the
         # chi-square test says the groups really differ: with a few groups
@@ -524,6 +506,13 @@ def _insights_hr(df: pd.DataFrame, stats: Dict,
                 severity="critical" if worst_r > 25 else "warning",
                 category="pay"
             ))
+
+        # The strongest factor of all. It stood in one bullet of the summary
+        # and a table, above a section saying that no finding met the
+        # threshold. Department, pay and satisfaction have cards of their own.
+        lead = attrition.top_drivers[0] if attrition.top_drivers else None
+        if lead and lead["factor"] not in (dept_c, pay_c, sat_col):
+            insights.append(_lead_insight(lead))
 
     # ── Satisfaction ───────────────────────────────────────
     if sat_col and sat_col in stats:
