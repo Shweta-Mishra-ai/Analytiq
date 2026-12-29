@@ -443,9 +443,11 @@ class SqlCreditStore(CreditStore):
         t = self._db.credit_ledger
         with self._db.transaction(self._eng()) as c:
             rows = c.execute(select(t).where(t.c.username == username).where(t.c.t >= since)
-                             .order_by(t.c.id.desc()).limit(limit)).all()
-        return [{"t": r.t, "user": r.username, "change": r.change, "kind": r.kind,
-                 "note": r.note, "ref": r.ref} for r in rows]
+                             .order_by(t.c.t.desc(), t.c.id.desc())
+                             .limit(limit)).mappings().all()
+        # r["t"], not r.t: that is SQLAlchemy's name for the whole row.
+        return [{"t": r["t"], "user": r["username"], "change": r["change"], "kind": r["kind"],
+                 "note": r["note"], "ref": r["ref"]} for r in rows]
 
     # ── changing ────────────────────────────────────────
     def set_network(self, username: str, network: str) -> None:

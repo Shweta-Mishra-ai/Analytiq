@@ -44,7 +44,7 @@ import threading
 import time
 import uuid
 from dataclasses import dataclass, field
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, Optional
 
 import pandas as pd
 from fastapi import HTTPException
@@ -858,13 +858,19 @@ class SharedDatasetStore(DatasetStore):
 
     # changes --------------------------------------------------------------
     def _store_new(self, owner: str, ds_id: str, df: pd.DataFrame, meta: DatasetMeta) -> str:
+        return self.put(owner, ds_id, meta, lambda _which: df)
+
+    def put(self, owner: str, ds_id: str, meta: DatasetMeta,
+            frame: Callable[[str], pd.DataFrame]) -> str:
+        """Store a whole dataset under an id that is not in use: its files,
+        then the row that makes it exist. `frame("raw")` and `frame("active")`
+        give the upload and the working copy, asked for one at a time."""
         from sqlalchemy import insert
         revision = uuid.uuid4().hex
         active_key = self._key(owner, ds_id, f"active-{revision}.pkl")
-        df = _without_roles(df)
         try:
-            self._dump(self._key(owner, ds_id, "raw.pkl"), df)
-            self._dump(active_key, df)
+            self._dump(self._key(owner, ds_id, "raw.pkl"), _without_roles(frame("raw")))
+            self._dump(active_key, _without_roles(frame("active")))
             self._db.atomic(lambda c: c.execute(insert(self._db.datasets).values(
                 owner=owner, dataset_id=ds_id, meta=_meta_to_json(meta), revision=revision,
                 active_key=active_key, uploaded_at=meta.uploaded_at)), self._eng())

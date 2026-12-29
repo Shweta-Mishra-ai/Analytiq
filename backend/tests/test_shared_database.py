@@ -45,7 +45,9 @@ def test_two_servers_never_spend_the_same_credit_twice(credits, together):
     assert len(_refused(results, 402)) == 6, results
     assert a.balance("buyer")["paid"] == b.balance("buyer")["paid"] == 0
     # The ledger tells the same story as the balance.
-    assert sum(e["change"] for e in b.history("buyer", 100)) == 0
+    history = b.history("buyer", 100)
+    assert sum(e["change"] for e in history) == 0
+    assert all(isinstance(e["t"], float) and abs(e["t"] - time.time()) < 60 for e in history)
 
 
 def test_a_payment_confirmed_to_both_servers_is_credited_once(credits, together):

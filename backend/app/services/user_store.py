@@ -402,6 +402,21 @@ class SqlUserStore:
                     email=row.email or "", email_verified=row.email_verified,
                     terms_accepted_at=row.terms_accepted_at or 0.0)
 
+    @classmethod
+    def row_of(cls, user: User) -> dict:
+        """An account as its row. One saved to a file by an earlier release
+        lacks the fields added since."""
+        email = str(getattr(user, "email", "") or "")
+        return {"username": user.username, "salt": user.salt,
+                "password_hash": user.password_hash, "created_at": float(user.created_at),
+                "is_admin": bool(getattr(user, "is_admin", False)),
+                "password_changed_at": float(getattr(user, "password_changed_at", 0.0) or 0.0),
+                "connector_key_hash": bytes(getattr(user, "connector_key_hash", b"") or b""),
+                "connector_key_at": float(getattr(user, "connector_key_at", 0.0) or 0.0),
+                "email": email, "email_key": cls._email_key(email) if email else None,
+                "email_verified": getattr(user, "email_verified", None),
+                "terms_accepted_at": getattr(user, "terms_accepted_at", 0.0) or None}
+
     @staticmethod
     def _email_key(email: str) -> Optional[str]:
         from app.services.emails import normalize_email
@@ -432,12 +447,7 @@ class SqlUserStore:
             if key and c.execute(select(t.c.username).where(t.c.email_key == key)).first():
                 raise ValueError("An account with that email address already exists")
             user.created_at = time.time()
-            c.execute(insert(t).values(
-                username=user.username, salt=user.salt, password_hash=user.password_hash,
-                created_at=user.created_at, is_admin=user.is_admin,
-                password_changed_at=0.0, connector_key_hash=b"", connector_key_at=0.0,
-                email=email, email_key=key, email_verified=email_verified,
-                terms_accepted_at=user.terms_accepted_at or None))
+            c.execute(insert(t).values(**self.row_of(user)))
         try:
             self._tx(run)
         except IntegrityError:
@@ -554,22 +564,6 @@ class SqlUserStore:
         username = username.strip().lower()
         return self._tx(lambda c: c.execute(delete(t).where(t.c.username == username))
                         .rowcount == 1)
-
-    def put_user(self, user: User) -> bool:
-        """Store an account exactly as it is (the migration from files).
-        False if the username is taken."""
-        from app.services.db import insert_ignore
-        key = self._email_key(user.email) if getattr(user, "email", "") else None
-        return self._tx(lambda c: insert_ignore(c, self._db.users, dict(
-            username=user.username, salt=user.salt, password_hash=user.password_hash,
-            created_at=user.created_at, is_admin=bool(user.is_admin),
-            password_changed_at=float(getattr(user, "password_changed_at", 0.0) or 0.0),
-            connector_key_hash=bytes(getattr(user, "connector_key_hash", b"") or b""),
-            connector_key_at=float(getattr(user, "connector_key_at", 0.0) or 0.0),
-            email=getattr(user, "email", "") or "", email_key=key,
-            email_verified=getattr(user, "email_verified", None),
-            terms_accepted_at=float(getattr(user, "terms_accepted_at", 0.0) or 0.0) or None),
-            ["username"]))
 
 
 def _make_store():

@@ -31,7 +31,7 @@ def is_outage(e: BaseException) -> bool:
     return db.is_unavailable(e) or type(e).__module__.startswith("botocore")
 
 
-def _reason(e: BaseException) -> str:
+def reason(e: BaseException) -> str:
     return (str(getattr(e, "orig", None) or e).strip().splitlines() or [type(e).__name__])[0][:300]
 
 
@@ -47,7 +47,7 @@ def problems() -> List[str]:
         try:
             db.engine()
         except Exception as e:
-            return [f"The shared database (DATABASE_URL) cannot be reached: {_reason(e)}"]
+            return [f"The shared database (DATABASE_URL) cannot be reached: {reason(e)}"]
     if setup_required():
         out.append("APP_ADMIN_KEY is not set and there are no accounts: every request is "
                    "refused until it is set (REQUIRE_AUTH is on).")
@@ -59,7 +59,7 @@ def problems() -> List[str]:
                            "Clients' files will not be found, and nothing in it is cleaned "
                            "up. Check DATABASE_URL, S3_BUCKET and S3_PREFIX.")
         except Exception as e:
-            out.append(f"The file storage cannot be used: {_reason(e)}")
+            out.append(f"The file storage cannot be used: {reason(e)}")
         if os.path.exists(os.path.join(config.data_dir, "users.pkl")) and user_store.is_empty():
             out.append("DATA_DIR holds the accounts and data of a single server, and the "
                        "shared database is empty. Run: python -m app.migrate")
@@ -115,7 +115,7 @@ async def sign_in_state() -> dict:
         if state is not None:
             return state
     except Exception as e:
-        logger.warning("health: the shared database did not answer: %s", _reason(e))
+        logger.warning("health: the shared database did not answer: %s", reason(e))
     return {"setup_required": False, "auth_required": True, "database": "unreachable"}
 
 
@@ -148,7 +148,7 @@ def overview() -> dict:
             return fn()
         except Exception as e:
             logger.warning("admin status: %s unavailable", what, exc_info=True)
-            wrong.append(f"{what} could not be read: {_reason(e)}")
+            wrong.append(f"{what} could not be read: {reason(e)}")
             return default
 
     wrong += part("The setup", problems, [])

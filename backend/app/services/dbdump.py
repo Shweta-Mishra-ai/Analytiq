@@ -14,6 +14,7 @@ from __future__ import annotations
 import base64
 import itertools
 import json
+import logging
 import time
 from typing import Any, BinaryIO, Dict, Iterable, Iterator, List, Optional, Tuple
 
@@ -21,6 +22,8 @@ from sqlalchemy import BigInteger, delete, insert, select
 
 from app.config import config
 from app.services import db
+
+logger = logging.getLogger(__name__)
 
 FORMAT = 1
 
@@ -139,6 +142,14 @@ def _rows(src: BinaryIO) -> Iterator[Tuple[str, dict]]:
     raise NotADump("This export is cut short.")
 
 
+def _identity(name: str, values: dict) -> bool:
+    """The id of the installation the file was made from (see
+    blobs.belongs_here). The database it is read into is another one, and
+    takes an id of its own: if the first is still running after all, neither
+    cleans up the other's files."""
+    return name == "app_settings" and values.get("name") == "installation_id"
+
+
 def check(src: BinaryIO) -> Dict[str, int]:
     """Read a file through without storing anything: the rows it holds per
     table. Raises NotADump when it could not be restored in full."""
@@ -148,9 +159,9 @@ def check(src: BinaryIO) -> Dict[str, int]:
     return counts
 
 
-def read(src: BinaryIO, eng=None) -> Dict[str, int]:
-    """Put a file `write` made into an empty database: all of it or, on any
-    error, none. Returns the rows added per table."""
+def read(src: BinaryIO, eng=None, settings: Optional[Dict[str, bytes]] = None) -> Dict[str, int]:
+    """Put a file `write` made into an empty database, and `settings` with
+    it: all of it or, on any error, none. Returns the rows added per table."""
     counts: Dict[str, int] = {}
     with db.transaction(eng) as c:
         db.lock_key(c, "restore")
@@ -159,10 +170,14 @@ def read(src: BinaryIO, eng=None) -> Dict[str, int]:
                              "restored into an empty one.")
         # The server may have made keys of its own when it first started.
         c.execute(delete(db.app_settings))
-        for name, rows in itertools.groupby(_rows(src), key=lambda row: row[0]):
+        kept = (row for row in _rows(src) if not _identity(*row))
+        for name, rows in itertools.groupby(kept, key=lambda row: row[0]):
             while batch := [values for _name, values in itertools.islice(rows, 500)]:
                 c.execute(insert(db.metadata.tables[name]), batch)
                 counts[name] = counts.get(name, 0) + len(batch)
+        for name, value in (settings or {}).items():
+            c.execute(insert(db.app_settings).values(name=name, value=value))
+    logger.info("database restored: %s", counts)
     return counts
 
 

@@ -166,7 +166,8 @@ class SqlOrderBook(OrderBook):
     def _eng(self):
         return self._engine or self._db.engine()
 
-    _COLUMNS = ("user", "pack", "credits", "provider", "amount", "currency")
+    _COLUMNS = ("user", "pack", "credits", "provider", "amount", "currency", "created",
+                "status")
 
     @staticmethod
     def _order(row) -> dict:
@@ -176,14 +177,19 @@ class SqlOrderBook(OrderBook):
                  created=row.created, status=row.status)
         return o
 
+    @classmethod
+    def row_of(cls, key: str, order: dict) -> dict:
+        extra = {k: v for k, v in order.items() if k not in cls._COLUMNS}
+        return {"key": key, "username": order["user"], "pack": order["pack"],
+                "credits": int(order["credits"]), "provider": order["provider"],
+                "amount": int(order["amount"]), "currency": order["currency"],
+                "created": float(order["created"]), "status": order["status"],
+                "extra": json.dumps(extra)}
+
     def add(self, key: str, **fields):
         from sqlalchemy import insert
-        extra = {k: v for k, v in fields.items() if k not in self._COLUMNS}
-        self._db.atomic(lambda c: c.execute(insert(self._db.orders).values(
-            key=key, username=fields["user"], pack=fields["pack"],
-            credits=int(fields["credits"]), provider=fields["provider"],
-            amount=int(fields["amount"]), currency=fields["currency"],
-            created=time.time(), status="pending", extra=json.dumps(extra))), self._eng())
+        row = self.row_of(key, {**fields, "created": time.time(), "status": "pending"})
+        self._db.atomic(lambda c: c.execute(insert(self._db.orders).values(**row)), self._eng())
 
     def get(self, key: str) -> Optional[dict]:
         from sqlalchemy import select
@@ -784,6 +790,14 @@ class SqlUpiQueue(UpiQueue):
             d["decided"] = row.decided
         return d
 
+    @staticmethod
+    def row_of(item: dict) -> dict:
+        return {"id": item["id"], "username": item["user"], "pack": item["pack"],
+                "credits": int(item["credits"]), "amount": int(item["amount"]),
+                "utr": _ascii_digits(item["utr"]), "created": float(item["created"]),
+                "status": item["status"], "note": str(item.get("note") or "")[:200],
+                "decided": item.get("decided")}
+
     def submit(self, username: str, pack_id: str, utr: str) -> dict:
         from sqlalchemy import func, insert, select
         from sqlalchemy.exc import IntegrityError
@@ -804,10 +818,7 @@ class SqlUpiQueue(UpiQueue):
             if pending >= self.MAX_PENDING:
                 raise HTTPException(429, "You have payments waiting to be checked; please "
                                          "wait for them before sending another.")
-            c.execute(insert(t).values(
-                id=item["id"], username=username, pack=item["pack"], credits=item["credits"],
-                amount=item["amount"], utr=utr, created=item["created"], status="pending",
-                note=""))
+            c.execute(insert(t).values(**self.row_of(item)))
         try:
             self._db.atomic(run, self._eng())
         except IntegrityError:

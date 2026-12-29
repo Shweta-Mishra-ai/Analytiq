@@ -10,10 +10,13 @@ finds all of the old content or all of the new.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import uuid
 from contextlib import contextmanager
 from typing import Any, BinaryIO, Iterator
+
+logger = logging.getLogger(__name__)
 
 
 @contextmanager
@@ -39,11 +42,12 @@ def _sync_folder(folder: str) -> None:
     try:
         fd = os.open(folder, os.O_RDONLY)
     except OSError:                  # Windows cannot open a folder
+        logger.debug("%s cannot be opened to sync it", folder, exc_info=True)
         return
     try:
         os.fsync(fd)
     except OSError:                  # nor can some network mounts sync one
-        pass
+        logger.debug("%s cannot be synced", folder, exc_info=True)
     finally:
         os.close(fd)
 

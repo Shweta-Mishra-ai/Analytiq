@@ -147,7 +147,7 @@ class SqlInvoiceBook(InvoiceBook):
                 "taxable": row.taxable, "gst": row.gst, "gstin": row.gstin}
 
     @staticmethod
-    def _row(inv: dict) -> dict:
+    def row_of(inv: dict) -> dict:
         return {"number": inv["number"], "ref": inv["ref"], "username": inv["user"],
                 "email": inv["email"], "issued_at": inv["issued_at"],
                 "description": inv["description"][:500], "credits": int(inv["credits"]),
@@ -191,7 +191,7 @@ class SqlInvoiceBook(InvoiceBook):
             inv = _new_invoice(number_fy=fy, seq=seq, now=now, user=user, email=email,
                                description=description, credits=credits, amount=amount,
                                currency=currency, provider=provider, ref=ref)
-            c.execute(insert(t).values(**self._row(inv)))
+            c.execute(insert(t).values(**self.row_of(inv)))
             return inv, True
         try:
             return self._db.atomic(run, self._eng())

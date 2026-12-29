@@ -127,23 +127,33 @@ _POSTGRES = os.environ.get("TEST_POSTGRES_URL", "").strip()
 
 
 @pytest.fixture(params=["sqlite", "postgresql"] if _POSTGRES else ["sqlite"])
-def shared_url(request, tmp_path):
-    """The address of an empty database: a SQLite file, or a schema of its
-    own on the Postgres server TEST_POSTGRES_URL names."""
+def new_database(request, tmp_path):
+    """new_database(): the address of an empty database, a SQLite file or a
+    schema of its own on the Postgres server TEST_POSTGRES_URL names."""
     if request.param == "sqlite":
-        yield f"sqlite:///{tmp_path}/shared.db"
+        yield lambda: f"sqlite:///{tmp_path}/shared-{uuid.uuid4().hex[:6]}.db"
         return
     from sqlalchemy import create_engine, text
     from app.services import db
-    schema = "t_" + uuid.uuid4().hex[:12]
     admin = create_engine(db.normalize_url(_POSTGRES), isolation_level="AUTOCOMMIT")
+    schemas = []
+
+    def make() -> str:
+        schemas.append("t_" + uuid.uuid4().hex[:12])
+        with admin.connect() as c:
+            c.execute(text(f"CREATE SCHEMA {schemas[-1]}"))
+        return "{}{}options=-csearch_path%3D{}".format(
+            _POSTGRES, "&" if "?" in _POSTGRES else "?", schemas[-1])
+    yield make
     with admin.connect() as c:
-        c.execute(text(f"CREATE SCHEMA {schema}"))
-    yield "{}{}options=-csearch_path%3D{}".format(
-        _POSTGRES, "&" if "?" in _POSTGRES else "?", schema)
-    with admin.connect() as c:
-        c.execute(text(f"DROP SCHEMA {schema} CASCADE"))
+        for schema in schemas:
+            c.execute(text(f"DROP SCHEMA {schema} CASCADE"))
     admin.dispose()
+
+
+@pytest.fixture()
+def shared_url(new_database):
+    return new_database()
 
 
 @pytest.fixture()
@@ -158,21 +168,39 @@ def engines(shared_url):
 
 
 @pytest.fixture()
-def shared_mode(engines, shared_url, tmp_path, monkeypatch):
-    """This process as one of those servers, its files under tmp_path/disk.
-    (The stores that modules create when they are imported stay as they
-    were; a test that needs them shared makes its own.)"""
+def as_server(monkeypatch):
+    """as_server(url, disk): this process as a server on that database, its
+    files under the folder `disk`. Returns the engine. (The stores that
+    modules create when they are imported stay as they were; a test that
+    needs them shared makes its own.)"""
     from app.config import config
     from app.services import blobs, db
-    monkeypatch.setattr(config, "database_url", shared_url)
-    monkeypatch.setattr(config, "data_dir", str(tmp_path / "disk"))
-    monkeypatch.setattr(config, "s3_bucket", "")
     before = (db._engine, blobs._store)
-    db.set_engine(engines[0])
-    blobs.set_store(blobs.LocalBlobStore(str(tmp_path / "disk")))
-    yield engines[0]
+    made = []
+
+    def become(url: str, disk, eng=None):
+        monkeypatch.setattr(config, "database_url", url)
+        monkeypatch.setattr(config, "data_dir", str(disk))
+        monkeypatch.setattr(config, "s3_bucket", "")
+        blobs.set_store(blobs.LocalBlobStore(str(disk)))
+        if eng is None:
+            eng = db.make_engine(url)
+            db.create_schema(eng)
+            made.append(eng)
+        db.set_engine(eng)
+        return eng
+    yield become
+    for eng in made:
+        eng.dispose()
     db.set_engine(before[0])
     blobs.set_store(before[1])
+
+
+@pytest.fixture()
+def shared_mode(engines, shared_url, tmp_path, as_server):
+    """This process as one of the servers of `engines`, its files under
+    tmp_path/disk."""
+    return as_server(shared_url, tmp_path / "disk", engines[0])
 
 
 @pytest.fixture()

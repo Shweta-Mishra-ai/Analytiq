@@ -462,6 +462,11 @@ def _signing_key(eng) -> bytes:
     return key
 
 
+def forget_keys() -> None:
+    """Ask the database for the key again: a backup was put into it."""
+    _signing_keys.clear()
+
+
 def _mac_for(store_: BlobStore, key: str, eng) -> "hmac.HMAC":
     name = (getattr(store_, "prefix", "") + key).encode("utf-8")
     return hmac.new(_signing_key(eng), len(name).to_bytes(4, "big") + name, hashlib.sha256)
@@ -518,5 +523,6 @@ def stream(f: BinaryIO, chunk: int = 1 << 20) -> Iterator[bytes]:
 
 
 __all__ = ["BadSignature", "Blob", "BlobStore", "LocalBlobStore", "S3BlobStore", "Prefixed",
-           "belongs_here", "dump_signed", "folder", "installation_id", "load_signed",
+           "belongs_here", "dump_signed", "folder", "forget_keys", "installation_id",
+           "load_signed",
            "mark_storage", "set_store", "storage_owner", "store", "stream"]
