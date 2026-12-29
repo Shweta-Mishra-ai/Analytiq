@@ -22,6 +22,7 @@ from app.config import config
 from app.services import quota
 from app.services.auth import current_owner
 from app.services.dataset_store import store
+from app.services.load_control import limited
 from app.services.serialize import df_records
 
 logger = logging.getLogger(__name__)
@@ -39,7 +40,7 @@ class ChatRequest(BaseModel):
     history: List[ChatMessage] = Field(default_factory=list)
 
 
-@router.post("/{ds_id}")
+@router.post("/{ds_id}", dependencies=[Depends(limited("chat"))])
 def chat(ds_id: str, req: ChatRequest, owner: str = Depends(current_owner)):
     df = store.get_df(owner, ds_id)
     if df is None:

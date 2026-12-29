@@ -103,7 +103,8 @@ def get_artifact(artifact_id: str, owner: str = Depends(current_owner)):
     return _artifact_json(art)
 
 
-@router.get("/artifacts/{artifact_id}/download")
+@router.get("/artifacts/{artifact_id}/download",
+            dependencies=[Depends(limited("export"))])
 def download_artifact(artifact_id: str, owner: str = Depends(current_owner)):
     art = artifacts.get(owner, artifact_id)
     data = artifacts.read(owner, artifact_id)
@@ -127,7 +128,8 @@ class ShareRequest(BaseModel):
     note: str = ""
 
 
-@router.post("/artifacts/{artifact_id}/share")
+@router.post("/artifacts/{artifact_id}/share",
+             dependencies=[Depends(limited("share"))])
 def share_artifact(artifact_id: str, req: ShareRequest,
                    request: Request, owner: str = Depends(current_owner)):
     """A link that works without an account, for this report only."""
@@ -301,7 +303,7 @@ def list_schedules(owner: str = Depends(current_owner)):
             "cannot_email": schedules.cannot_email()}
 
 
-@router.post("/schedules")
+@router.post("/schedules", dependencies=[Depends(limited("share"))])
 def create_schedule(req: ScheduleRequest, owner: str = Depends(current_owner)):
     from app.services import report_jobs    # noqa: F401  names the kinds
     from app.services.jobs import settings

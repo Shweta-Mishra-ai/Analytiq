@@ -34,6 +34,7 @@ import threading
 import time
 import traceback
 import uuid
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from typing import Callable, Dict, List, Optional
@@ -233,12 +234,61 @@ def submit(owner: str, kind: str, dataset_id: str,
     quota.hold(owner, "reports")
     try:
         store.save(job)
-        _pool.submit(_run, job)
+        _in_line.add(job)
+        _pool.submit(_run_next)
     except BaseException:
         quota.settle(owner, "reports", done=False)
         raise
     logger.info("job %s queued (%s) for %s", job.job_id, kind, owner)
     return job
+
+
+class _Line:
+    """Whose report is built next.
+
+    First come, first served let one account put ten reports in front of
+    everybody. The next is for whoever has the fewest being built, and of
+    those the one who has gone longest without.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._waiting: List[Job] = []
+        self._building: Counter = Counter()
+        self._served: Dict[str, int] = {}
+        self._turn = 0
+
+    def add(self, job: Job) -> None:
+        with self._lock:
+            self._waiting.append(job)
+
+    def take(self) -> Job:
+        with self._lock:
+            job = min(self._waiting, key=lambda j: (
+                self._building[j.owner], self._served.get(j.owner, 0)))
+            self._waiting.remove(job)
+            self._building[job.owner] += 1
+            self._turn += 1
+            self._served[job.owner] = self._turn
+            return job
+
+    def done(self, job: Job) -> None:
+        with self._lock:
+            self._building[job.owner] -= 1
+            if not self._waiting and not +self._building:
+                self._building.clear()
+                self._served.clear()
+
+
+_in_line = _Line()
+
+
+def _run_next() -> None:
+    job = _in_line.take()
+    try:
+        _run(job)
+    finally:
+        _in_line.done(job)
 
 
 def _run(job: Job) -> None:

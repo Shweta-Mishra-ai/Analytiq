@@ -36,8 +36,8 @@ from pydantic import BaseModel, Field
 from app.config import config
 from app.services import plans
 from app.services.account_data import has_data
-from app.services.auth import RESERVED_USERNAMES, current_owner
-from app.services.load_control import admit
+from app.services.auth import RESERVED_USERNAMES, caller, current_owner
+from app.services.load_control import guessing, limited
 from app.services.tokens import issue_token
 from app.services.user_store import MIN_PASSWORD_LENGTH, user_store
 
@@ -77,7 +77,7 @@ def signup_status():
     }
 
 
-@router.post("/auth/signup", dependencies=[Depends(admit("signup"))])
+@router.post("/auth/signup", dependencies=[Depends(limited("signup"))])
 def signup(req: SignupRequest):
     """Create an account and return a token for it.
 
@@ -167,14 +167,17 @@ def account(request: Request, owner: str = Depends(current_owner)):
 
 
 @router.post("/account/password")
-def change_password(req: PasswordChangeRequest,
+def change_password(req: PasswordChangeRequest, request: Request,
                     owner: str = Depends(current_owner)):
     """Change your own password, proving you know the current one."""
     user = user_store.get(owner)
     if user is None:
         raise HTTPException(404, "No such account")
-    if not user_store.verify(owner, req.current_password):
-        raise HTTPException(403, "That is not your current password.")
+    with guessing(owner, caller(request)) as attempt:
+        if not user_store.verify(owner, req.current_password):
+            attempt.wrong()
+            raise HTTPException(403, "That is not your current password.")
+        attempt.right()
     if req.new_password == req.current_password:
         raise HTTPException(422, "The new password matches the old one.")
     try:
@@ -189,7 +192,7 @@ def change_password(req: PasswordChangeRequest,
 
 
 @router.post("/auth/password-reset",
-             dependencies=[Depends(admit("signup"))])
+             dependencies=[Depends(limited("signup"))])
 def request_password_reset(request: Request):
     """Start a password reset.
 

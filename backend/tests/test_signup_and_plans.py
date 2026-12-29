@@ -385,18 +385,23 @@ def _admit_request():
 def _free_slots(gate) -> int:
     """How many slots the gate can still hand out.
 
-    Read behaviourally rather than from a counter: the gate is a
-    BoundedSemaphore with no public size, and asserting on a private
+    Read behaviourally rather than from a counter: asserting on a private
     attribute would pass while the thing it stands for was broken.
     """
-    taken = []
+    from app.services.load_control import Busy
+
+    taken, wait = 0, gate.wait
+    gate.wait = 0
     try:
-        while gate._sem.acquire(blocking=False):
-            taken.append(True)
-        return len(taken)
+        while True:
+            gate.take("probe")
+            taken += 1
+    except Busy:
+        return taken
     finally:
-        for _ in taken:
-            gate._sem.release()
+        gate.wait = wait
+        for _ in range(taken):
+            gate.give_back("probe")
 
 
 def test_a_cancelled_request_still_returns_its_slot(monkeypatch):

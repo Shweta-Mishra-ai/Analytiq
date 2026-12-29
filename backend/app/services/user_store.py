@@ -578,6 +578,9 @@ class UserStore:
         with self._lock:
             user = self._users.get(username)
         if not user:
+            # Takes as long as a real one, or the clock says who has an
+            # account here.
+            _hash_password(password, b"nobody")
             return None
         candidate = _hash_password(password, user.salt)
         if not hmac.compare_digest(candidate, user.password_hash):

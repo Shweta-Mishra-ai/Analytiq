@@ -18,6 +18,7 @@ from app.rag import document, service
 from app.rag.vector_store import rag_store
 from app.services import filenames, quota, retention
 from app.services.auth import current_owner
+from app.services.load_control import limited
 from app.services.serialize import to_jsonable
 from app.services.upload_limits import receive
 
@@ -59,7 +60,7 @@ def _kb_or_404(owner: str, kb_id: str):
     return kb
 
 
-@router.post("/kb")
+@router.post("/kb", dependencies=[Depends(limited("upload"))])
 def create_kb(body: KbCreate, owner: str = Depends(current_owner)):
     existing = len(rag_store.list(owner))
     if existing >= config.rag_max_kbs_per_owner:
@@ -109,7 +110,7 @@ def _process_kb_upload(owner: str, kb, name: str, data: bytes) -> dict:
     return to_jsonable(result)
 
 
-@router.post("/kb/{kb_id}/files")
+@router.post("/kb/{kb_id}/files", dependencies=[Depends(limited("upload"))])
 async def upload_file(kb_id: str, file: UploadFile = File(...),
                        owner: str = Depends(current_owner)):
     from starlette.concurrency import run_in_threadpool
@@ -119,7 +120,7 @@ async def upload_file(kb_id: str, file: UploadFile = File(...),
     return await run_in_threadpool(_process_kb_upload, owner, kb, name, data)
 
 
-@router.post("/kb/{kb_id}/query")
+@router.post("/kb/{kb_id}/query", dependencies=[Depends(limited("chat"))])
 def query(kb_id: str, req: QueryRequest, owner: str = Depends(current_owner)):
     kb = _kb_or_404(owner, kb_id)
     with quota.tab(owner, "ai_requests") as bill:
@@ -145,12 +146,13 @@ def _write_report(owner: str, kb_id: str, req: ReportRequest) -> dict:
         return written
 
 
-@router.post("/kb/{kb_id}/report")
+@router.post("/kb/{kb_id}/report", dependencies=[Depends(limited("report"))])
 def report(kb_id: str, req: ReportRequest, owner: str = Depends(current_owner)):
     return to_jsonable(_write_report(owner, kb_id, req))
 
 
-@router.post("/kb/{kb_id}/report/pdf")
+@router.post("/kb/{kb_id}/report/pdf",
+             dependencies=[Depends(limited("report"))])
 def report_as_pdf(kb_id: str, req: ReportPdfRequest,
                   owner: str = Depends(current_owner)):
     kb = _kb_or_404(owner, kb_id)

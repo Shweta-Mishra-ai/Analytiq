@@ -155,6 +155,16 @@ def check_admin_key(candidate: str) -> bool:
                                              key.encode("utf-8"))
 
 
+def caller(request: Request) -> str:
+    """The address a request came from, as the nearest proxy saw it.
+
+    The last entry of X-Forwarded-For is the one our own platform added.
+    What comes before it is whatever the caller chose to write.
+    """
+    said = request.headers.get("x-forwarded-for", "").split(",")[-1].strip()
+    return said[:64] or (request.client.host if request.client else "")
+
+
 def current_owner(request: Request) -> str:
     """FastAPI dependency: the authenticated client's username, used to
     scope every dataset/RAG lookup. Falls back to LOCAL_OWNER only because

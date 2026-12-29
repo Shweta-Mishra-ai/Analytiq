@@ -11,11 +11,13 @@ from fastapi import APIRouter, Depends, HTTPException
 
 from app.services.auth import current_owner
 from app.services.dataset_store import store
+from app.services.load_control import limited
 from app.services.serialize import to_jsonable
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/api/analytics", tags=["analytics"])
+router = APIRouter(prefix="/api/analytics", tags=["analytics"],
+                   dependencies=[Depends(limited("analyse"))])
 
 
 def _df_or_404(owner: str, ds_id: str):

@@ -10,18 +10,20 @@ import os
 import time
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from app.config import config
 from app.api import (accounts, admin, advanced_analytics, analytics,
                      billing, charts, chat, datasets, deliver, ml, reports)
-from app.services.auth import AuthMiddleware
+from app.services.auth import AuthMiddleware, caller
 from app.services import request_context
 from app.services.cleanup import cleanup_loop
+from app.services.fair_share import FairShareMiddleware
+from app.services.load_control import guessing
 from app.services.page import serve_page
 from app.services.quota import QuotaExceeded
 from app.services.user_store import user_store
@@ -148,6 +150,7 @@ if origins:
         expose_headers=["Content-Disposition", "X-Skipped-Sections",
                         "X-Request-ID", "Retry-After"],
     )
+app.add_middleware(FairShareMiddleware)
 app.add_middleware(AuthMiddleware)
 
 # Outermost, so it wraps auth too: a 401 is a request worth
@@ -157,21 +160,24 @@ request_context.install(app)
 
 
 class LoginRequest(BaseModel):
-    username: str
-    password: str
+    username: str = Field(max_length=256)
+    password: str = Field(max_length=1024)
 
 
 @app.post("/api/auth/login")
-async def login(req: LoginRequest):
+def login(req: LoginRequest, request: Request):
     """Exchange a client's username/password for their scoped bearer
     token. In single-user open mode (no admin key set, no accounts
     created yet) auth is bypassed entirely and this endpoint is unused
     by the frontend."""
     from fastapi import HTTPException
     from app.services.tokens import issue_token
-    user = user_store.verify(req.username, req.password)
-    if not user:
-        raise HTTPException(401, "Wrong username or password")
+    with guessing(req.username, caller(request)) as attempt:
+        user = user_store.verify(req.username, req.password)
+        if not user:
+            attempt.wrong()
+            raise HTTPException(401, "Wrong username or password")
+        attempt.right()
     return {"token": issue_token(user.username), "username": user.username,
             "is_admin": user.is_admin}
 
@@ -213,7 +219,9 @@ async def health():
         "gemini_configured": bool(config.gemini_api_key),
         # What will actually happen to a narrative request, so a client
         # running in privacy mode can confirm it from outside the app.
-        "llm": _llm_status(),
+        # Without its address, which is somebody's internal network and
+        # is nobody's business who has not signed in.
+        "llm": {k: v for k, v in _llm_status().items() if k != "local_url"},
     }
 
 

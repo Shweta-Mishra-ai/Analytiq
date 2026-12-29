@@ -17,12 +17,14 @@ from pydantic import BaseModel, Field
 from app.engines import chart_engine
 from app.services.auth import current_owner
 from app.services.dataset_store import store
+from app.services.load_control import limited
 from app.services.filters import apply_filters, field_catalog
 from app.services.serialize import to_jsonable
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/api/charts", tags=["charts"])
+router = APIRouter(prefix="/api/charts", tags=["charts"],
+                   dependencies=[Depends(limited("chart"))])
 
 
 class FilterSpec(BaseModel):

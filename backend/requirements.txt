@@ -1,4 +1,6 @@
-fastapi>=0.110.0
+# 0.121 lets a place in the queue be given back before the answer is
+# sent, instead of once a slow connection has finished reading it.
+fastapi>=0.121.0
 uvicorn[standard]>=0.29.0
 python-multipart>=0.0.9
 pandas>=2.0.0

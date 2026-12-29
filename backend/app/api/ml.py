@@ -16,9 +16,10 @@ from app.services.serialize import to_jsonable
 
 logger = logging.getLogger(__name__)
 
-from app.services.load_control import admit
+from app.services.load_control import admit, limited
 
-router = APIRouter(prefix="/api/ml", tags=["ml"])
+router = APIRouter(prefix="/api/ml", tags=["ml"],
+                   dependencies=[Depends(limited("analyse"))])
 
 
 class TrainRequest(BaseModel):
@@ -78,7 +79,7 @@ def targets(ds_id: str, owner: str = Depends(current_owner)):
 
 
 @router.post("/{ds_id}/train",
-             dependencies=[Depends(admit("train", "models"))])
+             dependencies=[Depends(admit("train", "models"), scope="function")])
 def train(ds_id: str, req: TrainRequest, owner: str = Depends(current_owner)):
     df = _df_or_404(owner, ds_id)
     if req.target not in df.columns:

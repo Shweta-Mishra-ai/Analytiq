@@ -158,6 +158,7 @@ def extract_table_from_video(
     # which asks the router and reports the real gap. Checking one
     # vendor's key up front would refuse a machine that has a perfectly
     # good local vision model.
+    from app.services.load_control import heavy
     from app.services.video_frames import (FrameExtractionError,
                                            extract_table_frames_with_budget)
 
@@ -167,7 +168,10 @@ def extract_table_from_video(
 
     try:
         try:
-            frames, unseen_views = extract_table_frames_with_budget(path)
+            # Taking a video apart is our own CPU. Reading the stills is
+            # somebody else's, and needs no place here.
+            with heavy:
+                frames, unseen_views = extract_table_frames_with_budget(path)
         except FrameExtractionError as e:
             raise ExtractionError(str(e))
     finally:

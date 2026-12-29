@@ -679,6 +679,7 @@ def test_a_restart_does_not_cost_a_customer_their_week(quickly, quick,
     amy = quickly(plan="solo")
     scheduled(amy, amy.dataset())
     monkeypatch.setattr(jobs._pool, "submit", lambda *a: None)
+    monkeypatch.setattr(jobs, "_in_line", jobs._Line())
     assert schedules.run_due() == 1
     quota.usage_store._held.clear()             # memory does not survive
 

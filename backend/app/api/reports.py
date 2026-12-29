@@ -25,7 +25,7 @@ from app.services.metrics import metrics
 from app.services.serialize import to_jsonable
 
 logger = logging.getLogger(__name__)
-from app.services.load_control import admit
+from app.services.load_control import admit, limited
 
 router = APIRouter(prefix="/api/reports", tags=["reports"])
 
@@ -82,7 +82,7 @@ def _filename_of(owner: str, ds_id: str) -> str:
     return getattr(meta, "filename", "") or "dataset.csv"
 
 
-@router.get("/{ds_id}/csv")
+@router.get("/{ds_id}/csv", dependencies=[Depends(limited("export"))])
 def export_csv(ds_id: str, owner: str = Depends(current_owner)):
     df = _df_or_404(owner, ds_id)
     # Every export here is aimed at Excel — this one even carries a BOM
@@ -102,7 +102,7 @@ def export_csv(ds_id: str, owner: str = Depends(current_owner)):
             "cleaned", ext="csv", dated=False))})
 
 
-@router.get("/{ds_id}/excel")
+@router.get("/{ds_id}/excel", dependencies=[Depends(limited("export"))])
 def export_excel(ds_id: str, owner: str = Depends(current_owner)):
     df = _df_or_404(owner, ds_id)
     df, neutralised = safe_for_export(df)
@@ -141,7 +141,7 @@ def _count_skipped(skipped: list) -> None:
 
 
 @router.post("/{ds_id}/pdf",
-             dependencies=[Depends(admit("report", "reports"))])
+             dependencies=[Depends(admit("report", "reports"), scope="function")])
 def generate_pdf(ds_id: str, req: PdfRequest, owner: str = Depends(current_owner)):
     # "Reports are slow" is unanswerable without a number, and the answer
     # is rarely build_pdf itself — it is usually one engine upstream of it.
@@ -482,7 +482,7 @@ def health_summary(ds_id: str, owner: str = Depends(current_owner)):
 
 
 @router.post("/{ds_id}/health-pdf",
-             dependencies=[Depends(admit("report", "reports"))])
+             dependencies=[Depends(admit("report", "reports"), scope="function")])
 def generate_health_pdf(ds_id: str, req: HealthPdfRequest,
                          owner: str = Depends(current_owner)):
     """Client-facing Data Health & Business Insights report (PDF)."""

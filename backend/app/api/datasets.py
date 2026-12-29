@@ -26,7 +26,7 @@ from app.services import quota, retention
 from app.services.auth import current_owner
 from app.services.dataset_store import store
 from app.services.integrity import bytes_digest
-from app.services.load_control import Turns, admit
+from app.services.load_control import Busy, Turns, admit, limited, one_at_a_time
 from app.services.serialize import df_records, to_jsonable
 from app.services.upload_limits import MB, receive
 
@@ -107,7 +107,7 @@ def _process_upload(owner: str, filename: str, data: bytes, sheet: str) -> dict:
 
 
 @router.post("/upload",
-             dependencies=[Depends(admit("upload"))])
+             dependencies=[Depends(admit("upload"), scope="function")])
 async def upload_dataset(file: UploadFile = File(...), sheet: str = Query("0"),
                           owner: str = Depends(current_owner)):
     data = await receive(file, owner)
@@ -134,7 +134,7 @@ def _process_extract(owner: str, filename: str, data: bytes,
                 tables.extract_table_from_video(filename, data, ext, bill)
                 if source == "video" else
                 tables.extract_table_from_image(filename, data, bill))
-        except tables.NothingCanReadIt as e:
+        except (tables.NothingCanReadIt, Busy) as e:
             raise HTTPException(503, str(e))
         except tables.ExtractionError as e:
             raise HTTPException(422, str(e))
@@ -155,7 +155,7 @@ _VIDEO_EXTS = {".mp4", ".mov", ".webm", ".avi", ".mkv"}
 
 
 @router.post("/extract-from-image",
-             dependencies=[Depends(admit("upload"))])
+             dependencies=[Depends(limited("upload"))])
 async def extract_from_image(file: UploadFile = File(...),
                               owner: str = Depends(current_owner)):
     """Photo/screenshot of a table → real dataset (full pipeline works)."""
@@ -165,7 +165,7 @@ async def extract_from_image(file: UploadFile = File(...),
 
 
 @router.post("/extract-from-video",
-             dependencies=[Depends(admit("upload"))])
+             dependencies=[Depends(limited("upload"))])
 async def extract_from_video(file: UploadFile = File(...),
                               owner: str = Depends(current_owner)):
     """Video showing a table/spreadsheet/dashboard → real dataset.
@@ -278,7 +278,7 @@ def readiness(ds_id: str, owner: str = Depends(current_owner)):
     return cached
 
 
-@router.post("/{ds_id}/clean")
+@router.post("/{ds_id}/clean", dependencies=[Depends(limited("clean"))])
 def clean(ds_id: str, aggressive: bool = False,
           owner: str = Depends(current_owner)):
     """Clean the dataset.
@@ -343,7 +343,7 @@ class DateOrder(BaseModel):
     order: Literal["day", "month"]
 
 
-@router.post("/{ds_id}/dates")
+@router.post("/{ds_id}/dates", dependencies=[Depends(limited("clean"))])
 def date_order(ds_id: str, body: DateOrder,
                owner: str = Depends(current_owner)):
     """04/05 is the 4th of May or April 5th, and a file whose dates all
@@ -391,6 +391,14 @@ class WarehouseQuery(BaseModel):
     name: str = ""
 
 
+def one_query(owner: str = Depends(current_owner),
+              _=Depends(limited("database"))):
+    """A database may take minutes to answer, or never do it."""
+    with one_at_a_time(owner, "Your last question to a database is still "
+                              "being answered. Try again when it is done."):
+        yield
+
+
 @router.get("/warehouse/backends")
 def warehouse_backends():
     """Which databases this deployment can actually reach.
@@ -404,7 +412,7 @@ def warehouse_backends():
             "backends": warehouse.backends()}
 
 
-@router.post("/warehouse/test")
+@router.post("/warehouse/test", dependencies=[Depends(one_query, scope="function")])
 def warehouse_test(body: WarehouseConnection,
                    owner: str = Depends(current_owner)):
     """Connect and disconnect, reporting what happened in terms the
@@ -419,7 +427,7 @@ def warehouse_test(body: WarehouseConnection,
     return warehouse.test_connection(body.url)
 
 
-@router.post("/warehouse/tables")
+@router.post("/warehouse/tables", dependencies=[Depends(one_query, scope="function")])
 def warehouse_tables(body: WarehouseConnection,
                      owner: str = Depends(current_owner)):
     from app.services import warehouse
@@ -432,7 +440,7 @@ def warehouse_tables(body: WarehouseConnection,
                         "qualified": t.qualified} for t in tables]}
 
 
-@router.post("/warehouse/preview")
+@router.post("/warehouse/preview", dependencies=[Depends(one_query, scope="function")])
 def warehouse_preview(body: WarehouseQuery,
                       owner: str = Depends(current_owner)):
     """Run the query but keep nothing — so a user can check they wrote
@@ -451,7 +459,7 @@ def warehouse_preview(body: WarehouseQuery,
             "warnings": result.warnings}
 
 
-@router.post("/warehouse/import")
+@router.post("/warehouse/import", dependencies=[Depends(one_query, scope="function")])
 def warehouse_import(body: WarehouseQuery, owner: str = Depends(current_owner)):
     """Pull the result of a query in as a dataset.
 
