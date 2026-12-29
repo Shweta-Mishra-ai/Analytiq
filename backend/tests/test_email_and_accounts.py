@@ -118,6 +118,33 @@ def test_password_reset_by_email_works_once(client, mail):
     assert user_store.get("forgetful").email_verified
 
 
+def test_a_reset_link_does_not_open_a_new_account_of_the_same_name(client, mail):
+    outbox, names = mail
+    _signup(client, names, "leaver", "leaver@example.com")
+    outbox.clear()
+    client.post("/api/auth/forgot-password", json={"login": "leaver"})
+    tok = _link_token(outbox[0], "reset-password")
+    admin = {"Authorization": "Bearer email-admin-key"}
+    assert client.delete("/api/admin/users/leaver", headers=admin).status_code == 200
+    gone = client.post("/api/auth/reset-password", json={"token": tok, "password": "a-new-pw-222"})
+    assert gone.status_code == 400
+    _signup(client, names, "leaver", "newcomer@example.com")
+    taken = client.post("/api/auth/reset-password", json={"token": tok, "password": "a-new-pw-222"})
+    assert taken.status_code == 400, "the earlier owner's link set the new owner's password"
+    assert user_store.verify("leaver", PASSWORD)
+
+
+def test_a_reset_link_dies_when_the_address_it_was_sent_to_is_changed(client, mail):
+    outbox, names = mail
+    _signup(client, names, "mover", "old.address@example.com")
+    outbox.clear()
+    client.post("/api/auth/forgot-password", json={"login": "mover"})
+    tok = _link_token(outbox[0], "reset-password")
+    user_store.set_email("mover", "new.address@example.com", True)
+    r = client.post("/api/auth/reset-password", json={"token": tok, "password": "a-new-pw-222"})
+    assert r.status_code == 400
+
+
 def test_forgot_password_does_not_reveal_who_has_an_account(client, mail):
     outbox, names = mail
     _signup(client, names, "known_user", "known@example.com")

@@ -94,6 +94,14 @@ class DatasetMeta:
     # What each column is, as the user confirmed it ({} until they do).
     column_roles: dict = field(default_factory=dict)
 
+    def __setstate__(self, state: dict) -> None:
+        """Saved by an earlier release, it lacks the fields added since:
+        without them the first cleaning step on such a dataset failed."""
+        self.__init__(**{**{"dataset_id": "", "filename": "", "size_mb": 0.0,
+                            "uploaded_at": 0.0, "rows": 0, "cols": 0},
+                         **{k: v for k, v in state.items()
+                            if k in self.__dataclass_fields__}})
+
 
 # ── what each request has read ───────────────────────────
 #

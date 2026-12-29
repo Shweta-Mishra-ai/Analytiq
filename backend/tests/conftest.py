@@ -5,12 +5,22 @@ Forces single-user open dev mode (no admin key / password) so these tests
 don't depend on whichever machine or .env they happen to run on — see
 multi_tenant_test.py for the auth-enforced path, which manages its own
 env vars per-test.
+
+The suite runs as a single server keeps its data, in files. Two settings
+widen it:
+  TEST_POSTGRES_URL=postgresql://...   the tests of several servers on one
+                                       database run on Postgres as well as
+                                       on SQLite (CI does this)
+  DATABASE_URL=...                     the whole suite runs against a shared
+                                       database, one of its own: it is
+                                       emptied between tests
 """
 from __future__ import annotations
 
 import io
 import os
 import sys
+import uuid
 
 import numpy as np
 import pandas as pd
@@ -92,12 +102,95 @@ def _fresh_billing_state(tmp_path_factory):
     that used its free credits in one test (or an earlier run the same day)
     had none left in the next, and a test about something else failed with
     "This needs 2 credits"."""
-    from app.services import billing
+    from app.services import billing, db
     from app.services.credits import credit_store
     from app.services.invoices import invoice_book
+    if db.enabled():
+        with db.transaction() as c:
+            for t in (db.credit_accounts, db.credit_refs, db.credit_ledger, db.credit_networks,
+                      db.orders, db.upi_requests, db.invoices, db.invoice_counters,
+                      db.throttle_events, db.rate_windows):
+                c.execute(t.delete())
+        yield
+        return
     root = str(tmp_path_factory.mktemp("billing"))
     for store in (credit_store, billing.order_book, billing.upi_queue, invoice_book):
         store.open(root)
     yield
     for store in (credit_store, billing.order_book, billing.upi_queue, invoice_book):
         store.open(root)
+
+
+# ── several servers on one database ──────────────────────
+
+_POSTGRES = os.environ.get("TEST_POSTGRES_URL", "").strip()
+
+
+@pytest.fixture(params=["sqlite", "postgresql"] if _POSTGRES else ["sqlite"])
+def shared_url(request, tmp_path):
+    """The address of an empty database: a SQLite file, or a schema of its
+    own on the Postgres server TEST_POSTGRES_URL names."""
+    if request.param == "sqlite":
+        yield f"sqlite:///{tmp_path}/shared.db"
+        return
+    from sqlalchemy import create_engine, text
+    from app.services import db
+    schema = "t_" + uuid.uuid4().hex[:12]
+    admin = create_engine(db.normalize_url(_POSTGRES), isolation_level="AUTOCOMMIT")
+    with admin.connect() as c:
+        c.execute(text(f"CREATE SCHEMA {schema}"))
+    yield "{}{}options=-csearch_path%3D{}".format(
+        _POSTGRES, "&" if "?" in _POSTGRES else "?", schema)
+    with admin.connect() as c:
+        c.execute(text(f"DROP SCHEMA {schema} CASCADE"))
+    admin.dispose()
+
+
+@pytest.fixture()
+def engines(shared_url):
+    """Two connection pools on that database, as two servers have."""
+    from app.services import db
+    pair = [db.make_engine(shared_url) for _ in range(2)]
+    db.create_schema(pair[0])
+    yield pair
+    for eng in pair:
+        eng.dispose()
+
+
+@pytest.fixture()
+def shared_mode(engines, shared_url, tmp_path, monkeypatch):
+    """This process as one of those servers, its files under tmp_path/disk.
+    (The stores that modules create when they are imported stay as they
+    were; a test that needs them shared makes its own.)"""
+    from app.config import config
+    from app.services import blobs, db
+    monkeypatch.setattr(config, "database_url", shared_url)
+    monkeypatch.setattr(config, "data_dir", str(tmp_path / "disk"))
+    monkeypatch.setattr(config, "s3_bucket", "")
+    before = (db._engine, blobs._store)
+    db.set_engine(engines[0])
+    blobs.set_store(blobs.LocalBlobStore(str(tmp_path / "disk")))
+    yield engines[0]
+    db.set_engine(before[0])
+    blobs.set_store(before[1])
+
+
+@pytest.fixture()
+def together():
+    """together(job, job, ...): start them at the same moment on threads of
+    their own. Returns what each returned, or the exception it raised."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    def run(*jobs):
+        ready = threading.Barrier(len(jobs))
+
+        def one(job):
+            ready.wait()
+            try:
+                return job()
+            except Exception as e:
+                return e
+        with ThreadPoolExecutor(len(jobs)) as pool:
+            return [f.result() for f in [pool.submit(one, job) for job in jobs]]
+    return run

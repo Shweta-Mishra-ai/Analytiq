@@ -249,10 +249,12 @@ class CreditStore:
             return _balance_view(unlimited, allowance, a["free_used"], a["paid"],
                                  self._net_left(a), bool(a.get("unlimited")))
 
-    def history(self, username: str, limit: int = _HISTORY) -> list[dict]:
-        """The account's latest entries, newest first (at most _HISTORY)."""
+    def history(self, username: str, limit: int = _HISTORY, since: float = 0.0) -> list[dict]:
+        """The account's latest entries from `since` on, newest first (at
+        most _HISTORY)."""
         with self._lock:
-            return [dict(e) for e in self._recent.get(username, ())][::-1][:limit]
+            return [dict(e) for e in self._recent.get(username, ())
+                    if e.get("t", 0) >= since][::-1][:limit]
 
     # ── changing ────────────────────────────────────────
     def spend(self, username: str, action: str, is_admin: bool = False) -> dict:
@@ -436,11 +438,11 @@ class SqlCreditStore(CreditStore):
         return _balance_view(unlimited, allowance, free_used, row["paid"], net_left,
                              bool(row["unlimited"]))
 
-    def history(self, username: str, limit: int = 50) -> list[dict]:
+    def history(self, username: str, limit: int = 50, since: float = 0.0) -> list[dict]:
         from sqlalchemy import select
         t = self._db.credit_ledger
         with self._db.transaction(self._eng()) as c:
-            rows = c.execute(select(t).where(t.c.username == username)
+            rows = c.execute(select(t).where(t.c.username == username).where(t.c.t >= since)
                              .order_by(t.c.id.desc()).limit(limit)).all()
         return [{"t": r.t, "user": r.username, "change": r.change, "kind": r.kind,
                  "note": r.note, "ref": r.ref} for r in rows]

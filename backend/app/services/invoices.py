@@ -101,9 +101,11 @@ class InvoiceBook:
             self._save()
             return dict(inv), True
 
-    def for_user(self, user: str) -> list[dict]:
+    def for_user(self, user: str, since: float = 0.0) -> list[dict]:
+        """The account's invoices from `since` on, newest first."""
         with self._lock:
-            return [dict(i) for i in self._data["invoices"] if i["user"] == user][::-1]
+            return [dict(i) for i in self._data["invoices"]
+                    if i["user"] == user and i["issued_at"] >= since][::-1]
 
     def get(self, number: str) -> Optional[dict]:
         with self._lock:
@@ -201,11 +203,12 @@ class SqlInvoiceBook(InvoiceBook):
                 return found, False
             raise
 
-    def for_user(self, user: str) -> list[dict]:
+    def for_user(self, user: str, since: float = 0.0) -> list[dict]:
         from sqlalchemy import select
         t = self._db.invoices
         with self._db.transaction(self._eng()) as c:
             rows = c.execute(select(t).where(t.c.username == user)
+                             .where(t.c.issued_at >= since)
                              .order_by(t.c.issued_at.desc())).all()
         return [self._inv(r) for r in rows]
 

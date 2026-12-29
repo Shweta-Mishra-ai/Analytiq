@@ -392,14 +392,25 @@ def forgot_password(req: ForgotRequest, request: Request):
     login = req.login.strip()
     user = user_store.find_by_email(login) if "@" in login else user_store.get(login)
     if user is not None and user.email and signup_limiter.allow("forgot-user:" + user.username):
-        tok = issue_purpose_token("reset", user.username, 3600,
-                                  pc=user_store.password_changed_at(user.username))
+        tok = issue_purpose_token("reset", user.username, 3600, **_reset_claims(user.username))
         try:
             emails.send_password_reset(user.email, user.username,
                                        f"{_public_base(request)}/reset-password?token={tok}")
         except HTTPException:
             logger.warning("password reset email for %s not sent", user.username)
     return {"message": _FORGOT_REPLY}
+
+
+def _reset_claims(username: str) -> dict:
+    """What a reset link is good for: this account, with its password and
+    email address as they are now. Once used, or once any of them changes,
+    the link stops working; nor does it open a new account that somebody
+    opens under a deleted one's name."""
+    user = user_store.get(username)
+    if user is None:
+        return {}
+    return {"pc": user_store.password_changed_at(username), "c": user.created_at,
+            "e": user.email}
 
 
 class ResetRequest(BaseModel):
@@ -412,10 +423,8 @@ def reset_password(req: ResetRequest):
     from fastapi import HTTPException
     from app.services.tokens import issue_token, verify_purpose_token
     claims = verify_purpose_token(req.token, "reset")
-    # Bound to the password it replaces: once used (or the password changed
-    # any other way) the link stops working.
-    if (claims is None or not user_store.exists(claims["u"])
-            or claims.get("pc") != user_store.password_changed_at(claims["u"])):
+    current = _reset_claims(claims["u"]) if claims else {}
+    if not current or any(claims.get(k) != v for k, v in current.items()):
         raise HTTPException(400, "This link is invalid, expired or already used. Ask "
                                  "for a new one.")
     try:

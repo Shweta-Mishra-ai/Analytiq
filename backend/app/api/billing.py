@@ -46,19 +46,29 @@ def _admin(request: Request) -> bool:
     return bool(getattr(request.state, "is_admin", False))
 
 
+def _opened(owner: str) -> float:
+    """When this account was opened. Invoices and the credit history are kept
+    when an account is deleted; older ones under this name are that client's,
+    not this one's, and carry their email address."""
+    from app.services.user_store import user_store
+    account = user_store.get(owner)
+    return account.created_at if account is not None else 0.0
+
+
 @router.get("")
 def overview(request: Request, owner: str = Depends(current_owner)):
     """Balance and recent activity. Also credits any payment of this
     account's that was completed but never confirmed."""
     caught_up = billing.reconcile(owner)
     from app.services.invoices import invoice_book
+    opened = _opened(owner)
     return {"balance": credit_store.balance(owner, _admin(request)),
-            "history": credit_store.history(owner, 30),
+            "history": credit_store.history(owner, 30, since=opened),
             "invoices": [{"number": i["number"], "issued_at": i["issued_at"],
                           "amount": i["amount"], "currency": i["currency"],
                           "credits": i["credits"], "tax_invoice": i["tax_invoice"]}
-                         for i in invoice_book.for_user(owner)],
-            "upi_requests": billing.upi_queue.for_user(owner),
+                         for i in invoice_book.for_user(owner, since=opened)],
+            "upi_requests": billing.upi_queue.for_user(owner, since=opened),
             "recovered": caught_up, **_public_plans()}
 
 
@@ -68,7 +78,8 @@ def invoice_pdf(number: str, request: Request, owner: str = Depends(current_owne
     from fastapi.responses import Response
     from app.services.invoices import invoice_book, render_pdf
     inv = invoice_book.get(number)
-    if inv is None or (inv["user"] != owner and not _admin(request)):
+    mine = inv is not None and inv["user"] == owner and inv["issued_at"] >= _opened(owner)
+    if inv is None or not (mine or _admin(request)):
         raise HTTPException(404, "No such invoice.")
     return Response(render_pdf(inv), media_type="application/pdf",
                     headers={"Content-Disposition": f'attachment; filename="{number}.pdf"'})
@@ -194,6 +205,7 @@ class UpiDecision(BaseModel):
     note: str = ""
 
 
+# Before "/upi-payments/{item_id}", which would take "statement" as an id.
 @admin_router.post("/upi-payments/statement")
 async def match_upi_statement(file: UploadFile = File(...)):
     """Approve the UPI payments found in a bank or UPI-app statement
@@ -218,9 +230,6 @@ async def match_upi_statement(file: UploadFile = File(...)):
     logger.info("UPI statement matched: %d approved, %d wrong amount",
                 len(out["approved"]), len(out["wrong_amount"]))
     return out
-
-
-# Before "/upi-payments/{item_id}", which would take "statement" as an id.
 
 
 @admin_router.post("/upi-payments/{item_id}")

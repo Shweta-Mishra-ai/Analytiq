@@ -68,6 +68,25 @@ def test_analysis_results_leave_memory_with_their_frame(tmp_path):
     assert s.cache_get("u", a, "stats") == {"big": "result"}   # still on disk
 
 
+def test_a_dataset_saved_by_an_earlier_release_can_be_cleaned(tmp_path):
+    """Its record lacks the fields added since."""
+    import pickle
+    s = _store(tmp_path, budget_mb=100)
+    ds = s.create("u", _frame(rows=50), "a.csv", 1).dataset_id
+    path = s._path("u", ds, "meta.pkl")
+    with open(path, "rb") as f:
+        meta = pickle.load(f)
+    del meta.__dict__["column_roles"]
+    with open(path, "wb") as f:
+        pickle.dump(meta, f)
+    s = _store(tmp_path, budget_mb=100)                # after the update and restart
+    assert s.get_meta("u", ds).column_roles == {}
+    s.update_active("u", ds, s.get_df("u", ds).head(40))
+    assert s.get_meta("u", ds).rows == 40
+    s.set_column_roles("u", ds, {"c": {"role": "category", "direction": 0}})
+    assert s.get_meta("u", ds).filename == "a.csv"
+
+
 def test_stale_cache_files_are_deleted_on_a_new_revision(tmp_path):
     s = _store(tmp_path, budget_mb=100)
     ds = s.create("u", _frame(), "a.csv", 1).dataset_id

@@ -36,6 +36,7 @@ import os
 import secrets
 import threading
 import time
+import unicodedata
 from typing import Optional
 
 import httpx
@@ -592,6 +593,13 @@ def catch_up() -> dict:
 
 # ── direct UPI transfers, approved by hand ──────────────────────────────
 
+def _ascii_digits(text: str) -> str:
+    """Digits of any script as 0-9. A reference typed on a Hindi keyboard
+    (४१२…) is the same payment as one typed in 0-9: taken as two, it could be
+    reported twice and never matched the bank statement."""
+    return "".join(str(unicodedata.decimal(c)) if c.isdecimal() else c for c in text)
+
+
 class UpiQueue:
     """Payments made straight to the business's UPI ID. The app cannot see
     the bank account, so the buyer gives the transaction reference (UTR)
@@ -621,8 +629,8 @@ class UpiQueue:
     def _checked(pack_id: str, utr: str) -> tuple[str, dict]:
         if not config.upi_id:
             raise HTTPException(400, "UPI transfers are not switched on.")
-        utr = "".join(utr.split())
-        if not (utr.isdigit() and len(utr) == 12):
+        utr = _ascii_digits("".join(utr.split()))
+        if not (utr.isascii() and utr.isdigit() and len(utr) == 12):
             raise HTTPException(422, "The UPI reference (UTR) is the 12-digit number in "
                                      "your UPI app's payment details.")
         return utr, pack(pack_id)
@@ -684,8 +692,7 @@ class UpiQueue:
         found: dict[str, set] = {}
         for row in rows:
             cells = [str(c) for c in row if c is not None and str(c).strip() not in ("", "nan")]
-            text = " ".join(cells)
-            utrs = set(re.findall(r"(?<!\d)\d{12}(?!\d)", text))
+            utrs = set(re.findall(r"(?<!\d)\d{12}(?!\d)", _ascii_digits(" ".join(cells))))
             if not utrs:
                 continue
             nums = decorated_numbers(pd.Series(cells)).dropna()
@@ -709,9 +716,11 @@ class UpiQueue:
         return {"approved": approved, "wrong_amount": wrong_amount, "problems": problems,
                 "still_pending": self.pending()}
 
-    def for_user(self, username: str) -> list:
+    def for_user(self, username: str, since: float = 0.0) -> list:
+        """The account's latest reports from `since` on, newest first."""
         with self._lock:
-            return [dict(i) for i in self._items if i["user"] == username][-10:][::-1]
+            return [dict(i) for i in self._items
+                    if i["user"] == username and i["created"] >= since][-10:][::-1]
 
     def pending(self) -> list:
         with self._lock:
@@ -807,11 +816,12 @@ class SqlUpiQueue(UpiQueue):
         self._submitted(username, item)
         return dict(item)
 
-    def for_user(self, username: str) -> list:
+    def for_user(self, username: str, since: float = 0.0) -> list:
         from sqlalchemy import select
         t = self._db.upi_requests
         with self._db.transaction(self._eng()) as c:
             rows = c.execute(select(t).where(t.c.username == username)
+                             .where(t.c.created >= since)
                              .order_by(t.c.created.desc()).limit(10)).all()
         return [self._item(r) for r in rows]
 

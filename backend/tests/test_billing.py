@@ -137,6 +137,30 @@ def test_a_deleted_account_does_not_pass_its_credits_to_a_new_one_of_that_name(c
     assert credit_store.balance("reused")["paid"] == 0
 
 
+def test_a_new_account_does_not_see_the_records_of_a_deleted_one_of_that_name(client, world,
+                                                                              monkeypatch):
+    """Invoices are kept when an account goes, as the law asks. The next
+    person to take the username must not be shown them: they carry the
+    earlier client's email address."""
+    monkeypatch.setattr(config, "upi_id", "shop@okaxis")
+    h = world("namesake")
+    item = client.post("/api/billing/upi", headers=h,
+                       json={"pack": "starter", "utr": "412345670001"}).json()
+    client.post(f"/api/admin/upi-payments/{item['id']}", headers=ADMIN, json={"approve": True})
+    before = client.get("/api/billing", headers=h).json()
+    number = before["invoices"][0]["number"]
+    assert before["history"] and before["upi_requests"]
+    assert client.get(f"/api/billing/invoices/{number}", headers=h).status_code == 200
+
+    assert client.delete("/api/admin/users/namesake", headers=ADMIN).status_code == 200
+    h = world("namesake")
+    after = client.get("/api/billing", headers=h).json()
+    assert (after["invoices"], after["history"], after["upi_requests"]) == ([], [], [])
+    assert client.get(f"/api/billing/invoices/{number}", headers=h).status_code == 404
+    from app.services.invoices import invoice_book
+    assert invoice_book.get(number)["email"] == "namesake@example.com", "the record is kept"
+
+
 def test_mcp_report_tool_is_charged(world, hr_csv_bytes, client):
     """The Claude connector must not be a free way round the prices."""
     h = world("mcp_user")
@@ -457,6 +481,26 @@ def test_upi_transfer_is_credited_only_when_an_admin_approves_it(client, world, 
     again = client.post(f"/api/admin/upi-payments/{pending[0]['id']}", headers=ADMIN,
                         json={"approve": True})
     assert again.status_code == 409 and credit_store.balance("upi_buyer")["paid"] == 50
+
+
+def test_a_upi_reference_typed_in_hindi_digits_is_the_same_payment(client, world, monkeypatch):
+    monkeypatch.setattr(config, "upi_id", "shop@okaxis")
+    h = world("upi_hindi")
+    r = client.post("/api/billing/upi", headers=h,
+                    json={"pack": "starter", "utr": "४१२३ ५६७८ ९०१२"})
+    assert r.status_code == 200 and r.json()["utr"] == "412356789012"
+    # Reported once more in 0-9 it would have been credited twice.
+    dup = client.post("/api/billing/upi", headers=world("upi_hindi2"),
+                      json={"pack": "starter", "utr": "412356789012"})
+    assert dup.status_code == 409
+    csv = "Narration,Amount\nUPI-ASHA-412356789012-PAYMENT,199.00\n"
+    out = client.post("/api/admin/upi-payments/statement", headers=ADMIN,
+                      files={"file": ("s.csv", csv.encode(), "text/csv")}).json()
+    assert len(out["approved"]) == 1 and credit_store.balance("upi_hindi")["paid"] == 50
+    # Other characters that count as digits somewhere are not a UTR.
+    bad = client.post("/api/billing/upi", headers=h,
+                      json={"pack": "starter", "utr": "41235678901²"})
+    assert bad.status_code == 422
 
 
 def test_a_rejected_upi_report_adds_nothing(client, world, monkeypatch):

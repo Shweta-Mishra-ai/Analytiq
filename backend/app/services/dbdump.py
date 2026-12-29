@@ -12,9 +12,10 @@ whoever has it can sign in as anyone. Keep it as safe as the server.
 from __future__ import annotations
 
 import base64
+import itertools
 import json
 import time
-from typing import Any, BinaryIO, Dict, Iterable, List, Optional
+from typing import Any, BinaryIO, Dict, Iterable, Iterator, List, Optional, Tuple
 
 from sqlalchemy import BigInteger, delete, insert, select
 
@@ -97,67 +98,79 @@ def _is_serial(col) -> bool:
                 and isinstance(col.type, BigInteger))
 
 
+def _used(c) -> Optional[str]:
+    for name in _IN_USE:
+        if c.execute(select(db.metadata.tables[name]).limit(1)).first() is not None:
+            return name
+    return None
+
+
 def in_use(eng=None) -> Optional[str]:
     """The first table that shows the database is in use, or None."""
     with db.transaction(eng) as c:
-        for name in _IN_USE:
-            table = db.metadata.tables[name]
-            if c.execute(select(table).limit(1)).first() is not None:
-                return name
-    return None
+        return _used(c)
+
+
+def _rows(src: BinaryIO) -> Iterator[Tuple[str, dict]]:
+    """Every row of a file `write` made, as (table name, values). Raises
+    NotADump when it is another kind of file, was made by a newer version of
+    the app, or is damaged. A file cut short shows only at its end, so
+    nothing read from here counts until the last row has been."""
+    src.seek(0)
+    header = _json(src.readline())
+    if not isinstance(header, dict) or "analytiq_database" not in header:
+        raise NotADump("This is not a database export.")
+    if header["analytiq_database"] > FORMAT:
+        raise NotADump("This export was made by a newer version of the app; update first.")
+    known = {t.name: set(t.c.keys()) for t in TABLES}
+    for line in src:
+        row = _json(line)
+        if isinstance(row, dict) and row.get("end"):
+            return
+        if not (isinstance(row, list) and len(row) == 2 and isinstance(row[1], dict)):
+            raise NotADump(_DAMAGED)
+        name, values = row
+        strange = [name] if name not in known else [
+            f"{name}.{col}" for col in values if col not in known[name]]
+        if strange:
+            raise NotADump(f"This export holds {strange[0]!r}, which this version of the app "
+                           "does not have; update first.")
+        yield name, {k: _decode(v) for k, v in values.items()}
+    raise NotADump("This export is cut short.")
+
+
+def check(src: BinaryIO) -> Dict[str, int]:
+    """Read a file through without storing anything: the rows it holds per
+    table. Raises NotADump when it could not be restored in full."""
+    counts: Dict[str, int] = {}
+    for name, _values in _rows(src):
+        counts[name] = counts.get(name, 0) + 1
+    return counts
 
 
 def read(src: BinaryIO, eng=None) -> Dict[str, int]:
     """Put a file `write` made into an empty database: all of it or, on any
     error, none. Returns the rows added per table."""
-    eng = eng or db.engine()
-    if in_use(eng):
-        raise ValueError("The database already holds accounts or data. A backup is restored "
-                         "into an empty one.")
-    known = {t.name: t for t in TABLES}
     counts: Dict[str, int] = {}
-
-    def load(c) -> None:
-        src.seek(0)
-        counts.clear()
-        header = _json(src.readline())
-        if not isinstance(header, dict) or "analytiq_database" not in header:
-            raise NotADump("This is not a database export.")
-        if header["analytiq_database"] > FORMAT:
-            raise NotADump("This export was made by a newer version of the app; update first.")
+    with db.transaction(eng) as c:
+        db.lock_key(c, "restore")
+        if _used(c):
+            raise ValueError("The database already holds accounts or data. A backup is "
+                             "restored into an empty one.")
         # The server may have made keys of its own when it first started.
         c.execute(delete(db.app_settings))
-        batch: List[dict] = []
-        name, ended = "", False
-
-        def flush() -> None:
-            if batch:
-                c.execute(insert(known[name]), batch)
+        for name, rows in itertools.groupby(_rows(src), key=lambda row: row[0]):
+            while batch := [values for _name, values in itertools.islice(rows, 500)]:
+                c.execute(insert(db.metadata.tables[name]), batch)
                 counts[name] = counts.get(name, 0) + len(batch)
-                batch.clear()
-        for line in src:
-            row = _json(line)
-            if isinstance(row, dict) and row.get("end"):
-                ended = True
-                break
-            table, values = row
-            if table not in known:
-                raise NotADump(f"This export holds {table!r}, which this version of the app "
-                               "does not have; update first.")
-            if table != name or len(batch) >= 500:
-                flush()
-                name = table
-            batch.append({k: _decode(v) for k, v in values.items()})
-        flush()
-        if not ended:
-            raise NotADump("This export is cut short; nothing was restored.")
-    with db.transaction(eng) as c:
-        load(c)
     return counts
+
+
+_DAMAGED = "This is not a database export, or it is damaged."
 
 
 def _json(line: bytes) -> Any:
     try:
         return json.loads(line)
     except ValueError:
-        raise NotADump("This is not a database export, or it is damaged.")
+        raise NotADump(_DAMAGED)
