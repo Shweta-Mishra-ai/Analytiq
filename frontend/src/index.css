@@ -104,6 +104,16 @@ body {
   color: var(--color-faint);
 }
 
+/* The room around a page: less of it where there is less to spare. */
+.page {
+  padding: 1rem;
+}
+@media (min-width: 48rem) {
+  .page {
+    padding: 2rem;
+  }
+}
+
 /* ── Depth ───────────────────────────────────────────────
    A flat 1px border on a flat fill is what makes a dark UI look like a
    wireframe. Real surfaces get a soft ambient shadow plus a 1px inner

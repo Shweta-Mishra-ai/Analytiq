@@ -114,6 +114,9 @@ class User:
     granted_plan: str = ""
     granted_until: float = 0.0
     granted_note: str = ""
+    # When the password was last changed. Sessions from before then are
+    # over: the reason to change one is often that somebody else has it.
+    password_at: float = 0.0
 
 
 @dataclass
@@ -148,6 +151,8 @@ class PublicUser:
     # plan is off until they do.
     on_hold: bool = False
     cancels_at: float = 0.0
+    # Sessions issued before this are not this account's any more.
+    sessions_from: float = 0.0
 
 
 def _counts(sub: dict) -> bool:
@@ -346,6 +351,7 @@ class UserStore:
             granted_plan=str(rec.get("granted_plan", "") or ""),
             granted_until=float(rec.get("granted_until", 0.0) or 0.0),
             granted_note=str(rec.get("granted_note", "") or ""),
+            password_at=float(rec.get("password_at", 0.0) or 0.0),
         )
 
     @staticmethod
@@ -475,6 +481,7 @@ class UserStore:
             on_hold=bool(open_ids) and not any(
                 _is_paid(user.subscriptions[i], now) for i in open_ids),
             cancels_at=float(current.get("ends_at") or 0.0),
+            sessions_from=max(user.created_at, user.password_at),
         )
 
     def record_subscription(self, username: str, subscription_id: str, *,
@@ -611,6 +618,7 @@ class UserStore:
             # changed but the salt did not.
             user.salt = secrets.token_bytes(16)
             user.password_hash = _hash_password(password, user.salt)
+            user.password_at = time.time()
         return True
 
     def verify(self, username: str, password: str) -> Optional[PublicUser]:

@@ -83,10 +83,12 @@ def account_for(token: str):
     token names a user and lasts a month; when an account was removed
     and somebody else signed up under the name, the old owner's browser
     was still holding a token that opened the new one.
+
+    Nor one from before the password was last changed.
     """
     claim = read_token(token) if token else None
     user = user_store.get(claim.username) if claim else None
-    if user is None or claim.issued_at < user.created_at:
+    if user is None or claim.issued_at < user.sessions_from:
         return None
     return user
 
@@ -111,6 +113,7 @@ class AuthMiddleware(BaseHTTPMiddleware):
         if path.startswith("/api/admin"):
             if token and check_admin_key(token):
                 request.state.username = "admin"
+                request.state.by_key = True         # nobody's account
                 request.state.is_admin = True
                 return await call_next(request)
             # also allow a regular admin-flagged user account

@@ -17,7 +17,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from app.config import config
-from app.api import (accounts, admin, advanced_analytics, analytics,
+from app.api import (accounts, admin, advanced_analytics, analytics, customers,
                      billing, charts, chat, datasets, deliver, ml, reports)
 from app.services.auth import AuthMiddleware, caller
 from app.services import kept, request_context
@@ -215,6 +215,7 @@ app.include_router(chat.router)
 app.include_router(reports.router)
 app.include_router(deliver.router)
 app.include_router(admin.router)
+app.include_router(customers.router)
 
 try:
     from app.api import rag

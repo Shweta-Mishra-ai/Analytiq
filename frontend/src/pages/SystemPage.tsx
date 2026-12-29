@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
+import { Link } from 'react-router-dom'
 import {
   Activity,
   CheckCircle2,
@@ -9,7 +10,9 @@ import {
   XCircle,
 } from 'lucide-react'
 import { apiGet, apiPost } from '../api/client'
-import { Badge, Btn, ErrorBox, PageHeader, Panel, Stat } from '../components/Ui'
+import { Badge, Btn, EmptyState, ErrorBox, PageHeader, Panel, Stat } from '../components/Ui'
+import Customers from '../components/Customers'
+import ReadyToSell from '../components/ReadyToSell'
 import * as fmt from '../lib/format'
 import TaskRouting from '../components/TaskRouting'
 
@@ -76,12 +79,38 @@ export default function SystemPage() {
       ? Object.values(status.providers)
       : []
 
+  // Said once, and nothing under it: every other part of this page would
+  // only be refused as well.
+  if (/needs an administrator/.test(error)) {
+    return (
+      <div className="page">
+        <PageHeader title="System" />
+        <EmptyState
+          icon={<Lock className="h-6 w-6" />}
+          title="This page is for whoever runs the service"
+          hint="Your own plan, usage and password are on your account page."
+          action={
+            <Link
+              to="/account"
+              className="text-sm font-semibold text-accent hover:underline"
+            >
+              Go to Account &amp; Plan
+            </Link>
+          }
+        />
+      </div>
+    )
+  }
+
   return (
-    <div className="space-y-6">
+    <div className="page space-y-6">
       <PageHeader
         title="System"
-        subtitle="Which language models this deployment can reach, and whether the keys it holds actually work."
+        subtitle="Your customers, whether you are ready to take their money, and the language models this deployment can reach."
       />
+
+      <Customers />
+      <ReadyToSell />
 
       {error && <ErrorBox message={error} />}
 

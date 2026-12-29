@@ -28,7 +28,6 @@ from __future__ import annotations
 
 import logging
 import re
-import secrets
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
@@ -48,7 +47,7 @@ router = APIRouter(prefix="/api", tags=["accounts"])
 # Deliberately permissive: the point is to catch a typo, not to
 # adjudicate RFC 5322. An address that reaches nobody fails at the first
 # email we send, which is a better place to find out than a regex.
-_EMAIL = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+EMAIL = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
 # What a username may be. Kept narrow because it appears in paths and in
 # the on-disk layout of the dataset store — and, at both ends, because
@@ -107,7 +106,7 @@ def signup(req: SignupRequest):
             "removes it; creating the account from the System page gives "
             "it back to its owner.", username, username)
         raise HTTPException(409, "User '{}' already exists".format(username))
-    if not _EMAIL.match(email):
+    if not EMAIL.match(email):
         raise HTTPException(422, "That does not look like an email address.")
 
     try:
@@ -184,11 +183,8 @@ def change_password(req: PasswordChangeRequest, request: Request,
         user_store.set_password(owner, req.new_password)
     except ValueError as e:
         raise HTTPException(422, str(e)) from None
-    # The old token stays valid: it is scoped to the username, not to
-    # the password, and revoking every session on a routine password
-    # change is a surprise rather than a safeguard. Session revocation
-    # is its own feature, and this is not a substitute for it.
-    return {"ok": True}
+    # Every other session ends here. This one goes on, with a new token.
+    return {"ok": True, "token": issue_token(owner)}
 
 
 @router.post("/auth/password-reset",

@@ -332,13 +332,13 @@ def test_the_storage_page_says_when_accounts_will_be_lost(container,
 def test_storage_that_is_down_is_a_try_again_not_a_crash(monkeypatch):
     from fastapi.testclient import TestClient
 
-    from app.api import admin
+    from app.api import customers
     from app.main import app
     monkeypatch.setattr(config, "app_admin_key", "k" * 20)
 
     def down(*a, **k):
         raise StoreUnavailable("s3://secret-bucket did not answer")
-    monkeypatch.setattr(admin.user_store, "list", down)
+    monkeypatch.setattr(customers.user_store, "list", down)
     answer = TestClient(app).get("/api/admin/users",
                                  headers={
                                      "Authorization": "Bearer " + "k" * 20})

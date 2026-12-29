@@ -22,9 +22,7 @@ from pydantic import BaseModel
 
 from app.config import config
 from app.services import kept
-from app.services.account_data import has_data, remove_account, storable
 from app.services.cleanup import sweep_expired
-from app.services.user_store import user_store
 
 logger = logging.getLogger(__name__)
 
@@ -338,49 +336,6 @@ def _llm_check_summary(rows: list, working: list, privacy: bool) -> str:
     tail = (f" {len(broken)} configured provider(s) failed — see below."
             if broken else "")
     return f"Working: {names}.{tail}"
-
-
-class CreateUserRequest(BaseModel):
-    username: str
-    password: str
-
-
-@router.post("/users")
-async def create_client_user(req: CreateUserRequest):
-    """Onboard a new client account. Admin-key protected (see
-    services/auth.py) — clients never see or use this endpoint."""
-    from fastapi import HTTPException
-    username = req.username.strip().lower()
-    if not storable(username):
-        raise HTTPException(
-            422, "A username can be up to 64 characters, without slashes "
-                 "or line breaks.")
-    try:
-        user = user_store.create(username, req.password)
-    except ValueError as e:
-        raise HTTPException(422, str(e))
-    return {"username": user.username, "created_at": user.created_at}
-
-
-@router.get("/users")
-async def list_client_users():
-    return {"users": [
-        {"username": u.username, "created_at": u.created_at, "is_admin": u.is_admin}
-        for u in user_store.list()
-    ]}
-
-
-@router.delete("/users/{username}")
-def delete_client_user(username: str):
-    """Offboard a client: the account and everything it owns.
-
-    Also works on a name with no account but with data still on file,
-    which is what one closed by an earlier version left behind."""
-    from fastapi import HTTPException
-    username = username.strip().lower()
-    if not user_store.exists(username) and not has_data(username):
-        raise HTTPException(404, "No such user")
-    return {"deleted_user": username, **remove_account(username)}
 
 
 @router.post("/cleanup")

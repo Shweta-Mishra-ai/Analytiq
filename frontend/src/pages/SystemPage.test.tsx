@@ -84,6 +84,18 @@ describe('SystemPage', () => {
           : Promise.resolve(statusBody)
       }
       if (path.endsWith('/routing')) return Promise.resolve(routingBody)
+      if (path.endsWith('/users')) {
+        return Promise.resolve({
+          users: [],
+          plans: [],
+          metered: true,
+          min_password_length: 8,
+        })
+      }
+      if (path.endsWith('/storage')) return Promise.resolve({})
+      if (path.endsWith('/billing')) {
+        return Promise.resolve({ status: 'off', detail: '', checks: [] })
+      }
       return Promise.reject(new Error(`unexpected ${path}`))
     })
   }
@@ -102,6 +114,14 @@ describe('SystemPage', () => {
     // The unconfigured one names the variable to set — "not configured"
     // on its own is a support ticket, not a status.
     expect(screen.getByText(/GEMINI_API_KEY is not set/)).toBeInTheDocument()
+  })
+
+  it('tells a customer once that the page is not theirs', async () => {
+    mockGet(new Error('This needs an administrator.'))
+    render(<SystemPage />)
+    expect(await screen.findByText(/for whoever runs the service/)).toBeTruthy()
+    expect(screen.queryByText('Customers')).toBeNull()
+    expect(screen.queryByText(/needs an administrator/)).toBeNull()
   })
 
   it('shows that reports still work when no model is available', async () => {

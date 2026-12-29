@@ -7,7 +7,7 @@ import {
   Loader2,
   UserCircle2,
 } from 'lucide-react'
-import { apiGet, apiPost } from '../api/client'
+import { apiGet, apiPost, setToken } from '../api/client'
 import {
   Badge,
   Btn,
@@ -223,10 +223,13 @@ export default function AccountPage() {
     setPwError('')
     setPwDone(false)
     try {
-      await apiPost('/api/account/password', {
+      // Every session from before the change ends, this one included, so
+      // the answer brings a new one.
+      const res = await apiPost<{ token?: string }>('/api/account/password', {
         current_password: current,
         new_password: next,
       })
+      if (res.token) setToken(res.token)
       setPwDone(true)
       setCurrent('')
       setNext('')
@@ -510,7 +513,8 @@ export default function AccountPage() {
               {pwError && <ErrorBox message={pwError} />}
               {pwDone && (
                 <p className="flex items-center gap-1.5 text-xs text-teal">
-                  <CheckCircle2 size={13} /> Password changed.
+                  <CheckCircle2 size={13} /> Password changed. Every other device is
+                  signed out.
                 </p>
               )}
 

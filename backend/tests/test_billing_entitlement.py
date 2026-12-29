@@ -122,13 +122,14 @@ def shop(monkeypatch, tmp_path):
         monkeypatch.setattr(config, name, value, raising=False)
 
     import app.api.accounts as accounts_api
-    import app.api.admin as admin_api
+    import app.api.customers as customers_api
     import app.api.billing as billing_api
     import app.main as main
     import app.services.auth as auth
     import app.services.user_store as us
     store = UserStore(str(tmp_path / "users.json"))
-    for module in (us, accounts_api, admin_api, billing_api, auth, main):
+    for module in (us, accounts_api, customers_api, billing_api, auth,
+                   main):
         monkeypatch.setattr(module, "user_store", store, raising=False)
 
     double = StripeDouble()
