@@ -7,12 +7,13 @@ from __future__ import annotations
 import logging
 
 from fastapi import APIRouter, Depends, File, Request, UploadFile
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
 from app.config import config
-from app.services import billing
-from app.services.auth import current_owner
+from app.services import billing, links
+from app.services.auth import current_owner, require_admin
+from app.services.auth import is_admin as _admin
 from app.services.credits import ACTIONS, costs, credit_store
 
 logger = logging.getLogger(__name__)
@@ -40,10 +41,6 @@ def _public_plans() -> dict:
 def plans():
     """Prices and what things cost. Public: the pricing page shows it."""
     return _public_plans()
-
-
-def _admin(request: Request) -> bool:
-    return bool(getattr(request.state, "is_admin", False))
 
 
 def _opened(owner: str) -> float:
@@ -105,14 +102,6 @@ class CheckoutRequest(BaseModel):
     pack: str
 
 
-def _base_url(request: Request) -> str:
-    if config.public_url:
-        return config.public_url.rstrip("/")
-    proto = request.headers.get("x-forwarded-proto", request.url.scheme)
-    host = request.headers.get("x-forwarded-host") or request.headers.get("host", "")
-    return f"{proto}://{host}"
-
-
 @router.post("/checkout")
 def checkout(req: CheckoutRequest, request: Request, owner: str = Depends(current_owner)):
     from fastapi import HTTPException
@@ -121,7 +110,7 @@ def checkout(req: CheckoutRequest, request: Request, owner: str = Depends(curren
     if account is None:
         raise HTTPException(400, "Buying credits needs a signed-in account.")
     return billing.start_checkout(req.provider, req.pack, owner, account.email,
-                                  _base_url(request))
+                                  links.base_url(request.headers, request.url.scheme))
 
 
 class RazorpayResult(BaseModel):
@@ -169,12 +158,13 @@ async def stripe_webhook(request: Request):
 
 # ── admin ────────────────────────────────────────────────────
 
-admin_router = APIRouter(prefix="/api/admin", tags=["admin"])
+admin_router = APIRouter(prefix="/api/admin", tags=["admin"],
+                         dependencies=[Depends(require_admin)])
 
 
 class GrantRequest(BaseModel):
     amount: int
-    note: str = ""
+    note: str = Field(default="", max_length=200)
 
 
 @admin_router.post("/users/{username}/credits")
@@ -202,31 +192,27 @@ def upi_payments():
 
 class UpiDecision(BaseModel):
     approve: bool
-    note: str = ""
+    note: str = Field(default="", max_length=200)
 
 
 # Before "/upi-payments/{item_id}", which would take "statement" as an id.
 @admin_router.post("/upi-payments/statement")
-async def match_upi_statement(file: UploadFile = File(...)):
+def match_upi_statement(file: UploadFile = File(...)):
     """Approve the UPI payments found in a bank or UPI-app statement
     (CSV or Excel): same UTR and same amount."""
     from fastapi import HTTPException
-    data = await file.read()
-    if len(data) > 10 * 2**20:
-        raise HTTPException(413, "A statement larger than 10 MB is not expected.")
-
-    def _rows():
-        from app.api.datasets import _UploadShim
-        from app.engines.data_loader import load_file
-        res = load_file(_UploadShim(file.filename or "statement.csv", data))
-        if not res.success:
-            raise HTTPException(422, "The statement could not be read: {}".format(res.error))
-        df = res.df.astype(str)
-        # The header row too: a statement's first line is sometimes a payment.
-        return [list(df.columns)] + df.values.tolist()
-
-    rows = await run_in_threadpool(_rows)
-    out = await run_in_threadpool(billing.upi_queue.match_statement, rows)
+    from app.engines.data_loader import load_file
+    from app.services.incoming import MAX_STATEMENT_MB
+    from app.services.uploads import FileShim, guard_upload, received
+    incoming = received(file, "statement.csv", MAX_STATEMENT_MB)
+    data = incoming.read()
+    guard_upload(incoming.name, data)
+    res = load_file(FileShim(incoming.name, data))
+    if not res.success:
+        raise HTTPException(422, "The statement could not be read: {}".format(res.error))
+    df = res.df.astype(str)
+    # The header row too: a statement's first line is sometimes a payment.
+    out = billing.upi_queue.match_statement([list(df.columns)] + df.values.tolist())
     logger.info("UPI statement matched: %d approved, %d wrong amount",
                 len(out["approved"]), len(out["wrong_amount"]))
     return out

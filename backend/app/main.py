@@ -12,7 +12,8 @@ import time
 import uuid
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import BackgroundTasks, FastAPI
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, JSONResponse
@@ -23,10 +24,13 @@ from starlette.requests import Request
 from pydantic import BaseModel
 
 from app.config import config
-from app.api import advanced_analytics, analytics, billing, charts, chat, datasets, ml, reports
-from app.services.auth import AuthMiddleware
-from app.services.cleanup import sweep_expired
+from app.api import (admin, advanced_analytics, analytics, billing, charts, chat, datasets, ml,
+                     reports)
+from app.services import links
+from app.services.auth import AuthMiddleware, current_owner, is_admin
+from app.services.callers import address_key, caller_key, client_ip, network_of
 from app.services.dataset_store import DatasetGone
+from app.services.incoming import IncomingMiddleware, invalid_request
 from app.services.user_store import user_store
 
 logger = logging.getLogger(__name__)
@@ -81,21 +85,7 @@ _SECURITY_HEADERS = {
 }
 
 
-def _caller_key(request: Request) -> str:
-    """Who a request is counted against: the token when there is one, else
-    the address.
-
-    The address is the connecting one, or, when that is a proxy on a private
-    network (Render, Railway, nginx), the last X-Forwarded-For entry: the
-    one the proxy appended. The first entry was used, and the caller writes
-    that one, so a new invented address on every request was never limited.
-    """
-    auth = request.headers.get("authorization", "")
-    if auth:
-        import hashlib
-        return "t:" + hashlib.sha256(auth.encode("utf-8", "replace")).hexdigest()[:24]
-    from app.services.limits import client_ip
-    return "ip:" + client_ip(request)
+_caller_key = caller_key
 
 
 class GuardMiddleware(BaseHTTPMiddleware):
@@ -118,8 +108,9 @@ class GuardMiddleware(BaseHTTPMiddleware):
         if is_api and path != "/api/health" and request.method != "OPTIONS":
             from app.services.limits import rate_limiter
             if getattr(rate_limiter, "shared", False):
-                # A database round trip: off the event loop.
-                wait = await run_in_threadpool(rate_limiter.allow, _caller_key(request))
+                # Database round trips: off the event loop.
+                wait = await run_in_threadpool(
+                    lambda: rate_limiter.allow(_caller_key(request)))
             else:
                 wait = rate_limiter.allow(_caller_key(request))
             if wait:
@@ -163,14 +154,16 @@ class GuardMiddleware(BaseHTTPMiddleware):
         response.headers["X-Request-ID"] = rid
         for k, v in _SECURITY_HEADERS.items():
             response.headers.setdefault(k, v)
-        if request.headers.get("x-forwarded-proto", request.url.scheme) == "https":
+        if links.scheme_of(request.headers, request.url.scheme) == "https":
             response.headers.setdefault("Strict-Transport-Security",
                                         "max-age=31536000; includeSubDomains")
         return response
 
 
-# Innermost first: auth, then the guard around it, then CORS outermost so
-# its headers are on every answer, errors included.
+# Innermost first: what a request may hold, then auth around it (no body is
+# read for somebody who is not signed in), then the guard, then CORS
+# outermost so its headers are on every answer, errors included.
+app.add_middleware(IncomingMiddleware)
 app.add_middleware(AuthMiddleware)
 app.add_middleware(GuardMiddleware)
 origins = [o.strip() for o in config.cors_origins.split(",") if o.strip()]
@@ -182,6 +175,9 @@ if origins:
         allow_methods=["*"],
         allow_headers=["*"],
     )
+
+
+app.add_exception_handler(RequestValidationError, invalid_request)
 
 
 @app.exception_handler(DatasetGone)
@@ -292,19 +288,17 @@ def signup(req: SignupRequest, request: Request):
     if email or verify:
         email = emails.check_address(email)
     from app.services import captcha
-    from app.services.limits import client_ip, network_of
+    from app.services.accounts import open_account
     ip = client_ip(request)
     captcha.check(req.captcha, ip)
-    if not signup_limiter.allow(_caller_key(request)):
+    if not signup_limiter.allow(address_key(request)):
         raise HTTPException(429, "Too many new accounts from this address. "
                                  "Try again in an hour.", headers={"Retry-After": "3600"})
     try:
-        user = user_store.create(req.username, req.password, email=email,
-                                 email_verified=False if verify else None)
+        user = open_account(req.username, req.password, network=network_of(ip), email=email,
+                            email_verified=False if verify else None)
     except ValueError as e:
         raise HTTPException(422, str(e))
-    from app.services.credits import credit_store
-    credit_store.set_network(user.username, network_of(ip))
     logger.info("account created by sign-up: %s", user.username)
     sent = False
     if verify:
@@ -317,26 +311,18 @@ def signup(req: SignupRequest, request: Request):
             "is_admin": False, "verification_sent": sent}
 
 
-def _public_base(request: Request) -> str:
-    if config.public_url:
-        return config.public_url.rstrip("/")
-    proto = request.headers.get("x-forwarded-proto", request.url.scheme)
-    host = request.headers.get("x-forwarded-host") or request.headers.get("host", "")
-    return f"{proto}://{host}"
-
-
 def _send_verification(request: Request, username: str, email: str) -> None:
     from app.services import emails
     from app.services.tokens import issue_purpose_token
+    base = links.for_email(request.headers, request.url.scheme)
     tok = issue_purpose_token("verify", username, 48 * 3600, e=email)
-    emails.send_verification(email, username, f"{_public_base(request)}/verify-email?token={tok}")
+    emails.send_verification(email, username, f"{base}/verify-email?token={tok}")
 
 
 @app.post("/api/auth/resend-verification")
 def resend_verification(request: Request):
     from fastapi import HTTPException
-    from app.services.auth import LOCAL_OWNER
-    username = getattr(request.state, "username", LOCAL_OWNER)
+    username = current_owner(request)
     user = user_store.get(username)
     if user is None or not user.email:
         raise HTTPException(400, "This account has no email address to confirm.")
@@ -378,27 +364,37 @@ _FORGOT_REPLY = ("If an account with that username or email exists and has an em
 
 
 @app.post("/api/auth/forgot-password")
-def forgot_password(req: ForgotRequest, request: Request):
+def forgot_password(req: ForgotRequest, request: Request, background: BackgroundTasks):
     """Email a reset link. The answer is the same whether or not the
-    account exists, so it cannot be used to find out who has one."""
+    account exists, and takes as long, so it cannot be used to find out who
+    has one: looking the account up and sending the email come after it."""
     from fastapi import HTTPException
     from app.services import emails
-    from app.services.tokens import issue_purpose_token
     if not emails.enabled():
         raise HTTPException(503, "Password reset by email is not available here; "
                                  "please contact support.")
-    if not signup_limiter.allow("forgot:" + _caller_key(request)):
+    if not signup_limiter.allow("forgot:" + address_key(request)):
         raise HTTPException(429, "Too many requests. Try again in an hour.")
-    login = req.login.strip()
-    user = user_store.find_by_email(login) if "@" in login else user_store.get(login)
-    if user is not None and user.email and signup_limiter.allow("forgot-user:" + user.username):
-        tok = issue_purpose_token("reset", user.username, 3600, **_reset_claims(user.username))
-        try:
-            emails.send_password_reset(user.email, user.username,
-                                       f"{_public_base(request)}/reset-password?token={tok}")
-        except HTTPException:
-            logger.warning("password reset email for %s not sent", user.username)
+    base = links.for_email(request.headers, request.url.scheme)
+    background.add_task(_send_reset_link, req.login.strip(), base)
     return {"message": _FORGOT_REPLY}
+
+
+def _send_reset_link(login: str, base: str) -> None:
+    from app.services import emails
+    from app.services.tokens import issue_purpose_token
+    try:
+        user = user_store.find_by_email(login) if "@" in login else user_store.get(login)
+        if user is None or not user.email \
+                or not signup_limiter.allow("forgot-user:" + user.username):
+            return
+        tok = issue_purpose_token("reset", user.username, 3600, **_reset_claims(user.username))
+        emails.send_password_reset(user.email, user.username,
+                                   f"{base}/reset-password?token={tok}")
+    except Exception:
+        # Nobody is waiting for this any more: the log is the only place it
+        # can be reported.
+        logger.exception("a password reset email was not sent")
 
 
 def _reset_claims(username: str) -> dict:
@@ -448,9 +444,9 @@ def change_password(req: ChangePasswordRequest, request: Request):
     """Change the signed-in client's own password. Every other session of
     theirs is signed out; the answer carries a fresh token for this one."""
     from fastapi import HTTPException
-    from app.services.auth import LOCAL_OWNER, _open_mode, login_throttle
+    from app.services.auth import _open_mode, login_throttle
     from app.services.tokens import issue_token
-    username = getattr(request.state, "username", LOCAL_OWNER)
+    username = current_owner(request)
     if _open_mode() or not user_store.exists(username):
         raise HTTPException(400, "This sign-in has no password to change.")
     wait = login_throttle.attempt(username)
@@ -471,9 +467,9 @@ def change_password(req: ChangePasswordRequest, request: Request):
 @app.get("/api/account")
 def account(request: Request):
     """Who is signed in, what they store and the limits that apply."""
-    from app.services.auth import LOCAL_OWNER, _open_mode
+    from app.services.auth import _open_mode
     from app.services.limits import owner_usage
-    username = getattr(request.state, "username", LOCAL_OWNER)
+    username = current_owner(request)
     return {
         "username": username,
         "has_password": not _open_mode() and user_store.exists(username),
@@ -498,7 +494,7 @@ def _user_email(username: str):
 
 def _credits(request: Request, username: str) -> dict:
     from app.services.credits import credit_store
-    return credit_store.balance(username, bool(getattr(request.state, "is_admin", False)))
+    return credit_store.balance(username, is_admin(request))
 
 
 def _connector_info(request: Request, username: str):
@@ -508,11 +504,7 @@ def _connector_info(request: Request, username: str):
     user = None if _open_mode() else user_store.get(username)
     if _mcp_mount is None or user is None:
         return None
-    base = config.public_url.rstrip("/")
-    if not base:
-        proto = request.headers.get("x-forwarded-proto", request.url.scheme)
-        host = request.headers.get("x-forwarded-host") or request.headers.get("host", "")
-        base = f"{proto}://{host}"
+    base = links.base_url(request.headers, request.url.scheme)
     return {"url": base + "/mcp/", "has_key": user.connector_key_at > 0,
             "key_created_at": user.connector_key_at or None}
 
@@ -522,8 +514,8 @@ def create_connector_key(request: Request):
     """A new key for this client's Claude connector, shown this once. Any
     earlier key stops working."""
     from fastapi import HTTPException
-    from app.services.auth import LOCAL_OWNER, _open_mode
-    username = getattr(request.state, "username", LOCAL_OWNER)
+    from app.services.auth import _open_mode
+    username = current_owner(request)
     if _open_mode() or not user_store.exists(username):
         raise HTTPException(400, "Connector keys need a client account.")
     key = user_store.new_connector_key(username)
@@ -533,13 +525,14 @@ def create_connector_key(request: Request):
 
 @app.delete("/api/account/connector-key")
 def delete_connector_key(request: Request):
-    from app.services.auth import LOCAL_OWNER
-    username = getattr(request.state, "username", LOCAL_OWNER)
+    username = current_owner(request)
     removed = user_store.revoke_connector_key(username)
     if removed:
         logger.info("connector key removed for %s", username)
     return {"removed": removed}
 
+
+app.include_router(admin.router)
 app.include_router(datasets.router)
 app.include_router(analytics.router)
 app.include_router(advanced_analytics.router)
@@ -594,6 +587,7 @@ async def health():
         "claude_model": config.claude_model if config.anthropic_api_key else None,
         "gemini_configured": bool(config.gemini_api_key),
         "max_file_mb": config.max_file_mb,
+        "max_media_mb": config.max_media_mb,
         "data_ttl_days": config.data_ttl_days,
         "chat_available": _chat_available(),
         "signup_enabled": config.signup_enabled,
@@ -605,153 +599,6 @@ async def health():
         # What will actually happen to a narrative request, so a client
         # running in privacy mode can confirm it from outside the app.
         "llm": _llm_status(),
-    }
-
-
-class CreateUserRequest(BaseModel):
-    username: str
-    password: str
-
-
-@app.post("/api/admin/users")
-def create_client_user(req: CreateUserRequest):
-    """Onboard a new client account. Admin-key protected (see
-    services/auth.py) — clients never see or use this endpoint."""
-    from fastapi import HTTPException
-    try:
-        user = user_store.create(req.username, req.password)
-    except ValueError as e:
-        raise HTTPException(422, str(e))
-    return {"username": user.username, "created_at": user.created_at}
-
-
-@app.get("/api/admin/users")
-def list_client_users():
-    from app.services.limits import owner_usage
-    from app.services.credits import credit_store
-    return {"users": [
-        {"username": u.username, "created_at": u.created_at, "is_admin": u.is_admin,
-         "email": u.email, "usage": owner_usage(u.username),
-         "credits": credit_store.balance(u.username, u.is_admin)}
-        for u in user_store.list()
-    ]}
-
-
-class ResetPasswordRequest(BaseModel):
-    password: str
-
-
-@app.post("/api/admin/users/{username}/password")
-def reset_client_password(username: str, req: ResetPasswordRequest):
-    """Set a new password for a client who has lost theirs. Their existing
-    sessions are signed out."""
-    from fastapi import HTTPException
-    if not user_store.exists(username):
-        raise HTTPException(404, "No such user")
-    try:
-        user_store.set_password(username, req.password)
-    except ValueError as e:
-        raise HTTPException(422, str(e))
-    logger.info("password reset by admin for %s", username.strip().lower())
-    return {"username": username.strip().lower(), "password_reset": True}
-
-
-@app.get("/api/admin/status")
-def admin_status():
-    """What the server is doing, how much room it has and what is wrong."""
-    from app.services.status import overview
-    return overview()
-
-
-@app.get("/api/admin/backup")
-def admin_backup():
-    """Everything the server stores (accounts, the signing key, every
-    client's data) as one .tar.gz, to keep somewhere other than this
-    server. How to restore it is in docs/OPERATIONS.md."""
-    from fastapi import HTTPException
-    from starlette.background import BackgroundTask
-    from app.services.backups import NoRoom, full_backup
-    try:
-        path = full_backup()
-    except NoRoom as e:
-        raise HTTPException(507, f"Not enough free disk space to make the backup: {e}.")
-    name = "analytiq-backup-{}.tar.gz".format(time.strftime("%Y%m%d-%H%M"))
-    return FileResponse(path, media_type="application/gzip", filename=name,
-                        background=BackgroundTask(os.unlink, path))
-
-
-@app.post("/api/admin/backups")
-def admin_take_backup():
-    """Take a snapshot now, kept with the scheduled ones."""
-    from fastapi import HTTPException
-    from app.services.backups import take_backup
-    made = take_backup()
-    if made is None:
-        raise HTTPException(507, "Not enough free disk space for a snapshot.")
-    return made
-
-
-@app.get("/api/admin/backups/{name}")
-def admin_get_backup(name: str):
-    from fastapi import HTTPException
-    from fastapi.responses import StreamingResponse
-    from app.services.backups import open_backup
-    found = open_backup(name)
-    if found is None:
-        raise HTTPException(404, "No such backup")
-    size, content = found
-    return StreamingResponse(content, media_type="application/gzip", headers={
-        "Content-Length": str(size), "Content-Disposition": f'attachment; filename="{name}"'})
-
-
-@app.delete("/api/admin/users/{username}")
-def delete_client_user(username: str):
-    """Offboard a client: removes their account AND cascades to delete
-    every dataset and RAG knowledge base they own — a full data wipe,
-    not just access revocation."""
-    from fastapi import HTTPException
-    from app.services.dataset_store import store as dataset_store
-    # Owner directories are keyed by the stored (lower-case) name; cascading
-    # with the name as typed found nothing, deleted the account anyway and
-    # left all of that client's data on disk with no owner to remove it.
-    username = username.strip().lower()
-    if not user_store.exists(username):
-        raise HTTPException(404, "No such user")
-
-    removed_ds = []
-    for meta in dataset_store.list_meta(username):
-        if dataset_store.delete(username, meta.dataset_id):
-            removed_ds.append(meta.dataset_id)
-    removed_kbs = []
-    try:
-        # The shared instance, not a fresh RagStore(): the API serves
-        # knowledge bases from that instance's in-memory cache, so
-        # deleting through a second instance left every one of them
-        # readable — and re-savable to disk — until the next restart.
-        from app.rag.vector_store import rag_store as rs
-        for kb in rs.list(username):
-            if rs.delete(username, kb["kb_id"]):
-                removed_kbs.append(kb["kb_id"])
-    except ImportError:
-        pass
-    user_store.delete(username)
-    from app.services.credits import credit_store
-    credit_store.forget(username)
-    return {"deleted_user": username, "datasets_removed": removed_ds,
-            "knowledge_bases_removed": removed_kbs}
-
-
-@app.post("/api/admin/cleanup")
-def run_cleanup():
-    """Manually trigger the storage-lifecycle sweep across every client's
-    data (also runs automatically every CLEANUP_INTERVAL_HOURS)."""
-    result = sweep_expired()
-    return {
-        "datasets_deleted": result.datasets_deleted,
-        "kbs_deleted": result.kbs_deleted,
-        "leftovers_deleted": result.leftovers_deleted,
-        "errors": result.errors,
-        "ttl_days": config.data_ttl_days,
     }
 
 

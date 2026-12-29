@@ -23,13 +23,26 @@ from tenacity import (
     retry,
     stop_after_attempt,
     wait_exponential,
-    retry_if_exception_type,
-    retry_if_not_exception_type,
+    retry_if_exception,
 )
 from app.config import config
 from app.ai import gemini_client, local_llm
+from app.ai.replies import provider_failed, whole_sentences
 
 logger = logging.getLogger(__name__)
+
+# Groq counts the longest reply a request allows against the account's tokens
+# per minute, used or not, so the room for thinking is kept small there and
+# the model is asked to think briefly.
+_GROQ_THINKING_ROOM = 1024
+
+
+def _worth_retrying(e: BaseException) -> bool:
+    """Not a decision of ours (privacy mode), nor an answer that stays the
+    same however often it is asked: a refused key, a retired model."""
+    status = getattr(e, "status_code", None)
+    return not isinstance(e, local_llm.LocalLLMError) and (
+        status is None or status in (408, 409, 429) or status >= 500)
 
 
 # ── Task → provider routing ───────────────────────────────
@@ -61,9 +74,7 @@ class LLMClient:
     @retry(
         stop=stop_after_attempt(3),
         wait=wait_exponential(multiplier=1, min=2, max=10),
-        # Never retry a privacy-mode refusal: it is a decision, not a fault.
-        retry=retry_if_exception_type(Exception)
-        & retry_if_not_exception_type(local_llm.LocalLLMError),
+        retry=retry_if_exception(_worth_retrying),
         reraise=True,
     )
     def chat(self, messages: list, system: str = "") -> str:
@@ -74,14 +85,23 @@ class LLMClient:
         if system:
             full.append({"role": "system", "content": system})
         full.extend(messages)
+        return self._ask(full, config.llm_max_tokens, config.llm_temperature)
+
+    def _ask(self, messages: list, max_tokens: int, temperature: float) -> str:
+        """Groq's reply; `max_tokens` is the length wanted for the reply
+        itself. Raises on any failure."""
+        thinks = "gpt-oss" in self.model
         resp = self._client.chat.completions.create(
-            messages    = full,
-            model       = self.model,
-            temperature = config.llm_temperature,
-            max_tokens  = config.llm_max_tokens,
-            timeout     = config.llm_timeout_sec,
-        )
-        return resp.choices[0].message.content
+            messages=messages, model=self.model, temperature=temperature,
+            max_completion_tokens=max_tokens + (_GROQ_THINKING_ROOM if thinks else 0),
+            timeout=config.llm_timeout_sec,
+            **({"reasoning_effort": "low", "include_reasoning": False} if thinks else {}))
+        choice = resp.choices[0]
+        text = (choice.message.content or "").strip()
+        if getattr(choice, "finish_reason", None) == "length":
+            logger.warning("Groq's reply was cut off at its length limit (%s)", max_tokens)
+            text = whole_sentences(text)
+        return text
 
     def chat_safe(
         self,
@@ -175,18 +195,10 @@ class LLMClient:
         from app.ai.local_llm import assert_cloud_allowed
         assert_cloud_allowed("Groq")
         try:
-            resp = self._client.chat.completions.create(
-                messages=[
-                    {"role": "system", "content": system},
-                    {"role": "user",   "content": user},
-                ],
-                model       = self.model,
-                temperature = 0.15,
-                max_tokens  = max_tokens,
-            )
-            return resp.choices[0].message.content
+            return self._ask([{"role": "system", "content": system},
+                              {"role": "user", "content": user}], max_tokens, 0.15)
         except Exception as e:
-            logger.warning(f"Groq report call failed: {e}")
+            provider_failed("Groq", e)
             return None
 
     def _gemini(self, system: str, user: str,
@@ -198,7 +210,7 @@ class LLMClient:
                 [user], system=system, max_output_tokens=max_tokens,
                 timeout_sec=60)
         except Exception as e:
-            logger.warning(f"Gemini call failed: {e}")
+            provider_failed("Gemini", e)
             return None
 
     @staticmethod

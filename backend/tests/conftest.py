@@ -121,6 +121,17 @@ def _fresh_billing_state(tmp_path_factory):
         store.open(root)
 
 
+@pytest.fixture(autouse=True)
+def _nothing_remembered():
+    """What one server remembers for a while (wrong admin keys by address,
+    the AI failures it has reported) starts empty in each test."""
+    from app.ai import replies
+    from app.services import auth
+    getattr(auth.admin_throttle, "_failures", {}).clear()
+    replies._reported.clear()
+    yield
+
+
 # ── several servers on one database ──────────────────────
 
 _POSTGRES = os.environ.get("TEST_POSTGRES_URL", "").strip()

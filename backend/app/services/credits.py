@@ -565,9 +565,7 @@ def charge(action: str):
     """FastAPI dependency: charge the signed-in account for `action`, and
     refund it if the route fails."""
     def dep(request: Request):
-        from app.services.auth import LOCAL_OWNER
-        user = getattr(request.state, "username", LOCAL_OWNER)
-        admin = bool(getattr(request.state, "is_admin", False))
-        with charging(user, action, admin):
+        from app.services.auth import current_owner, is_admin
+        with charging(current_owner(request), action, is_admin(request)):
             yield
     return dep

@@ -36,7 +36,7 @@ def test_chat_never_reaches_groq_in_privacy_mode(client, uploaded_dataset_id,
     monkeypatch.setattr(local_llm, "generate", lambda *a, **kw: None)
     r = client.post(f"/api/chat/{uploaded_dataset_id}", json={"message": "hi"})
     assert r.status_code == 503
-    assert "LLM_PRIVACY_MODE" in r.json()["detail"]
+    assert "privacy mode" in r.json()["detail"] and "No data was sent" in r.json()["detail"]
 
 
 def test_chat_uses_the_local_model_in_privacy_mode(client, uploaded_dataset_id,
@@ -71,15 +71,24 @@ def test_a_provider_failure_is_reported_not_disguised_as_misunderstanding(
         client, uploaded_dataset_id, monkeypatch):
     from app.ai import llm_client, local_llm
 
+    from app.services import alerts
+
     def down(*a, **kw):
-        raise RuntimeError("rate limited")
+        raise RuntimeError("rate limited for organisation org_123")
+
+    told = []
+    monkeypatch.setattr(alerts, "record_error", lambda *a: told.append(a))
 
     monkeypatch.setattr(config, "groq_api_key", "gsk-x")
     monkeypatch.setattr(llm_client.LLMClient, "chat", down)
     monkeypatch.setattr(local_llm, "generate", lambda *a, **kw: None)
     r = client.post(f"/api/chat/{uploaded_dataset_id}", json={"message": "hi"})
+    # The client is told that the model did not answer; why, which may name
+    # the operator's account, goes to the operator.
     assert r.status_code == 503
-    assert "rate limited" in r.json()["detail"]
+    assert "did not answer" in r.json()["detail"] and "org_123" not in r.text
+    assert [(a[1], a[2], str(a[4])) for a in told] == [
+        ("AI", "Groq", "rate limited for organisation org_123")]
 
 
 def test_rag_embeds_locally_in_privacy_mode(privacy_on, monkeypatch):

@@ -353,13 +353,8 @@ def _figure_unlocked(df: pd.DataFrame, req: ChartRequest) -> dict:
                         req.x, " and ".join(omitted), grouped.attrs["period"]))
         else:
             raise HTTPException(422, f"Unknown chart type '{t}'")
-    except HTTPException:
-        raise
     except KeyError as e:
         raise HTTPException(422, f"Column not found: {e}")
-    except Exception as e:
-        logger.warning("chart build failed", exc_info=True)
-        raise HTTPException(500, f"Chart build failed: {e}")
     return _fig_json(fig)
 
 

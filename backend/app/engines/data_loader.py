@@ -6,6 +6,8 @@ Handles ALL dirty data — original files, not just clean ones.
 Supports: CSV, Excel (multi-sheet), JSON up to 200MB.
 NO Streamlit imports. Always returns LoadResult.
 """
+import io
+import json
 import logging
 import re
 import pandas as pd
@@ -17,6 +19,7 @@ logger = logging.getLogger(__name__)
 
 
 from app.services.dtypes import text_columns
+from app.services.text import IN_JSON, cleaned, decode, marked_encoding
 from app.services.wording import agree, count
 
 
@@ -117,6 +120,11 @@ def load_file(uploaded_file, sheet_name=0) -> LoadResult:
 #  CSV LOADER — handles encoding, separators, dirty headers
 # ══════════════════════════════════════════════════════════
 
+def _not_utf8(encoding: str) -> str:
+    return ("File is not UTF-8; read as {} — check that accented "
+            "characters look right.".format(encoding))
+
+
 def _load_csv(f, warnings: list) -> Optional[pd.DataFrame]:
     """Load CSV — tries multiple encodings and separators.
 
@@ -131,7 +139,6 @@ def _load_csv(f, warnings: list) -> Optional[pd.DataFrame]:
     counted here and reported to the user, because a row that silently
     vanishes changes every total computed from the file.
     """
-    import io
     import warnings as _warnings
 
     encodings  = ["utf-8", "cp1252", "latin-1"]
@@ -142,6 +149,10 @@ def _load_csv(f, warnings: list) -> Optional[pd.DataFrame]:
     # whatever encoding it was given.
     f.seek(0)
     raw = f.read()
+    if marked_encoding(raw) in ("utf-16", "utf-32"):
+        # Excel's "Unicode Text", the usual way to export Hindi from it.
+        # Read as anything else it loads as other characters, not as an error.
+        raw = decode(raw)[0].encode("utf-8", "replace")
 
     def _read(**kw):
         with _warnings.catch_warnings(record=True) as caught:
@@ -164,9 +175,7 @@ def _load_csv(f, warnings: list) -> Optional[pd.DataFrame]:
             if df.shape[1] >= 2:  # at least 2 columns = real CSV
                 df = _restore_leading_zeros(df, raw, enc, sep, warnings)
                 if enc != "utf-8":
-                    warnings.append(
-                        "File is not UTF-8; read as {} — check that accented "
-                        "characters look right.".format(enc))
+                    warnings.append(_not_utf8(enc))
                 if sep != ",":
                     warnings.append("Separator detected: '{}'".format(sep))
                 if skipped:
@@ -204,7 +213,6 @@ def _restore_leading_zeros(df: pd.DataFrame, raw: bytes, enc: str, sep: str,
     joins to the system it came from. Integer columns are read again as
     text, and any column with a zero-padded value keeps its text form.
     """
-    import io
     import warnings as _warnings
     int_cols = [c for c in df.columns if pd.api.types.is_integer_dtype(df[c])]
     if not int_cols:
@@ -259,35 +267,60 @@ def _load_excel(f, sheet_name, warnings: list):
 # ══════════════════════════════════════════════════════════
 
 def _load_json(f, warnings: list) -> Optional[pd.DataFrame]:
-    """Load JSON — handles records, list, and nested formats."""
-    import json
+    """Load JSON — records, lists, nested objects, columns, or one object
+    per line (as logs and exports from databases often are)."""
+    f.seek(0)
+    raw = f.read()
+    text, encoding = decode(raw)
+    if encoding not in ("utf-8", "utf-8-sig"):
+        warnings.append(_not_utf8(encoding))
     try:
-        f.seek(0)
-        data = json.load(f)
-
-        if isinstance(data, list):
-            if data and all(isinstance(r, dict) for r in data):
-                # Nested objects become dotted columns (user.name) instead
-                # of a column of dicts, which no analysis can use.
-                df = pd.json_normalize(data)
-            else:
-                df = pd.DataFrame(data)
-        elif isinstance(data, dict):
-            # Try records format first
-            if any(isinstance(v, list) for v in data.values()):
-                df = pd.DataFrame(data)
-            else:
-                df = pd.DataFrame([data])
-        else:
-            df = pd.read_json(f)
-
-        return _stringify_containers(df, warnings)
-    except Exception:
+        data = json.loads(text)
+    except ValueError as whole:
         try:
-            f.seek(0)
-            return pd.read_json(f)
-        except Exception:
-            return None
+            data = [json.loads(line) for line in text.splitlines() if line.strip()]
+        except ValueError:
+            raise ValueError("it is not valid JSON ({}).".format(whole)) from None
+    if IN_JSON.search(raw):
+        # Half of an emoji, or a NUL: nothing could be saved or shown.
+        data = cleaned(data)
+
+    if isinstance(data, list):
+        if data and all(isinstance(r, dict) for r in data):
+            # Nested objects become dotted columns (user.name) instead
+            # of a column of dicts, which no analysis can use.
+            df = pd.json_normalize(data)
+        else:
+            df = pd.DataFrame(data)
+    elif isinstance(data, dict):
+        df = _json_object(data, warnings)
+    else:
+        raise ValueError("it holds a single value, not a table.")
+    return _stringify_containers(df, warnings)
+
+
+def _json_object(data: dict, warnings: list) -> pd.DataFrame:
+    """The table in a JSON object, which can be laid out in several ways."""
+    lists = {k: v for k, v in data.items()
+             if isinstance(v, list) and v and all(isinstance(r, dict) for r in v)}
+    if lists:
+        # {"status": "ok", "orders": [{…}, {…}]}, as web services answer.
+        name = max(lists, key=lambda k: len(lists[k]))
+        others = ["'{}'".format(k) for k in lists if k != name]
+        warnings.append("Read the list '{}' in this file{}.".format(
+            name, "; {} not included".format(", ".join(others)) if others else ""))
+        return pd.json_normalize(lists[name])
+    if any(isinstance(v, list) for v in data.values()):
+        return pd.DataFrame(data)                    # {"region": […], "sales": […]}
+    rows = list(data.values())
+    if len(rows) > 1 and all(isinstance(r, dict) and r and r.keys() == rows[0].keys()
+                             for r in rows):
+        if all(k.isdigit() for k in rows[0]):
+            # {"region": {"0": …, "1": …}, …}, as pandas writes a table.
+            return pd.read_json(io.StringIO(json.dumps(data)))
+        # {"INV-1": {"amount": …}, "INV-2": {"amount": …}}: a name for each row.
+        return pd.DataFrame.from_dict(data, orient="index").rename_axis("key").reset_index()
+    return pd.json_normalize(data)                   # one record
 
 
 def _stringify_containers(df: pd.DataFrame, warnings: list) -> pd.DataFrame:
@@ -296,7 +329,6 @@ def _stringify_containers(df: pd.DataFrame, warnings: list) -> pd.DataFrame:
     They are unhashable, so value counts, grouping and deduplication all
     raise on a column holding them.
     """
-    import json
     converted = []
     for col in df.columns:
         s = df[col]

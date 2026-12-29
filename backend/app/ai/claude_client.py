@@ -16,6 +16,7 @@ from __future__ import annotations
 import logging
 from typing import List, Optional
 
+from app.ai.replies import THINKING_ROOM, provider_failed, whole_sentences
 from app.config import config
 
 logger = logging.getLogger(__name__)
@@ -60,7 +61,8 @@ def _alternating(messages: List[dict]) -> List[dict]:
 
 def chat(system: str, messages: List[dict], max_tokens: int = 2048,
          effort: str = "low") -> Optional[str]:
-    """Claude's reply to a conversation, or None if it could not answer."""
+    """Claude's reply to a conversation, or None if it could not answer.
+    `max_tokens` is the length wanted for the reply itself."""
     if not is_configured():
         return None
     from app.ai.local_llm import assert_cloud_allowed
@@ -72,7 +74,7 @@ def chat(system: str, messages: List[dict], max_tokens: int = 2048,
     try:
         response = _get().beta.messages.create(
             model=config.claude_model,
-            max_tokens=max_tokens,
+            max_tokens=max_tokens + THINKING_ROOM,
             system=system or anthropic.NOT_GIVEN,
             messages=turns,
             # Effort is the depth/cost lever on current models; "low" suits
@@ -83,17 +85,9 @@ def chat(system: str, messages: List[dict], max_tokens: int = 2048,
             betas=["server-side-fallback-2026-07-01"],
             fallbacks="default",
         )
-    except anthropic.AuthenticationError:
-        logger.error("Claude rejected ANTHROPIC_API_KEY (401)")
-        return None
-    except anthropic.RateLimitError as e:
-        logger.warning("Claude rate limit after retries: %s", e)
-        return None
-    except anthropic.APIStatusError as e:
-        logger.warning("Claude returned HTTP %s: %s", e.status_code, e)
-        return None
-    except anthropic.APIConnectionError as e:
-        logger.warning("Claude could not be reached: %s", e)
+    except (anthropic.APIStatusError, anthropic.APIConnectionError) as e:
+        # A refused key, a rate limit after the SDK's retries, an outage.
+        provider_failed("Claude", e)
         return None
     if response.stop_reason == "refusal":
         logger.warning("Claude declined the request (%s)",
@@ -101,7 +95,8 @@ def chat(system: str, messages: List[dict], max_tokens: int = 2048,
         return None
     text = "".join(b.text for b in response.content if b.type == "text").strip()
     if response.stop_reason == "max_tokens":
-        logger.info("Claude reply hit max_tokens=%s", max_tokens)
+        logger.warning("Claude's reply was cut off at its length limit (%s)", max_tokens)
+        text = whole_sentences(text)
     return text or None
 
 

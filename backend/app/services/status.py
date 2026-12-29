@@ -52,15 +52,27 @@ _STORAGE_PROBLEMS = {
 def problems() -> List[str]:
     """What is wrong with how this server is set up, in words for whoever
     runs it."""
-    from app.services.auth import setup_required
+    from app.services import emails, links
+    from app.services.auth import EXAMPLE_ADMIN_KEY, MIN_ADMIN_KEY, setup_required
     from app.services.user_store import user_store
     out: List[str] = []
+    key = config.effective_admin_key
+    if key == EXAMPLE_ADMIN_KEY:
+        out.append("APP_ADMIN_KEY is still the example from .env.example, which anyone can read, "
+                   "so it is not accepted. Set one of your own: python3 -c \"import secrets; "
+                   "print(secrets.token_urlsafe(32))\"")
+    elif key and len(key) < MIN_ADMIN_KEY:
+        out.append(f"APP_ADMIN_KEY has fewer than {MIN_ADMIN_KEY} characters and could be "
+                   "guessed. It opens every client's account: set a long random one.")
+    if emails.enabled() and not links.known():
+        out.append("Email is set up, but APP_PUBLIC_URL is not: confirmation and password reset "
+                   "emails are not sent, because they need this server's address for their links.")
     if db.enabled():
         try:
             db.engine()
         except Exception as e:
             return [f"The shared database (DATABASE_URL) cannot be reached: {reason(e)}"]
-    if setup_required():
+    if setup_required() and not key:
         out.append("APP_ADMIN_KEY is not set and there are no accounts: every request is "
                    "refused until it is set (REQUIRE_AUTH is on).")
     if config.s3_bucket and not db.enabled():

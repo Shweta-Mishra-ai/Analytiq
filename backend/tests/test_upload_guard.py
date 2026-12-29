@@ -13,6 +13,7 @@ import zipfile
 
 import pandas as pd
 import pytest
+from PIL import Image
 
 from app.services import upload_guard as ug
 from app.services.upload_guard import UploadRejected, check
@@ -33,11 +34,17 @@ def _xlsx(extra=None) -> bytes:
     return out.getvalue()
 
 
+def _picture(kind: str, size=(40, 30)) -> bytes:
+    buf = io.BytesIO()
+    Image.new("RGB", size, "white").save(buf, kind)
+    return buf.getvalue()
+
+
 def test_ordinary_files_pass():
     check("sales.csv", b"region,revenue\nNorth,10\n")
     check("sales.json", b'[{"a": 1}]')
     check("book.xlsx", _xlsx())
-    check("chart.png", b"\x89PNG\r\n\x1a\n" + b"\0" * 32)
+    check("chart.png", _picture("PNG"))
     check("clip.mp4", b"\0\0\0\x18ftypmp42" + b"\0" * 32)
     check("utf16.csv", "a,b\n1,2\n".encode("utf-16"))
 

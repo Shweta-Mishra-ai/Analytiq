@@ -68,12 +68,39 @@ def normalize_url(url: str) -> str:
 
 # ── schema ────────────────────────────────────────────────
 
-from sqlalchemy import (  # noqa: E402  (after the module docstring on purpose)
+import sqlalchemy as sa  # noqa: E402  (after the module docstring on purpose)
+from sqlalchemy import (  # noqa: E402
     BigInteger, Boolean, Column, Float, Index, Integer, LargeBinary, MetaData,
-    String, Table, Text, create_engine, event, select, text, update,
+    Table, create_engine, event, select, text, update,
 )
 from sqlalchemy.engine import Connection, Engine  # noqa: E402
 from sqlalchemy.exc import DBAPIError, OperationalError  # noqa: E402
+
+from app.services.text import usable  # noqa: E402
+
+
+class _Storable(sa.types.TypeDecorator):
+    """Text, with the two kinds of character Postgres refuses (NUL, half of
+    an emoji) replaced on the way in, in what is stored and in what is
+    looked up. One in a username or a file name was an error 500 there and
+    nowhere else."""
+
+    impl = sa.Text
+    cache_ok = True
+
+    def process_bind_param(self, value, dialect):
+        return usable(value) if isinstance(value, str) else value
+
+
+class String(_Storable):
+    impl = sa.String
+    cache_ok = True
+
+
+class Text(_Storable):
+    impl = sa.Text
+    cache_ok = True
+
 
 metadata = MetaData()
 

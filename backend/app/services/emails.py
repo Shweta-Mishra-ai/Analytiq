@@ -61,8 +61,9 @@ def check_address(email: str) -> str:
     email = (email or "").strip()
     if not email:
         raise HTTPException(422, "An email address is required.")
-    if (len(email) > 200 or email.count("@") != 1 or " " in email
-            or "." not in email.split("@")[1]):
+    if (len(email) > 200 or email.count("@") != 1 or "." not in email.split("@")[1]
+            # A line break would end the header of the message it goes into.
+            or any(c.isspace() or not c.isprintable() for c in email)):
         raise HTTPException(422, "That email address does not look right.")
     if email.split("@")[1].lower() in DISPOSABLE_DOMAINS:
         raise HTTPException(422, "Please use a permanent email address, not a "

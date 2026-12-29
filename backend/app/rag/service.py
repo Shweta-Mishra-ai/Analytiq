@@ -9,7 +9,8 @@ import os
 from typing import List, Optional
 
 from app.config import config
-from app.rag.extractors import IMAGE_EXTS, VIDEO_EXTS, extract
+from app.ai.replies import NoModelAvailable, provider_failed
+from app.rag.extractors import IMAGE_EXTS, TABLE_EXTS, VIDEO_EXTS, extract
 from app.rag.vector_store import KnowledgeBase
 
 logger = logging.getLogger(__name__)
@@ -51,7 +52,7 @@ def file_kind(filename: str) -> str:
         return "image"
     if ext in VIDEO_EXTS:
         return "video"
-    if ext in (".csv", ".tsv"):
+    if ext in TABLE_EXTS:
         return "table"
     return "document"
 
@@ -86,7 +87,8 @@ def check_ingest_limits(kb: KnowledgeBase, new_chunks: int, replacing: bool = Fa
 
 
 def ingest_file(kb: KnowledgeBase, filename: str, data: bytes) -> dict:
-    passages = extract(filename, data)
+    notes: List[str] = []
+    passages = extract(filename, data, notes)
     if not passages:
         raise ValueError(f"No text could be extracted from {filename}")
     chunks = chunk_passages(passages)
@@ -99,7 +101,7 @@ def ingest_file(kb: KnowledgeBase, filename: str, data: bytes) -> dict:
     replaced = kb.add_chunks(chunks, filename, kind, check)
     preview = passages[0]["text"][:600]
     return {"filename": filename, "kind": kind, "replaced": bool(replaced),
-            "chunks_added": len(chunks), "preview": preview,
+            "chunks_added": len(chunks), "preview": preview, "notes": notes,
             "chunks_total": len(kb.chunks),
             "chunks_limit": config.rag_max_chunks_per_kb}
 
@@ -115,7 +117,7 @@ def _gemini_generate(system: str, user: str, max_tokens: int = 2048) -> Optional
             [user], system=system, max_output_tokens=max_tokens,
             timeout_sec=60).strip() or None
     except Exception as e:
-        logger.warning(f"Gemini generation failed: {e}")
+        provider_failed("Gemini", e)
         return None
 
 
@@ -135,10 +137,6 @@ def _groq_generate(system: str, user: str, max_tokens: int = 2048) -> Optional[s
 def _local_generate(system: str, user: str, max_tokens: int = 2048) -> Optional[str]:
     from app.ai import local_llm
     return local_llm.generate(system, user, max_tokens=max_tokens)
-
-
-class NoModelAvailable(RuntimeError):
-    """No language model could be reached; nothing was sent anywhere."""
 
 
 def _generate(system: str, user: str, max_tokens: int = 2048) -> str:

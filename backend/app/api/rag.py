@@ -9,7 +9,7 @@ import logging
 import io
 import time
 
-from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
+from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
@@ -18,7 +18,9 @@ from app.rag import service
 from app.rag.vector_store import rag_store
 from app.services.credits import charge
 from app.services.auth import current_owner
+from app.services.limits import check_storage, media_job
 from app.services.serialize import to_jsonable
+from app.services.uploads import guard_upload, received
 
 logger = logging.getLogger(__name__)
 
@@ -77,35 +79,22 @@ def delete_kb(kb_id: str, owner: str = Depends(current_owner)):
     return {"deleted": kb_id}
 
 
-def _process_kb_upload(kb, name: str, data: bytes) -> dict:
-    """Heavy extraction/embedding — runs in the threadpool."""
-    from app.api.datasets import guard_upload
-    guard_upload(name, data)
-    kind = service.file_kind(name)
-    if kind in ("image", "video") and not config.gemini_api_key:
-        raise HTTPException(
-            503, "GEMINI_API_KEY must be configured to analyze images/video")
-    try:
-        result = service.ingest_file(kb, name, data)
-    except service.KbLimitError as e:
-        raise HTTPException(413, str(e))
-    except ValueError as e:
-        raise HTTPException(422, str(e))
-    except RuntimeError as e:
-        raise HTTPException(503, str(e))
-    return to_jsonable(result)
-
-
 @router.post("/kb/{kb_id}/files")
-async def upload_file(kb_id: str, file: UploadFile = File(...),
-                       owner: str = Depends(current_owner)):
-    from starlette.concurrency import run_in_threadpool
-    # Reading it can mean fetching tens of megabytes: off the event loop.
-    kb = await run_in_threadpool(_kb_or_404, owner, kb_id)
-    from app.api.datasets import read_capped
-    data = await read_capped(file, config.max_media_mb)
-    name = file.filename or f"upload-{int(time.time())}"
-    return await run_in_threadpool(_process_kb_upload, kb, name, data)
+def upload_file(kb_id: str, file: UploadFile = File(...), owner: str = Depends(current_owner)):
+    incoming = received(file, f"upload-{int(time.time())}", config.max_media_mb)
+    kb = _kb_or_404(owner, kb_id)
+    check_storage(owner, incoming.size, dataset=False)
+    with media_job("file", owner):
+        data = incoming.read()
+        guard_upload(incoming.name, data)
+        try:
+            return to_jsonable(service.ingest_file(kb, incoming.name, data))
+        except service.KbLimitError as e:
+            raise HTTPException(413, str(e))
+        except ValueError as e:
+            raise HTTPException(422, str(e))
+        except service.NoModelAvailable as e:
+            raise HTTPException(503, str(e))
 
 
 @router.delete("/kb/{kb_id}/files")

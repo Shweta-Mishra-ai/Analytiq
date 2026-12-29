@@ -33,18 +33,25 @@ directly:
 """
 from __future__ import annotations
 
+import io
 import logging
 import queue
 import threading
 import time
 from typing import Any, Optional
 
+from app.ai.replies import THINKING_ROOM, CutOff, whole_sentences
 from app.config import config
 
 logger = logging.getLogger(__name__)
 
 _client = None
 _client_key: Optional[str] = None
+
+# Google's documentation gives 3,072 pixels as the most its models look at;
+# anything above that is scaled down there, after being sent.
+MAX_SIDE = 4096
+_PNG_BYTES = 8 * 2 ** 20
 
 
 def is_configured() -> bool:
@@ -101,10 +108,12 @@ def _run_with_hard_timeout(fn, timeout_sec: float):
 def generate_text(contents: list, system: Optional[str] = None,
                    json_mode: bool = False, max_output_tokens: int = 2048,
                    timeout_sec: float = 60) -> str:
-    """contents: list of str / PIL.Image / uploaded-file objects (the SDK
-    auto-converts PIL images and accepts File objects from upload_file()
-    directly in this list, same as the old SDK did). Raises on any
-    failure — callers decide how to surface that.
+    """contents: list of str / PIL.Image (see photo()) / uploaded-file
+    objects from upload_file(). Raises on any failure — callers decide how
+    to surface that; CutOff when the reply reached its length limit and
+    nothing whole can be made of it.
+
+    `max_output_tokens` is the length wanted for the reply itself.
 
     No sampling parameters are sent. From Gemini 3.6 on, temperature,
     top_p and top_k are deprecated: ignored by gemini-3.6-flash and
@@ -117,12 +126,14 @@ def generate_text(contents: list, system: Optional[str] = None,
 
     from google.genai import types
     cfg_kwargs: dict[str, Any] = {
-        "max_output_tokens": max_output_tokens,
+        "max_output_tokens": max_output_tokens + THINKING_ROOM,
     }
     if system:
         cfg_kwargs["system_instruction"] = system
     if json_mode:
         cfg_kwargs["response_mime_type"] = "application/json"
+
+    contents = [_picture_part(c) if hasattr(c, "getbands") else c for c in contents]
 
     def _call():
         resp = client.models.generate_content(
@@ -130,9 +141,71 @@ def generate_text(contents: list, system: Optional[str] = None,
             contents=contents,
             config=types.GenerateContentConfig(**cfg_kwargs),
         )
-        return resp.text or ""
+        return resp.text or "", _finish_reason(resp)
 
-    return _run_with_hard_timeout(_call, timeout_sec)
+    text, finish = _run_with_hard_timeout(_call, timeout_sec)
+    if finish == "MAX_TOKENS":
+        logger.warning("Gemini's reply was cut off at its length limit (%s)", max_output_tokens)
+        # Half a JSON document is no use to anyone.
+        text = "" if json_mode else whole_sentences(text)
+        if not text:
+            raise CutOff("the reply reached its length limit before it was complete")
+    return text
+
+
+def _finish_reason(resp) -> str:
+    candidates = getattr(resp, "candidates", None)
+    reason = getattr(candidates[0], "finish_reason", None) if candidates else None
+    return str(getattr(reason, "value", reason) or "")
+
+
+# ── pictures ──────────────────────────────────────────────
+
+def photo(data: bytes):
+    """A picture ready to be read by a model: upright, since phones store
+    what the sensor saw and note the turn beside it, and no larger than a
+    model looks at. ValueError if it cannot be opened."""
+    from PIL import Image, ImageOps
+    try:
+        img = Image.open(io.BytesIO(data))
+        kind = img.format
+        img.draft("RGB", (MAX_SIDE, MAX_SIDE))        # a huge JPEG is decoded smaller
+        img = ImageOps.exif_transpose(img)
+        img.thumbnail((MAX_SIDE, MAX_SIDE))
+    except Exception as e:
+        logger.info("a picture could not be opened: %s", e)
+        raise ValueError("The picture is damaged and cannot be opened.")
+    img.format = kind
+    return img
+
+
+def _picture_part(img):
+    """A picture as it is sent. Left to itself the SDK turns every one into
+    a PNG, which makes a phone photo several times larger."""
+    from google.genai import types
+    kind, img = img.format, _on_paper(img)
+    out = io.BytesIO()
+    if kind not in ("JPEG", "MPO", "WEBP"):
+        img.save(out, "PNG")
+        if out.tell() <= _PNG_BYTES:
+            return types.Part.from_bytes(data=out.getvalue(), mime_type="image/png")
+        out = io.BytesIO()
+    img.save(out, "JPEG", quality=92)
+    return types.Part.from_bytes(data=out.getvalue(), mime_type="image/jpeg")
+
+
+def _on_paper(img):
+    """In grey or colour, with see-through parts white: black text on a
+    transparent background is otherwise black on black."""
+    from PIL import Image
+    if img.mode.startswith("I"):                      # 16 bits per pixel, from scanners
+        img = img.point(lambda v: v * (1 / 256)).convert("L")
+    if img.mode in ("LA", "PA", "RGBA") or "transparency" in img.info:
+        img = img.convert("RGBA")
+        paper = Image.new("RGBA", img.size, "white")
+        paper.alpha_composite(img)
+        return paper.convert("RGB")
+    return img if img.mode in ("L", "RGB") else img.convert("RGB")
 
 
 def upload_file(path: str, timeout_sec: float = 300):

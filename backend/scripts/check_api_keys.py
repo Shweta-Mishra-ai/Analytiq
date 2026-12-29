@@ -42,6 +42,15 @@ except ImportError:
 
 HARD_TIMEOUT_SEC = 20  # wall-clock cap, independent of whatever the SDK does
 
+# The models the app uses, so that a retired one shows here: the same
+# settings and defaults as app/config.py (tests/test_ai_clients.py compares
+# them). Current models think before they answer, and a limit of a few
+# tokens leaves them none for the answer.
+GROQ_MODEL = (os.environ.get("GROQ_MODEL") or os.environ.get("LLM_MODEL")
+              or "openai/gpt-oss-120b").strip()
+GEMINI_MODEL = (os.environ.get("GEMINI_MODEL") or "gemini-3.6-flash").strip()
+ROOM_TO_THINK = 1024
+
 
 def _with_hard_timeout(fn, *args) -> tuple[bool, str]:
     """Runs fn in a daemon thread and gives up after HARD_TIMEOUT_SEC no
@@ -78,14 +87,14 @@ def check_groq(key: str) -> tuple[bool, str]:
         t0 = time.time()
         client = Groq(api_key=key)
         resp = client.chat.completions.create(
-            model="llama-3.1-8b-instant",
+            model=GROQ_MODEL,
             messages=[{"role": "user", "content": "Reply with exactly: OK"}],
-            max_tokens=5,
+            max_completion_tokens=ROOM_TO_THINK,
             timeout=15,
         )
         text = (resp.choices[0].message.content or "").strip()
         ms = int((time.time() - t0) * 1000)
-        return True, f"responded in {ms}ms (model said: {text!r})"
+        return True, f"{GROQ_MODEL} responded in {ms}ms (it said: {text!r})"
     except Exception as e:
         return False, f"{type(e).__name__}: {e}"
 
@@ -102,13 +111,13 @@ def check_gemini(key: str) -> tuple[bool, str]:
         t0 = time.time()
         client = genai.Client(api_key=key)
         resp = client.models.generate_content(
-            model="gemini-3.6-flash",
+            model=GEMINI_MODEL,
             contents="Reply with exactly: OK",
-            config=types.GenerateContentConfig(max_output_tokens=5),
+            config=types.GenerateContentConfig(max_output_tokens=ROOM_TO_THINK),
         )
         text = (resp.text or "").strip()
         ms = int((time.time() - t0) * 1000)
-        return True, f"responded in {ms}ms (model said: {text!r})"
+        return True, f"{GEMINI_MODEL} responded in {ms}ms (it said: {text!r})"
     except Exception as e:
         return False, f"{type(e).__name__}: {e}"
 
@@ -117,11 +126,11 @@ def main() -> int:
     groq_key = os.environ.get("GROQ_API_KEY", "").strip()
     gemini_key = os.environ.get("GEMINI_API_KEY", "").strip()
 
-    print("Checking GROQ_API_KEY  (powers Chat copilot + chart narratives)...")
+    print("Checking GROQ_API_KEY  (powers AI chat and report text)...")
     groq_ok, groq_msg = _with_hard_timeout(check_groq, groq_key)
     print(f"  {'✅' if groq_ok else '❌'} {groq_msg}")
 
-    print("\nChecking GEMINI_API_KEY (powers RAG, image/video-to-dataset)...")
+    print("\nChecking GEMINI_API_KEY (powers document answers, pictures and videos, report text)...")
     gemini_ok, gemini_msg = _with_hard_timeout(check_gemini, gemini_key)
     print(f"  {'✅' if gemini_ok else '❌'} {gemini_msg}")
 

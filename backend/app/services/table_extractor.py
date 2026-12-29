@@ -9,20 +9,29 @@ the full pipeline (quality, dashboard, EDA, ML, reports).
 """
 from __future__ import annotations
 
-import io
 import json
 import logging
 import os
 import re
 import tempfile
+import time
 
 import pandas as pd
 
+from app.ai.replies import CutOff, NoModelAvailable, provider_failed
 from app.config import config
 from app.services.dtypes import is_text_dtype
+from app.services.text import cleaned
 from app.services.wording import agree, count
 
 logger = logging.getLogger(__name__)
+
+# A table of 400 rows by 8 columns is about 25,000 tokens of JSON. At the
+# 2,048 allowed before, any table over some 35 rows came back unfinished and
+# the picture was blamed for it.
+_TABLE_TOKENS = 32_768
+_IMAGE_SEC = 180
+_VIDEO_SEC = 420
 
 EXTRACT_PROMPT = """You are a precise data-extraction engine.
 The image contains one or more data tables. Extract the LARGEST / primary table.
@@ -93,32 +102,38 @@ def _parse_extraction_json(raw: str) -> dict:
         "The model returned an unreadable response — try a clearer image/video")
 
 
-def extract_table_from_image(filename: str, data: bytes) -> tuple[pd.DataFrame, list[str]]:
-    """Image bytes → (DataFrame, extraction_warnings). Raises
-    ExtractionError with a clear, user-facing message on every failure mode."""
+def _require_model() -> None:
     if not config.gemini_api_key:
-        raise ExtractionError(
-            "GEMINI_API_KEY must be configured to extract tables from images")
+        logger.info("a table in a picture or video was refused: GEMINI_API_KEY is not set")
+        raise NoModelAvailable("Reading tables from pictures and videos is not switched on for "
+                               "this workspace.")
 
+
+def extract_table_from_image(filename: str, data: bytes,
+                             timeout_sec: float = _IMAGE_SEC) -> tuple[pd.DataFrame, list[str]]:
+    """Image bytes → (DataFrame, extraction_warnings). Raises
+    ExtractionError when this picture is the problem and NoModelAvailable
+    when the model is, both in words for the person who uploaded it."""
+    _require_model()
     from app.ai import gemini_client
-    from PIL import Image
 
     try:
-        img = Image.open(io.BytesIO(data))
-        img.load()
-    except Exception:
-        raise ExtractionError(f"'{filename}' is not a readable image")
-
+        picture = gemini_client.photo(data)
+    except ValueError as e:
+        raise ExtractionError(str(e))
     try:
-        raw = gemini_client.generate_text(
-            [EXTRACT_PROMPT, img], json_mode=True,
-            timeout_sec=60)
+        raw = gemini_client.generate_text([EXTRACT_PROMPT, picture], json_mode=True,
+                                          max_output_tokens=_TABLE_TOKENS,
+                                          timeout_sec=timeout_sec)
+    except CutOff:
+        raise ExtractionError("This table is too long to read in one picture. Upload it as "
+                              "several pictures, or export it as CSV or Excel.")
     except Exception as e:
-        logger.warning(f"Gemini extraction call failed: {e}")
-        raise ExtractionError(f"Table extraction failed: {e}")
+        provider_failed("Gemini", e)
+        raise NoModelAvailable("The AI model that reads pictures did not answer. Please try "
+                               "again in a few minutes.")
 
-    payload = _parse_extraction_json(raw)
-    return table_json_to_df(payload)
+    return table_json_to_df(cleaned(_parse_extraction_json(raw)))
 
 
 def extract_table_from_video(filename: str, data: bytes, ext: str) -> tuple[pd.DataFrame, list[str]]:
@@ -134,12 +149,8 @@ def extract_table_from_video(filename: str, data: bytes, ext: str) -> tuple[pd.D
     position becomes its own frame with its own rows, merged together)
     better than a single video-understanding pass would.
 
-    Raises ExtractionError with a clear, user-facing message on every
-    failure mode."""
-    if not config.gemini_api_key:
-        raise ExtractionError(
-            "GEMINI_API_KEY must be configured to extract tables from video")
-
+    Raises as extract_table_from_image does."""
+    _require_model()
     from app.services.video_frames import (FrameExtractionError,
                                            extract_table_frames_with_budget)
 
@@ -157,12 +168,22 @@ def extract_table_from_video(filename: str, data: bytes, ext: str) -> tuple[pd.D
 
     results: list[tuple[pd.DataFrame, list[str]]] = []
     frame_errors: list[str] = []
+    no_answer = None
+    give_up = time.monotonic() + _VIDEO_SEC
     for i, frame_bytes in enumerate(frames):
+        left = give_up - time.monotonic()
+        if left < 10:
+            break                     # reported below as frames not read
         try:
-            results.append(extract_table_from_image(f"{filename} (frame {i+1})", frame_bytes))
+            results.append(extract_table_from_image(
+                f"{filename} (frame {i+1})", frame_bytes, timeout_sec=min(left, _IMAGE_SEC)))
         except ExtractionError as e:
             frame_errors.append(str(e))
+        except NoModelAvailable as e:
+            no_answer = e
 
+    if not results and no_answer:
+        raise no_answer
     if not results:
         # every frame failed — surface the most informative message rather
         # than a generic one, since this usually means no frame clearly

@@ -7,7 +7,7 @@ from __future__ import annotations
 import logging
 
 import json
-from typing import List, Optional
+from typing import List
 
 import plotly.io as pio
 from fastapi import APIRouter, Depends, HTTPException
@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from app.ai.llm_client import get_client
 from app.ai.prompt_builder import build_chat_system_prompt
+from app.ai.replies import provider_failed
 from app.ai.response_parser import parse_tool_call
 from app.ai.tool_dispatcher import dispatch
 from app.config import config
@@ -56,69 +57,53 @@ def chat_available() -> bool:
                 or local_llm.is_configured())
 
 
+_NO_ANSWER = ("The AI model did not answer. Please try again in a few minutes. You were not "
+              "charged for this question.")
+# Clients read this, not the operator: it says what they can do. The settings
+# that would switch chat on are in docs/OPERATIONS.md.
+_NOT_ON = ("Chat is not switched on for this workspace. You can ask questions about your data "
+           "from your own Claude account instead: see Account, 'Use Analytiq in Claude'.")
+_PRIVATE = ("This workspace is in privacy mode: only an AI model of its own may answer, and none "
+            "did. No data was sent anywhere.")
+
+
 def _complete(system: str, messages: list[dict]) -> str:
-    """The model's reply, from the provider this deployment allows.
+    """The model's reply, from the first provider this deployment allows that
+    gives one. HTTPException 503, in words for the client, when none does;
+    why is on the operator's screen.
 
     The system prompt carries the dataset's schema and sample rows, so this
     is client data leaving the machine. In privacy mode only the local model
     may see it; before, the route called Groq unconditionally and privacy
     mode did not apply to chat at all.
     """
-    from app.ai import local_llm
+    from app.ai import claude_client, local_llm
+    private = local_llm.privacy_mode()
 
-    def _local() -> str | None:
-        transcript = "\n".join(f"{m['role']}: {m['content']}" for m in messages[:-1])
-        user = ((f"Conversation so far:\n{transcript}\n\n" if transcript else "")
-                + f"Current request: {messages[-1]['content']}")
-        return local_llm.generate(system, user, max_tokens=config.llm_max_tokens)
-
-    if local_llm.privacy_mode():
-        text = _local()
-        if not text:
-            raise HTTPException(
-                503, "LLM_PRIVACY_MODE is on and no local model answered. Set "
-                     "LOCAL_LLM_URL and LOCAL_LLM_MODEL to use chat. No data "
-                     "was sent anywhere.")
-        return text
-
-    from app.ai import claude_client
-    if claude_client.is_configured():
+    if not private and claude_client.is_configured():
         text = claude_client.chat(system, messages, max_tokens=config.llm_max_tokens)
         if text:
             return text
-
-    if config.groq_api_key:
+    if not private and config.groq_api_key:
         try:
-            return get_client(config.groq_api_key).chat(messages, system)
+            text = get_client(config.groq_api_key).chat(messages, system)
+            if text:
+                return text
         except Exception as e:
             # A provider outage, bad key or rate limit used to come back as
             # "Couldn't understand", blaming the user's wording.
-            logger.error(f"Chat LLM call failed: {e}")
-            text = _local()
-            if text:
-                return text
-            raise HTTPException(503, f"The language model did not respond: {e}")
+            provider_failed("Groq", e)
 
-    text = _local()
+    transcript = "\n".join(f"{m['role']}: {m['content']}" for m in messages[:-1])
+    text = local_llm.generate(
+        system, (f"Conversation so far:\n{transcript}\n\n" if transcript else "")
+        + f"Current request: {messages[-1]['content']}", max_tokens=config.llm_max_tokens)
     if text:
         return text
-    if local_llm.is_configured():
-        # A configured model that is down or answered nothing was reported
-        # as "no language model is configured", sending people to fix
-        # settings that were already right.
-        raise HTTPException(
-            503, f"The local language model at {config.local_llm_url} did not answer "
-                 "(it may not be running, or it returned an empty reply).")
-    if claude_client.is_configured():
-        raise HTTPException(
-            503, "Claude did not answer (see the server log for the reason: key, "
-                 "rate limit or connection) and no other model is configured.")
-    # Clients read this, not the operator: it says what they can do. The
-    # settings that would switch chat on are in docs/OPERATIONS.md.
-    raise HTTPException(
-        503, "Chat is not switched on for this workspace. You can ask questions "
-             "about your data from your own Claude account instead: see Account, "
-             "'Use Analytiq in Claude'.")
+    # A configured model that is down was once reported as "not configured",
+    # sending people to fix settings that were already right.
+    raise HTTPException(503, _PRIVATE if private else
+                        _NO_ANSWER if chat_available() else _NOT_ON)
 
 
 @router.post("/{ds_id}")

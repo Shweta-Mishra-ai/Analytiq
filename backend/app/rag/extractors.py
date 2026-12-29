@@ -13,16 +13,18 @@ from __future__ import annotations
 import io
 import logging
 import os
-from typing import List
+from typing import List, Optional
 
+from app.ai.replies import NoModelAvailable, provider_failed
 from app.config import config
+from app.services.text import decode, usable
 
 logger = logging.getLogger(__name__)
 
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}
 VIDEO_EXTS = {".mp4", ".mov", ".webm", ".avi", ".mkv"}
 TEXT_EXTS = {".txt", ".md", ".log"}
-TABLE_EXTS = {".csv", ".tsv"}
+TABLE_EXTS = {".csv", ".tsv", ".xlsx", ".xls", ".json"}
 
 IMAGE_PROMPT = """You are a senior data analyst. Analyze this image thoroughly:
 1. Describe what the image shows.
@@ -40,91 +42,155 @@ VIDEO_PROMPT = """You are a senior data analyst. Analyze this video:
 Be factual — never invent values that are not shown or said."""
 
 
-def extract(filename: str, data: bytes) -> List[dict]:
+def extract(filename: str, data: bytes, notes: Optional[List[str]] = None) -> List[dict]:
+    """The passages in a file. ValueError says why it cannot be read, in
+    words for the person who uploaded it. What was left out of a file that
+    could be read is added to `notes`."""
+    notes = [] if notes is None else notes
     ext = os.path.splitext(filename.lower())[1]
     if ext == ".pdf":
-        return _pdf(filename, data)
+        return _pdf(filename, data, notes)
     if ext == ".docx":
         return _docx(filename, data)
     if ext in TEXT_EXTS:
         return _plain(filename, data)
     if ext in TABLE_EXTS:
-        return _table(filename, data)
+        return _table(filename, data, notes)
     if ext in IMAGE_EXTS:
         return _image(filename, data)
     if ext in VIDEO_EXTS:
         return _video(filename, data, ext)
-    raise ValueError(f"Unsupported file type: {ext}")
+    raise ValueError("Files of this type{} cannot be read here. Upload a PDF, Word (.docx), "
+                     "text, CSV, Excel, picture or video file.".format(f" ({ext})" if ext else ""))
 
 
 # ── documents ────────────────────────────────────────────
 
-def _pdf(name: str, data: bytes) -> List[dict]:
-    import pypdfium2 as pdfium
-    doc = pdfium.PdfDocument(data)
-    out = []
-    try:
-        for i, page in enumerate(doc):
-            text = page.get_textpage().get_text_bounded() or ""
-            if text.strip():
-                out.append({"text": text.strip(), "source": name,
-                            "locator": f"page {i + 1}"})
-    finally:
-        doc.close()
+def _pdf(name: str, data: bytes, notes: List[str]) -> List[dict]:
+    from app.rag.pdf_text import pages_of
+    pages = pages_of(data)
+    out = [{"text": usable(text), "source": name, "locator": f"page {i}"}
+           for i, text in enumerate(pages, 1) if text]
+    blank = len(pages) - len(out)
+    if not out:
+        raise ValueError(
+            "This PDF holds no text: its pages are pictures, as from a scanner. Run text "
+            "recognition (OCR) on it first" + (
+                ", or upload its pages as pictures." if config.gemini_api_key else "."))
+    if blank:
+        notes.append("{} of {} pages hold no text (they are blank, or pictures as from a "
+                     "scanner) and cannot be searched.".format(blank, len(pages)))
     return out
 
 
 def _docx(name: str, data: bytes) -> List[dict]:
     import docx
-    d = docx.Document(io.BytesIO(data))
-    parts = [p.text for p in d.paragraphs if p.text.strip()]
-    for t in d.tables:
-        for row in t.rows:
-            parts.append(" | ".join(c.text.strip() for c in row.cells))
-    text = "\n".join(parts)
+    from docx.table import Table
+    try:
+        blocks = list(docx.Document(io.BytesIO(data)).iter_inner_content())
+    except Exception as e:
+        logger.info("a Word file could not be opened: %s", e)
+        raise ValueError("This Word document is damaged and cannot be opened.")
+    parts = []
+    # In the order of the document: a table belongs with the text above it.
+    for block in blocks:
+        if isinstance(block, Table):
+            for row in block.rows:
+                cells, seen = [], set()
+                for c in row.cells:                  # a merged cell comes once per column
+                    if c._tc not in seen:
+                        seen.add(c._tc)
+                        cells.append(c.text.strip())
+                parts.append(" | ".join(cells))
+        elif block.text.strip():
+            parts.append(block.text)
+    text = usable("\n".join(parts))
     return [{"text": text, "source": name, "locator": "document"}] if text.strip() else []
 
 
 def _plain(name: str, data: bytes) -> List[dict]:
-    text = data.decode("utf-8", errors="replace")
+    text = usable(decode(data)[0])
     return [{"text": text, "source": name, "locator": "file"}] if text.strip() else []
 
 
-def _table(name: str, data: bytes) -> List[dict]:
-    import pandas as pd
-    sep = "\t" if name.lower().endswith(".tsv") else ","
-    df = pd.read_csv(io.BytesIO(data), sep=sep, on_bad_lines="skip")
-    desc = [f"Table {name}: {len(df)} rows, columns: {', '.join(map(str, df.columns))}"]
-    num = df.select_dtypes(include="number")
-    if not num.empty:
-        desc.append("Numeric summary:\n" + num.describe().round(2).to_string())
-    # keep a readable sample of rows so RAG can quote actual data
-    desc.append("Sample rows:\n" + df.head(50).to_string(index=False))
-    return [{"text": "\n\n".join(desc), "source": name, "locator": "table"}]
+# ── tables ────────────────────────────────────────────────
+
+_MAX_TABLE_CHARS = 300_000
+_MAX_SHEETS = 20
+
+
+def _table(name: str, data: bytes, notes: List[str]) -> List[dict]:
+    """A table, read as the dataset upload reads it: its encoding and
+    separator are found, and every sheet of a workbook is included."""
+    from app.engines.data_loader import load_file
+    from app.services.uploads import FileShim
+    first = load_file(FileShim(name, data))
+    if not first.success:
+        raise ValueError(first.error)
+    sheets = first.sheet_names[:_MAX_SHEETS]
+    if len(first.sheet_names) > len(sheets):
+        notes.append("Only the first {} of {} sheets were read.".format(
+            len(sheets), len(first.sheet_names)))
+    if len(sheets) < 2:
+        return [_table_passage(name, name, first.df, "table", notes)]
+    out = []
+    for i, sheet in enumerate(sheets):
+        got = first if i == 0 else load_file(FileShim(name, data), sheet_name=i)
+        if got.success:                               # an empty sheet has nothing to say
+            out.append(_table_passage(name, f"{name}, sheet {sheet}", got.df,
+                                      f"sheet {sheet}", notes))
+    return out
+
+
+def _table_passage(source: str, title: str, df, locator: str, notes: List[str]) -> dict:
+    """What a table holds, in words. Every row names its columns: a passage
+    taken from the middle of a printed table was numbers with nothing to say
+    what they are."""
+    parts = ["Table {}: {:,} rows, columns: {}".format(title, len(df),
+                                                       ", ".join(map(str, df.columns)))]
+    numbers = df.select_dtypes(include="number")
+    if not numbers.empty:
+        parts.append("Numeric summary:\n" + numbers.describe().round(2).to_string())
+    rows, size = [], 0
+    for i, row in enumerate(df.itertuples(index=False), 1):
+        line = f"Row {i}: " + "; ".join(
+            f"{c} = {v}" for c, v in zip(df.columns, row) if str(v) not in ("", "nan", "NaT", "None"))
+        size += len(line)
+        if size > _MAX_TABLE_CHARS:
+            notes.append("{}: the first {:,} of {:,} rows can be searched. To analyse all of "
+                         "them, upload the file as a dataset.".format(title, len(rows), len(df)))
+            break
+        rows.append(line)
+    parts.append("\n".join(rows))
+    return {"text": usable("\n\n".join(parts)), "source": source, "locator": locator}
 
 
 # ── media via Gemini ─────────────────────────────────────
 
-def _require_gemini():
+_NOT_NOW = ("The AI model that reads {what}s did not answer. Please try again in a few minutes. "
+            "If it keeps happening, the {what} may be damaged or of a kind it cannot read.")
+
+
+def _require_gemini() -> None:
     if not config.gemini_api_key:
-        raise RuntimeError(
-            "GEMINI_API_KEY is required to analyze images and video")
+        logger.info("a picture or video was refused: GEMINI_API_KEY is not set")
+        raise NoModelAvailable("Reading pictures and videos is not switched on for this "
+                               "workspace.")
 
 
 def _image(name: str, data: bytes) -> List[dict]:
     _require_gemini()
     from app.ai import gemini_client
-    from PIL import Image
-    img = Image.open(io.BytesIO(data))
-    img.load()
+    picture = gemini_client.photo(data)
     try:
-        text = gemini_client.generate_text(
-            [IMAGE_PROMPT, img], timeout_sec=60).strip()
+        text = gemini_client.generate_text([IMAGE_PROMPT, picture], max_output_tokens=8192,
+                                           timeout_sec=120).strip()
     except Exception as e:
-        raise RuntimeError(f"Image analysis failed: {e}")
+        provider_failed("Gemini", e)
+        raise NoModelAvailable(_NOT_NOW.format(what="picture"))
     if not text:
-        raise RuntimeError("Gemini returned no analysis for the image")
-    return [{"text": f"[Image analysis of {name}]\n{text}",
+        raise ValueError("Nothing could be read in this picture.")
+    return [{"text": usable(f"[Image analysis of {name}]\n{text}"),
              "source": name, "locator": "image"}]
 
 
@@ -138,20 +204,18 @@ def _video(name: str, data: bytes, ext: str) -> List[dict]:
         tmp.write(data)
         path = tmp.name
     try:
+        vfile = gemini_client.upload_file(path, timeout_sec=300)
         try:
-            vfile = gemini_client.upload_file(path, timeout_sec=300)
-        except Exception as e:
-            raise RuntimeError(f"Could not process video for analysis: {e}")
-        try:
-            text = gemini_client.generate_text(
-                [VIDEO_PROMPT, vfile], timeout_sec=120).strip()
-        except Exception as e:
-            raise RuntimeError(f"Video analysis failed: {e}")
+            text = gemini_client.generate_text([VIDEO_PROMPT, vfile], max_output_tokens=8192,
+                                               timeout_sec=180).strip()
         finally:
             gemini_client.delete_file(vfile.name)
-        if not text:
-            raise RuntimeError("Gemini returned no analysis for the video")
-        return [{"text": f"[Video analysis of {name}]\n{text}",
-                 "source": name, "locator": "video"}]
+    except Exception as e:
+        provider_failed("Gemini", e)
+        raise NoModelAvailable(_NOT_NOW.format(what="video"))
     finally:
         os.unlink(path)
+    if not text:
+        raise ValueError("Nothing could be made out in this video.")
+    return [{"text": usable(f"[Video analysis of {name}]\n{text}"),
+             "source": name, "locator": "video"}]

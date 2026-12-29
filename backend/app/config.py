@@ -4,7 +4,7 @@ All values overridable via environment variables (.env supported).
 """
 import logging
 from pydantic_settings import BaseSettings
-from pydantic import Field
+from pydantic import AliasChoices, Field
 
 logger = logging.getLogger(__name__)
 
@@ -18,14 +18,14 @@ class AppConfig(BaseSettings):
     anthropic_api_key: str = Field(default="", alias="ANTHROPIC_API_KEY")
     claude_model: str = Field(default="claude-opus-5-5", alias="CLAUDE_MODEL")
     claude_timeout_sec: int = Field(default=90, alias="CLAUDE_TIMEOUT")
-    llm_model: str = "llama-3.3-70b-versatile"
-    # Both of these were already-deprecated/shut-down models as of this
-    # update — gemini-2.0-flash retired June 1, 2026, text-embedding-004
-    # retired January 14, 2026. Any real GEMINI_API_KEY would have been
-    # getting hard 404s from Google for every single call. Current GA
-    # (generally available, production) replacements as of Aug 2026:
-    gemini_model: str = "gemini-3.6-flash"
-    gemini_embed_model: str = "gemini-embedding-001"
+    # Providers retire models a few times a year, and every request for a
+    # retired one fails; the admin screen shows it. These can then be changed
+    # without a new release. (llama-3.3-70b-versatile, the model here before,
+    # was shut down by Groq on 16 August 2026.)
+    llm_model: str = Field(default="openai/gpt-oss-120b",
+                           validation_alias=AliasChoices("GROQ_MODEL", "LLM_MODEL"))
+    gemini_model: str = Field(default="gemini-3.6-flash", alias="GEMINI_MODEL")
+    gemini_embed_model: str = Field(default="gemini-embedding-001", alias="GEMINI_EMBED_MODEL")
     llm_temperature: float = 0.0
     llm_max_tokens: int = 2048
     llm_timeout_sec: int = 20
@@ -60,7 +60,8 @@ class AppConfig(BaseSettings):
     # have. Raise MAX_FILE_MB only with the memory to match (about 20 MB of
     # RAM per MB of file, on top of 700 MB for the app).
     max_file_mb: int = Field(default=50, alias="MAX_FILE_MB")
-    max_media_mb: int = 100          # images / video / documents for RAG
+    # Images, video and documents for a knowledge base.
+    max_media_mb: int = Field(default=100, alias="MAX_MEDIA_MB")
 
     # ── Knowledge base limits ────────────────────────────
     # A knowledge base is held in memory and rewritten to disk on every
@@ -105,6 +106,11 @@ class AppConfig(BaseSettings):
     # for up to HEAVY_JOB_WAIT seconds, then are told the server is busy.
     max_heavy_jobs: int = Field(default=2, alias="MAX_HEAVY_JOBS")
     heavy_job_wait_sec: int = Field(default=90, alias="HEAVY_JOB_WAIT")
+    # Pictures, videos, documents for a knowledge base and files fetched from
+    # a link that are worked on at once. They mostly wait for an AI model or
+    # another server, holding up to MAX_MEDIA_MB each, so they are counted
+    # apart from the jobs above.
+    max_media_jobs: int = Field(default=3, alias="MAX_MEDIA_JOBS")
     # Per client. 0 disables a limit.
     max_storage_mb_per_owner: int = Field(default=1024, alias="MAX_STORAGE_MB")
     max_datasets_per_owner: int = Field(default=50, alias="MAX_DATASETS")
@@ -112,10 +118,15 @@ class AppConfig(BaseSettings):
     min_free_disk_mb: int = Field(default=300, alias="MIN_FREE_DISK_MB")
     # API requests per caller per minute (0 = unlimited).
     rate_limit_per_minute: int = Field(default=300, alias="RATE_LIMIT_PER_MINUTE")
+    # The header that holds the visitor's address, for a host whose proxies
+    # services/callers.py does not recognise. The admin screen shows what the
+    # app takes your own address to be; if that is wrong, set this.
+    client_ip_header: str = Field(default="", alias="CLIENT_IP_HEADER")
     # Shown to clients on error screens and the account page.
     support_email: str = Field(default="", alias="SUPPORT_EMAIL")
     # The address clients reach the app at (https://analytics.example.com):
-    # used in report links and in the Claude connector address.
+    # used in emailed links, report links and the Claude connector address.
+    # Render and Railway say what it is; elsewhere emails need it set.
     public_url: str = Field(default="", alias="APP_PUBLIC_URL")
     # A snapshot of all data every this many hours, kept on the data disk
     # (0 = off), and how many to keep.

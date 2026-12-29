@@ -20,10 +20,12 @@ What this replaced, and why:
 """
 from __future__ import annotations
 
+import contextlib
 import io
 import logging
 import os
 import re
+import threading
 from dataclasses import dataclass, field
 from typing import List, Optional, Tuple
 
@@ -184,6 +186,22 @@ def _rc(T: dict) -> dict:
     return rc
 
 
+_ONE_AT_A_TIME = threading.Lock()
+
+
+@contextlib.contextmanager
+def _drawing(T: dict):
+    """The settings a chart is drawn with. Matplotlib keeps them, and the
+    current figure, for the whole process and says it must not be used by two
+    threads at once: two reports made at the same moment left each other's
+    settings behind."""
+    with _ONE_AT_A_TIME, plt.rc_context(_rc(T)):
+        try:
+            yield
+        finally:
+            plt.close("all")                     # also after a chart that failed
+
+
 def _png(fig) -> bytes:
     buf = io.BytesIO()
     fig.savefig(buf, format="png", dpi=200, bbox_inches="tight", pad_inches=0.08)
@@ -203,7 +221,7 @@ def _bars(T, labels, values, value_label, ref=None, ref_label="",
           percent=False) -> bytes:
     """Horizontal bars, largest at the top: readable for any label length."""
     n = len(values)
-    with plt.rc_context(_rc(T)):
+    with _drawing(T):
         fig, ax = plt.subplots(figsize=(7.6, max(1.6, 0.36 * n + 0.7)))
         y = np.arange(n)[::-1]
         ax.barh(y, values, color=T["accent"], height=0.62)
@@ -462,7 +480,7 @@ def _trend(df, T, metric, date_col) -> Optional[ReportChart]:
     # Each point sits at the start of its month: resampling labels a month
     # by its last day, which put January's value beside the February tick.
     x = monthly.index.to_period("M").to_timestamp()
-    with plt.rc_context(_rc(T)):
+    with _drawing(T):
         fig, ax = plt.subplots(figsize=(7.6, 3.0))
         ax.plot(x, monthly.values, color=T["accent"], linewidth=1.8,
                 marker="o" if len(monthly) <= 24 else None, markersize=3.2)
@@ -500,7 +518,7 @@ def _distribution(df, T, metric) -> Optional[ReportChart]:
     if len(s) < 20:
         return None
     q1, med, q3 = (float(v) for v in s.quantile([0.25, 0.5, 0.75]))
-    with plt.rc_context(_rc(T)):
+    with _drawing(T):
         fig, ax = plt.subplots(figsize=(7.6, 2.9))
         bins = min(30, max(8, int(np.sqrt(len(s)))))
         if s.nunique() <= 25 and pd.api.types.is_integer_dtype(s):
@@ -560,7 +578,7 @@ def _correlations(df, T, measures) -> Optional[ReportChart]:
     n = len(cols)
     from matplotlib.colors import LinearSegmentedColormap
     cmap = LinearSegmentedColormap.from_list("t", [T["negative"], "#FFFFFF", T["accent"]])
-    with plt.rc_context(_rc(T)):
+    with _drawing(T):
         fig, ax = plt.subplots(figsize=(min(7.6, 1.0 * n + 2.4), min(6.0, 0.8 * n + 1.4)))
         ax.imshow(corr.values, cmap=cmap, vmin=-1, vmax=1)
         for i in range(n):

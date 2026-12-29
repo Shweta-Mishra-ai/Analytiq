@@ -23,6 +23,7 @@ import shutil
 import threading
 import time
 from contextlib import contextmanager
+from typing import Optional
 
 from fastapi import HTTPException
 
@@ -34,35 +35,69 @@ logger = logging.getLogger(__name__)
 # ── heavy jobs ───────────────────────────────────────────
 
 class JobGate:
-    def __init__(self, slots: int, wait_sec: float):
+    """Jobs run `slots` at a time and the others wait their turn.
+
+    Each one that waits holds one of the server's 40 worker threads, which
+    every other request needs too. So only `queue` may wait, and the next is
+    told the server is busy at once; and one client has at most `per_client`
+    jobs running or waiting, or a burst from one would take every place.
+    """
+
+    def __init__(self, slots: int, wait_sec: float, queue: Optional[int] = None,
+                 per_client: int = 4):
         self.slots = max(1, int(slots))
         self.wait_sec = wait_sec
+        self.queue = self.slots * 6 if queue is None else queue
+        self.per_client = per_client
         self._sem = threading.BoundedSemaphore(self.slots)
         self._lock = threading.Lock()
+        self._of: dict[str, int] = {}
         self.running = 0
         self.waiting = 0
 
     @contextmanager
-    def job(self, what: str = "request"):
+    def job(self, what: str = "request", client: str = ""):
+        """`client`: whose job it is. "" and "local" (the one user of an
+        install on their own machine) are not limited per client."""
+        counted = client not in ("", "local")
         with self._lock:
+            if counted and self._of.get(client, 0) >= self.per_client:
+                raise HTTPException(
+                    429, "You already have {} analyses in progress. Your {} was not started; "
+                         "please try again when one of them has finished.".format(
+                             self.per_client, what), headers={"Retry-After": "30"})
+            if self.waiting >= self.queue:
+                raise self._busy(what, "the queue is full")
             self.waiting += 1
-        got = self._sem.acquire(timeout=self.wait_sec)
-        with self._lock:
-            self.waiting -= 1
-            if got:
-                self.running += 1
-        if not got:
-            logger.warning("heavy-job queue full: refused a %s after %ss", what, self.wait_sec)
-            raise HTTPException(
-                503, "The server is busy with other analyses. Your {} was not started; "
-                     "please try again in a minute.".format(what),
-                headers={"Retry-After": "60"})
+            if counted:
+                self._of[client] = self._of.get(client, 0) + 1
         try:
-            yield
-        finally:
+            got = self._sem.acquire(timeout=self.wait_sec)
             with self._lock:
-                self.running -= 1
-            self._sem.release()
+                self.waiting -= 1
+                if got:
+                    self.running += 1
+            if not got:
+                raise self._busy(what, f"none finished in {self.wait_sec} s")
+            try:
+                yield
+            finally:
+                with self._lock:
+                    self.running -= 1
+                self._sem.release()
+        finally:
+            if counted:
+                with self._lock:
+                    self._of[client] -= 1
+                    if not self._of[client]:
+                        del self._of[client]
+
+    def _busy(self, what: str, why: str) -> HTTPException:
+        logger.warning("refused a %s: %d jobs running, %s", what, self.slots, why)
+        return HTTPException(
+            503, "The server is busy with other analyses. Your {} was not started; "
+                 "please try again in a minute.".format(what),
+            headers={"Retry-After": "60"})
 
     def stats(self) -> dict:
         with self._lock:
@@ -70,11 +105,18 @@ class JobGate:
 
 
 job_gate = JobGate(config.max_heavy_jobs, config.heavy_job_wait_sec)
+media_gate = JobGate(config.max_media_jobs, config.heavy_job_wait_sec, queue=8)
 
 
-def heavy_job(what: str = "request"):
-    """`with heavy_job("report"):` around work that takes real memory."""
-    return job_gate.job(what)
+def heavy_job(what: str = "request", client: str = ""):
+    """`with heavy_job("report", owner):` around work that takes real memory."""
+    return job_gate.job(what, client)
+
+
+def media_job(what: str = "file", client: str = ""):
+    """The same around pictures, videos, documents and downloads: a lot of
+    memory held for minutes, mostly spent waiting for somebody else."""
+    return media_gate.job(what, client)
 
 
 # ── storage ──────────────────────────────────────────────
@@ -94,20 +136,21 @@ def owner_usage(owner: str) -> dict:
             "max_datasets": config.max_datasets_per_owner}
 
 
-def check_storage(owner: str, incoming_bytes: int) -> None:
+def check_storage(owner: str, incoming_bytes: int, dataset: bool = True) -> None:
     """Refuse an upload that would pass the client's quota or leave the
     disk nearly full. A stored dataset takes about twice its file size
-    (the original and the working copy)."""
+    (the original and the working copy); a knowledge base keeps the text of
+    a file, never more than the file (`dataset=False`)."""
     usage = owner_usage(owner)
     # "local" is the single user of an install on their own machine (open
     # mode, or the local MCP server): their disk, no per-client quota.
     personal = owner == "local"
-    if not personal and config.max_datasets_per_owner \
+    if dataset and not personal and config.max_datasets_per_owner \
             and usage["datasets"] >= config.max_datasets_per_owner:
         raise HTTPException(
             413, "You have {} datasets, the most this account can hold. Delete one "
                  "you no longer need, then upload again.".format(usage["datasets"]))
-    need_mb = incoming_bytes * 2 / 2**20
+    need_mb = incoming_bytes * (2 if dataset else 1) / 2**20
     if not personal and config.max_storage_mb_per_owner and \
             usage["used_mb"] + need_mb > config.max_storage_mb_per_owner:
         raise HTTPException(
@@ -311,34 +354,3 @@ def _make_rate_limiter() -> RateLimiter:
 
 rate_limiter = _make_rate_limiter()
 
-
-
-# ── who is calling, by network ──────────────────────────────────────────
-
-def client_ip(request) -> str:
-    """The caller's address: the connecting one, or, behind a proxy on a
-    private network (Render, Railway, nginx), the last X-Forwarded-For entry,
-    the one the proxy appended (the first is whatever the caller wrote)."""
-    import ipaddress
-    peer = request.client.host if request.client else "unknown"
-    fwd = request.headers.get("x-forwarded-for", "")
-    if fwd:
-        try:
-            behind_proxy = ipaddress.ip_address(peer).is_private
-        except ValueError:
-            behind_proxy = False
-        if behind_proxy:
-            return fwd.split(",")[-1].strip()
-    return peer
-
-
-def network_of(ip: str) -> str:
-    """The network an address belongs to: its /24 (IPv4) or /64 (IPv6).
-    A home or office gets new addresses within these, not outside them."""
-    import ipaddress
-    try:
-        addr = ipaddress.ip_address(ip)
-    except ValueError:
-        return ip
-    prefix = 24 if addr.version == 4 else 64
-    return str(ipaddress.ip_network(f"{ip}/{prefix}", strict=False))

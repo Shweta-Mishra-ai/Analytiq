@@ -35,6 +35,7 @@ import urllib.error
 import urllib.request
 from typing import Optional
 
+from app.ai.replies import provider_failed, whole_sentences, without_thinking
 from app.config import config
 
 logger = logging.getLogger(__name__)
@@ -104,24 +105,23 @@ def generate(system: str, user: str, max_tokens: int = 1024,
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         with opener.open(req, timeout=timeout) as resp:
             body = json.loads(resp.read().decode("utf-8"))
-    except urllib.error.URLError as e:
-        logger.warning("local model at %s unreachable: %s",
-                       config.local_llm_url, e)
-        return None
-    except (TimeoutError, OSError) as e:
-        logger.warning("local model call failed: %s", e)
-        return None
-    except json.JSONDecodeError:
-        logger.warning("local model returned a non-JSON response")
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        # Not running, too slow, or not a model server at that address.
+        provider_failed("Local model", e)
         return None
 
     try:
-        text = body["choices"][0]["message"]["content"]
-    except (KeyError, IndexError, TypeError):
+        choice = body["choices"][0]
+        text = without_thinking(choice["message"]["content"])
+        if choice.get("finish_reason") == "length":
+            logger.warning("the local model's reply was cut off at its length limit (%s)",
+                           max_tokens)
+            text = whole_sentences(text)
+    except (KeyError, IndexError, TypeError, AttributeError):
         logger.warning("local model response had an unexpected shape: %s",
                        str(body)[:200])
         return None
-    return (text or "").strip() or None
+    return text or None
 
 
 def status() -> dict:

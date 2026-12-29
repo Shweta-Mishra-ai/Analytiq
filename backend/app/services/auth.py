@@ -22,8 +22,8 @@ import logging
 import hmac
 import threading
 import time
-from typing import Optional
 
+from fastapi import HTTPException
 from starlette.concurrency import run_in_threadpool
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
@@ -53,16 +53,38 @@ def _open_mode() -> bool:
             and user_store.is_empty())
 
 
+# The value in .env.example. Copied along with the file it is known to
+# everyone who can read the repository: a server with it is locked as if no
+# key were set, never open.
+EXAMPLE_ADMIN_KEY = "choose_a_long_random_key"
+# Shorter than this a key can be guessed; the admin screen says so.
+MIN_ADMIN_KEY = 16
+
+
+def usable_admin_key() -> str:
+    key = config.effective_admin_key
+    return "" if key.strip() == EXAMPLE_ADMIN_KEY else key
+
+
 def setup_required() -> bool:
-    """Sign-in is required but nobody can sign in: no admin key, no
-    accounts. Only REQUIRE_AUTH gets a server into this state."""
-    return (config.require_auth and not config.effective_admin_key
-            and user_store.is_empty())
+    """Sign-in is required but nobody can sign in: no admin key (or only the
+    example one), no accounts."""
+    return ((config.require_auth or bool(config.effective_admin_key))
+            and not usable_admin_key() and user_store.is_empty())
+
+
+class _Refused(Exception):
+    def __init__(self, status: int, message: str, retry_after: int = 0):
+        super().__init__(message)
+        self.status = status
+        self.headers = {"Retry-After": str(retry_after)} if retry_after else None
 
 
 class AuthMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next):
-        path = request.url.path
+        # The path the router will serve. request.url is put together from
+        # the Host header too, which the caller writes.
+        path = request.scope["path"]
         if (not path.startswith("/api")
                 or path in PUBLIC_PATHS
                 # Signed, expiring report links (app/mcp_server.py); the
@@ -71,38 +93,51 @@ class AuthMiddleware(BaseHTTPMiddleware):
                 or request.method == "OPTIONS"):
             return await call_next(request)
 
-        header = request.headers.get("authorization", "")
         from app.services import db
-        if db.enabled():
-            # Looking the account up is a round trip to the database: off the
-            # event loop, or every other request waits for it.
-            who, refusal = await run_in_threadpool(_identify, path, header)
-        else:
-            who, refusal = _identify(path, header)
-        if who is None:
-            return JSONResponse({"detail": refusal}, status_code=401)
+        try:
+            if db.enabled():
+                # Looking the account up is a round trip to the database: off
+                # the event loop, or every other request waits for it.
+                who = await run_in_threadpool(_identify, request, path)
+            else:
+                who = _identify(request, path)
+        except _Refused as e:
+            return JSONResponse({"detail": str(e)}, status_code=e.status, headers=e.headers)
         request.state.username, request.state.is_admin = who
         return await call_next(request)
 
 
-def _identify(path: str, header: str) -> tuple[Optional[tuple[str, bool]], str]:
-    """Who an /api request is from, as (username, is_admin), or None and the
-    reason it is refused."""
+def _identify(request: Request, path: str) -> tuple[str, bool]:
+    """Who an /api request is from, as (username, is_admin)."""
     if _open_mode():
-        return (LOCAL_OWNER, True), ""
+        return LOCAL_OWNER, True
+    header = request.headers.get("authorization", "")
     token = header[7:] if header.lower().startswith("bearer ") else ""
     if path.startswith("/api/admin"):
-        if token and check_admin_key(token):
-            return ("admin", True), ""
-        # also allow a regular admin-flagged user account
-        user = _user_for_token(token)
-        if user and user.is_admin:
-            return (user.username, True), ""
-        return None, "Admin key required"
+        return _identify_admin(request, token)
     user = _user_for_token(token)
     if user is None:
-        return None, "Not authenticated"
-    return (user.username, False), ""
+        raise _Refused(401, "Not authenticated")
+    return user.username, False
+
+
+def _identify_admin(request: Request, token: str) -> tuple[str, bool]:
+    if token:
+        from app.services.callers import address_key
+        address = address_key(request)
+        wait = admin_throttle.retry_after(address)
+        if wait:
+            raise _Refused(429, f"Too many wrong admin keys from your address "
+                                f"({address[3:]}). Try again in {wait} s.", wait)
+        if check_admin_key(token):
+            return "admin", True
+        # also allow a regular admin-flagged user account
+        user = _user_for_token(token)
+        if user is not None and user.is_admin:
+            return user.username, True
+        if user is None:
+            admin_throttle.record_failure(address)
+    raise _Refused(401, "Admin key required")
 
 
 def _user_for_token(token: str):
@@ -206,11 +241,12 @@ class SharedLoginThrottle(LoginThrottle):
     """The same throttle counted in the shared database, so guesses spread
     over several servers meet one limit."""
 
-    def __init__(self, max_failures: int = 10, window_sec: float = 900.0, engine=None):
+    def __init__(self, max_failures: int = 10, window_sec: float = 900.0, engine=None,
+                 prefix: str = "login:"):
         from app.services.limits import SharedWindow
         self.max_failures = max_failures
         self.window_sec = window_sec
-        self._window = SharedWindow(max_failures, window_sec, "login:", engine)
+        self._window = SharedWindow(max_failures, window_sec, prefix, engine)
 
     @staticmethod
     def _k(username: str) -> str:
@@ -229,18 +265,23 @@ class SharedLoginThrottle(LoginThrottle):
         self._window.clear(self._k(username))
 
 
-def _make_login_throttle() -> LoginThrottle:
+def _make_throttle(max_failures: int, prefix: str) -> LoginThrottle:
     from app.services import db
-    return SharedLoginThrottle() if db.enabled() else LoginThrottle()
+    if db.enabled():
+        return SharedLoginThrottle(max_failures, prefix=prefix)
+    return LoginThrottle(max_failures)
 
 
-login_throttle = _make_login_throttle()
+login_throttle = _make_throttle(10, "login:")
+# Wrong admin keys, by address. The admin page makes three requests with the
+# key that was typed, so this is about ten tries.
+admin_throttle = _make_throttle(30, "admin:")
 
 
 def check_admin_key(candidate: str) -> bool:
     # Compared as bytes: compare_digest on str raises TypeError for any
     # non-ASCII character, and the candidate is an arbitrary header value.
-    key = config.effective_admin_key
+    key = usable_admin_key()
     return bool(key) and hmac.compare_digest(
         candidate.encode("utf-8", "surrogateescape"),
         key.encode("utf-8", "surrogateescape"))
@@ -248,7 +289,20 @@ def check_admin_key(candidate: str) -> bool:
 
 def current_owner(request: Request) -> str:
     """FastAPI dependency: the authenticated client's username, used to
-    scope every dataset/RAG lookup. Falls back to LOCAL_OWNER only because
-    the middleware guarantees this is set on every non-public /api request
-    (open mode included) before a route handler ever runs."""
-    return getattr(request.state, "username", LOCAL_OWNER)
+    scope every dataset/RAG lookup. The middleware sets it on every
+    non-public /api request, open mode included; a request that reached a
+    route some other way is nobody's, and is refused."""
+    username = getattr(request.state, "username", None)
+    if username is None:
+        raise HTTPException(401, "Not authenticated")
+    return username
+
+
+def is_admin(request: Request) -> bool:
+    return bool(getattr(request.state, "is_admin", False))
+
+
+def require_admin(request: Request) -> None:
+    """FastAPI dependency of every /api/admin router."""
+    if not is_admin(request):
+        raise HTTPException(401, "Admin key required")

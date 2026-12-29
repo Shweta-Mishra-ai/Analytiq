@@ -200,7 +200,7 @@ def export_excel(ds_id: str, owner: str = Depends(current_owner)):
     from app.services.limits import heavy_job
     # A million rows are held as Python objects while the workbook is
     # written; several at once is what runs a small server out of memory.
-    with heavy_job("Excel export"):
+    with heavy_job("Excel export", owner):
         data = _xlsx_bytes(_excel_safe_times(_df_or_404(owner, ds_id)))
     return Response(
         data,
@@ -221,7 +221,7 @@ def generate_pdf(ds_id: str, req: PdfRequest, owner: str = Depends(current_owner
         # The table the cleaning SQL names is the client's object, not English.
         table_name_from_filename(getattr(meta, "filename", "")))
     from app.services.limits import heavy_job
-    with heavy_job("report"), i18n.use_language(lang, **data):
+    with heavy_job("report", owner), i18n.use_language(lang, **data):
         pdf_bytes = _generate_pdf(df, owner, ds_id, req)
     return Response(
         pdf_bytes, media_type="application/pdf",
@@ -366,22 +366,18 @@ def _generate_pdf(df, owner: str, ds_id: str, req: PdfRequest) -> bytes:
         "data_notes": [w for w in getattr(store.get_meta(owner, ds_id), "warnings", []) or []
                        if is_derivation_note(w)],
     }
-    try:
-        pdf_bytes = build_pdf(
-            df=df, config=pdf_config, profile=profile,
-            cleaning_summary=store.cache_get(owner, ds_id, "clean_report"),
-            stats_report=stats_report, bi_report=bi_report,
-            ml_report=ml_report, chart_data=chart_data,
-            executive_summary=exec_summary, findings=findings,
-            risks=risks, opportunities=opportunities,
-            recommendations=actions, top_insights=top_insights,
-            attrition=getattr(story_obj, "attrition", None),
-            domain=domain_name,
-            scorecard=scorecard,
-        )
-    except Exception as e:
-        logger.exception("PDF build failed")
-        raise HTTPException(500, f"PDF build failed: {e}")
+    pdf_bytes = build_pdf(
+        df=df, config=pdf_config, profile=profile,
+        cleaning_summary=store.cache_get(owner, ds_id, "clean_report"),
+        stats_report=stats_report, bi_report=bi_report,
+        ml_report=ml_report, chart_data=chart_data,
+        executive_summary=exec_summary, findings=findings,
+        risks=risks, opportunities=opportunities,
+        recommendations=actions, top_insights=top_insights,
+        attrition=getattr(story_obj, "attrition", None),
+        domain=domain_name,
+        scorecard=scorecard,
+    )
     return pdf_bytes
 
 
@@ -432,7 +428,7 @@ def generate_health_pdf(ds_id: str, req: HealthPdfRequest,
     from app import i18n
     lang = _check_language(req.language)
     from app.services.limits import heavy_job
-    with heavy_job("report"), \
+    with heavy_job("report", owner), \
             i18n.use_language(lang, **i18n.data_context(df, filename, req.agency_name)):
         pdf_bytes = _generate_health_pdf(df, filename, req)
     return Response(
@@ -453,18 +449,14 @@ def _generate_health_pdf(df, filename: str, req: HealthPdfRequest) -> bytes:
         logger.warning("detect_domain failed for health PDF", exc_info=True)
         domain_name = "general"
 
-    try:
-        health = compute_health(df)
-        payload = build_report_payload(df, domain_name)
-        pdf_bytes = build_health_pdf(
-            df, domain_name, health, payload["insights"], filename,
-            agency_name=req.agency_name,
-            executive_summary=payload["executive_summary"],
-            key_findings=payload["key_findings"],
-            risks=payload["risks"],
-            opportunities=payload["opportunities"],
-            actions=payload["actions"])
-    except Exception as e:
-        logger.exception("Health PDF build failed")
-        raise HTTPException(500, f"Health report build failed: {e}")
+    health = compute_health(df)
+    payload = build_report_payload(df, domain_name)
+    pdf_bytes = build_health_pdf(
+        df, domain_name, health, payload["insights"], filename,
+        agency_name=req.agency_name,
+        executive_summary=payload["executive_summary"],
+        key_findings=payload["key_findings"],
+        risks=payload["risks"],
+        opportunities=payload["opportunities"],
+        actions=payload["actions"])
     return pdf_bytes

@@ -51,6 +51,7 @@ logger = logging.getLogger(__name__)
 # in the web app or behind a link.
 MAX_CSV_TEXT = 200_000
 MAX_URL_BYTES = 50 * 1024 * 1024
+MAX_FETCH_SEC = 120
 MAX_TABLE_ROWS = 15
 DOWNLOAD_TTL = 3600
 
@@ -220,33 +221,14 @@ def _profile(meta, df: pd.DataFrame) -> str:
 # ── loading ──────────────────────────────────────────────────────────────
 
 def _create(owner: str, name: str, data: bytes):
-    from app.api.datasets import _UploadShim
-    from app.engines.data_loader import load_file
-    from app.engines.data_validator import validate_dataframe, validate_file_size
-    ok, msg = validate_file_size(len(data))
-    if not ok:
-        raise ValueError(msg)
-    from app.services.upload_guard import UploadRejected, check
-    try:
-        check(name, data)
-    except UploadRejected as e:
-        raise ValueError(str(e))
-    from fastapi import HTTPException
-    from app.services.limits import check_storage
-    try:
-        check_storage(owner, len(data))
-    except HTTPException as e:
-        raise ValueError(str(e.detail))
-    result = load_file(_UploadShim(name, data))
-    if not result.success or result.df is None:
-        raise ValueError(result.error or "The file could not be read.")
-    validation = validate_dataframe(result.df)
-    if not validation.is_valid:
-        raise ValueError("; ".join(validation.errors))
-    meta = _store().create(owner, result.df, name, size_mb=len(data) / 2**20,
-                           sheet_names=getattr(result, "sheet_names", None) or [],
-                           warnings=(result.warnings or []) + (validation.warnings or []))
-    return meta, _store().get_df(owner, meta.dataset_id)
+    """The same checks, queue and storage as an upload in the web app; what
+    those refuse is said in words by _explain."""
+    from app.services.limits import check_storage, heavy_job
+    from app.services.text import file_name
+    from app.services.uploads import store_table
+    check_storage(owner, len(data))
+    with heavy_job("upload", owner):
+        return store_table(owner, file_name(name, "data.csv"), data)
 
 
 def _public_host(host: str) -> bool:
@@ -278,9 +260,21 @@ def _fetch(url: str) -> tuple[str, bytes]:
         raise ValueError("That link points to a private or local address.")
     opener = urllib.request.build_opener(_NoRedirect)
     req = urllib.request.Request(url, headers={"User-Agent": "Analytiq-MCP"})
+    chunks, size = [], 0
     try:
         with opener.open(req, timeout=30) as resp:
-            data = resp.read(MAX_URL_BYTES + 1)
+            # The timeout is for each wait on the network. A site that sent
+            # a byte every few seconds could hold this open for days, so the
+            # whole download has a limit too.
+            give_up = time.monotonic() + MAX_FETCH_SEC
+            while size <= MAX_URL_BYTES:
+                chunk = resp.read1(1 << 18)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                size += len(chunk)
+                if time.monotonic() > give_up:
+                    raise ValueError("The file at that link takes too long to download.")
     except urllib.error.HTTPError as e:
         if 300 <= e.code < 400:
             raise ValueError("That link redirects to another address. Give the link of the "
@@ -289,10 +283,10 @@ def _fetch(url: str) -> tuple[str, bytes]:
     except (OSError, http.client.HTTPException) as e:
         raise ValueError("The file at that link could not be downloaded: "
                          f"{getattr(e, 'reason', None) or e}.")
-    if len(data) > MAX_URL_BYTES:
+    if size > MAX_URL_BYTES:
         raise ValueError("The file at that link is larger than 50 MB.")
-    name = os.path.basename(parts.path) or "download.csv"
-    return name, data
+    name = os.path.basename(urllib.parse.unquote(parts.path)) or "download.csv"
+    return name, b"".join(chunks)
 
 
 # ── tools ────────────────────────────────────────────────────────────────
@@ -335,15 +329,21 @@ def load_dataset(ctx: Context, path: str = "", url: str = "", csv_text: str = ""
             data = f.read()
         fname = os.path.basename(full)
     elif url:
-        fname, data = _fetch(url)
+        from app.services.limits import media_job
+        with media_job("download", owner):
+            fname, data = _fetch(url)
+            return _loaded(owner, name, fname, data)
     else:
         if len(csv_text) > MAX_CSV_TEXT:
             raise ValueError("CSV text is limited to 200 KB; use a path, a link or the web app.")
-        data, fname = csv_text.encode("utf-8"), (name or "pasted") + ".csv"
+        data, fname = csv_text.encode("utf-8", "replace"), (name or "pasted") + ".csv"
+    return _loaded(owner, name, fname, data)
+
+
+def _loaded(owner: str, name: str, fname: str, data: bytes) -> str:
     if name and not fname.lower().startswith(name.lower()):
         fname = name + os.path.splitext(fname)[1]
-    meta, df = _create(owner, fname, data)
-    return _profile(meta, df)
+    return _profile(*_create(owner, fname, data))
 
 
 @mcp.tool(annotations=_read("Business summary"))
@@ -505,7 +505,7 @@ def train_model(ctx: Context, dataset_id: str, target: str) -> str:
     from app.services.credits import charging
     from app.services.limits import heavy_job
     try:
-        with charging(owner, "ml_train"), heavy_job("model training"):
+        with charging(owner, "ml_train"), heavy_job("model training", owner):
             rep = run_ml_pipeline(df, target)
     except TargetError as e:
         raise ValueError(str(e))
@@ -571,16 +571,6 @@ def verify_download(name: str, exp: int, sig: str) -> Optional[bytes]:
     return _reports().read_bytes(name)
 
 
-def _base_url(ctx: Context) -> str:
-    env = os.environ.get("APP_PUBLIC_URL", "").rstrip("/")
-    if env:
-        return env
-    h = ctx.headers or {}
-    proto = h.get("x-forwarded-proto", "https")
-    host = h.get("x-forwarded-host") or h.get("host", "localhost")
-    return f"{proto}://{host}"
-
-
 @mcp.tool(annotations=_write("Generate a PDF report"))
 @_guard
 def generate_report(ctx: Context, dataset_id: str, kind: str = "analysis",
@@ -605,13 +595,15 @@ def generate_report(ctx: Context, dataset_id: str, kind: str = "analysis",
     from app.services.limits import heavy_job
     if kind == "health":
         req = HealthPdfRequest(agency_name=prepared_by or "Analytiq", language=lang)
-        with charging(owner, "health_report"), heavy_job("report"), i18n.use_language(lang, **i18n.data_context(df, filename, req.agency_name)):
+        with charging(owner, "health_report"), heavy_job("report", owner), \
+                i18n.use_language(lang, **i18n.data_context(df, filename, req.agency_name)):
             pdf = _generate_health_pdf(df, filename, req)
     elif kind == "analysis":
         req = PdfRequest(title=title, client_name=client_name, prepared_by=prepared_by,
                          language=lang)
-        with charging(owner, "pdf_report"), heavy_job("report"), i18n.use_language(lang, **i18n.data_context(df, filename, title, "",
-                                                         client_name, prepared_by)):
+        with charging(owner, "pdf_report"), heavy_job("report", owner), \
+                i18n.use_language(lang, **i18n.data_context(df, filename, title, "",
+                                                            client_name, prepared_by)):
             pdf = _generate_pdf(df, owner, dataset_id, req)
     else:
         raise ValueError('kind must be "analysis" or "health".')
@@ -634,7 +626,9 @@ def generate_report(ctx: Context, dataset_id: str, kind: str = "analysis",
     name = f"{stem}_{secrets.token_hex(6)}.pdf"
     _reports().write_bytes(name, pdf)
     exp = int(time.time()) + DOWNLOAD_TTL
-    link = "{}/api/mcp-reports/{}?exp={}&sig={}".format(_base_url(ctx), name, exp, _sign(name, exp))
+    from app.services import links
+    link = "{}/api/mcp-reports/{}?exp={}&sig={}".format(
+        links.base_url(ctx.headers or {}), name, exp, _sign(name, exp))
     return f"The {pages}-page {kind} report is ready: {link} (valid for one hour)."
 
 

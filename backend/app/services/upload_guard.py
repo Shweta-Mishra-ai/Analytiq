@@ -8,14 +8,17 @@ macro-bearing workbook renamed ".xlsx" used to reach the parsers.
 
 Always on:
   * the content must match the extension (CSV/TXT/JSON are text with no
-    NUL bytes or executable headers; .xlsx is a zip with a workbook in it;
-    .xls an OLE file; images and videos carry their format's signature);
-  * workbooks with macros (a VBA project) are refused: Analytiq never runs
-    them, but it should not store and pass on a file built to carry code;
-  * zip bombs are refused before pandas expands them: too many entries,
-    too much uncompressed data, or an implausible compression ratio;
-  * encrypted (password-protected) workbooks are refused with a clear
-    message instead of a parser error.
+    NUL bytes or executable headers; .xlsx and .docx are a zip with a
+    workbook or a document in it; .xls an OLE file; PDFs, images and videos
+    carry their format's signature);
+  * workbooks and documents with macros (a VBA project) are refused:
+    Analytiq never runs them, but it should not store and pass on a file
+    built to carry code;
+  * zip bombs are refused before anything expands them: too many entries,
+    too much uncompressed data, or an implausible compression ratio; so are
+    pictures of an implausible size;
+  * encrypted (password-protected) workbooks and documents are refused with
+    a clear message instead of a parser error.
 
 Optional antivirus: when CLAMD_HOST (and optionally CLAMD_PORT, default
 3310) or CLAMD_SOCKET is set, every upload is also scanned by a ClamAV
@@ -30,6 +33,7 @@ import logging
 import os
 import socket
 import struct
+import warnings
 import zipfile
 from dataclasses import dataclass
 from typing import Optional
@@ -51,13 +55,10 @@ _EXECUTABLE_MAGIC = (
 _OLE = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
 _ZIP = b"PK\x03\x04"
 
-_IMAGE_MAGIC = {
-    ".png": (b"\x89PNG\r\n\x1a\n",),
-    ".jpg": (b"\xff\xd8\xff",), ".jpeg": (b"\xff\xd8\xff",),
-    ".gif": (b"GIF87a", b"GIF89a"),
-    ".bmp": (b"BM",),
-    ".webp": (b"RIFF",),
-}
+_IMAGE_MAGIC = (b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff", b"GIF87a", b"GIF89a", b"BM", b"RIFF")
+_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp"}
+# The "50 megapixel" setting of a phone gives up to 50.3.
+MAX_PIXELS = 64_000_000
 _TEXT_EXTS = {".csv", ".tsv", ".txt", ".md", ".log", ".json"}
 _VIDEO_EXTS = {".mp4", ".mov", ".webm", ".avi", ".mkv"}
 
@@ -89,13 +90,17 @@ def check(filename: str, data: bytes) -> ScanResult:
     if ext in _TEXT_EXTS:
         _check_text(data, ext)
     elif ext == ".xlsx":
-        _check_xlsx(data)
+        _check_office(data, ext, "workbook", "Excel", "xl/")
+    elif ext == ".docx":
+        _check_office(data, ext, "document", "Word", "word/")
     elif ext == ".xls":
         _check_xls(data)
-    elif ext in _IMAGE_MAGIC:
-        if not data.startswith(_IMAGE_MAGIC[ext]) or (
-                ext == ".webp" and data[8:12] != b"WEBP"):
-            raise UploadRejected(f"The file is not a {ext[1:].upper()} image.")
+    elif ext == ".pdf":
+        # Programs may put something else first, within the first 1,024 bytes.
+        if b"%PDF" not in data[:1024]:
+            raise UploadRejected("The file is named .pdf but is not a PDF.")
+    elif ext in _IMAGE_EXTS:
+        _check_image(data, ext)
     elif ext in _VIDEO_EXTS:
         _check_video(data, ext)
     # Other extensions are refused by the parser behind each route; this
@@ -117,43 +122,50 @@ def _check_text(data: bytes, ext: str) -> None:
         raise UploadRejected(f"The file is named {ext} but is not text.")
 
 
-def _check_xlsx(data: bytes) -> None:
+def _check_office(data: bytes, ext: str, kind: str, program: str, folder: str) -> None:
+    """A .xlsx or .docx: a zip archive with the document in `folder`."""
     if data.startswith(_OLE):
-        # Excel saves a password-protected .xlsx as an OLE container.
+        # Office saves a password-protected document as an OLE container.
         raise UploadRejected(
-            "This workbook is password-protected. Remove the password in Excel "
+            f"This {kind} is password-protected. Remove the password in {program} "
             "and upload it again.")
     if not data.startswith(_ZIP):
-        raise UploadRejected("The file is named .xlsx but is not an Excel workbook.")
+        raise UploadRejected(f"The file is named {ext} but is not {_ARTICLE[kind]} {program} "
+                             f"{kind}.")
     try:
         zf = zipfile.ZipFile(io.BytesIO(data))
         infos = zf.infolist()
     except zipfile.BadZipFile:
-        raise UploadRejected("The workbook is damaged and cannot be opened.")
+        raise UploadRejected(f"The {kind} is damaged and cannot be opened.")
     if len(infos) > MAX_ZIP_ENTRIES:
-        raise UploadRejected("The workbook has an implausible number of parts and was refused.")
+        raise UploadRejected(f"The {kind} has an implausible number of parts and was refused.")
     total = 0
     names = set()
     for info in infos:
         names.add(info.filename.lower())
         if info.flag_bits & 0x1:
             raise UploadRejected(
-                "This workbook is encrypted. Remove the password and upload it again.")
+                f"This {kind} is encrypted. Remove the password and upload it again.")
         total += info.file_size
         if info.compress_size and info.file_size / info.compress_size > MAX_RATIO \
                 and info.file_size > 50 * 1024 * 1024:
-            raise UploadRejected("The workbook expands to an implausible size "
+            raise UploadRejected(f"The {kind} expands to an implausible size "
                                  "(a compression bomb) and was refused.")
     if total > MAX_UNZIPPED_BYTES:
-        raise UploadRejected("The workbook expands to more than {} MB and was refused."
-                             .format(MAX_UNZIPPED_BYTES // (1024 * 1024)))
+        raise UploadRejected("The {} expands to more than {} MB and was refused."
+                             .format(kind, MAX_UNZIPPED_BYTES // (1024 * 1024)))
     if "[content_types].xml" not in names or not any(
-            n.startswith("xl/") for n in names):
-        raise UploadRejected("The file is named .xlsx but is not an Excel workbook.")
+            n.startswith(folder) for n in names):
+        raise UploadRejected(f"The file is named {ext} but is not {_ARTICLE[kind]} {program} "
+                             f"{kind}.")
     if any(n.endswith("vbaproject.bin") for n in names):
         raise UploadRejected(
-            "This workbook contains macros. Save it as a plain .xlsx "
-            "(Excel Workbook, not macro-enabled) and upload it again.")
+            f"This {kind} contains macros. Save it as a plain {ext} "
+            f"(not macro-enabled) in {program} and upload it again.")
+
+
+# "not an Excel workbook", "not a Word document"
+_ARTICLE = {"workbook": "an", "document": "a"}
 
 
 def _check_xls(data: bytes) -> None:
@@ -164,6 +176,30 @@ def _check_xls(data: bytes) -> None:
         raise UploadRejected(
             "This workbook contains macros. Save it as .xlsx (Excel Workbook) "
             "and upload it again.")
+
+
+def _check_image(data: bytes, ext: str) -> None:
+    # The name often says .jpg for a picture saved as PNG or WebP by a phone
+    # or browser; what counts is that it is a picture of a kind we read.
+    if not data.startswith(_IMAGE_MAGIC) or (
+            data.startswith(b"RIFF") and data[8:12] != b"WEBP"):
+        raise UploadRejected(f"The file is not a {ext[1:].upper()} image.")
+    from PIL import Image
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", Image.DecompressionBombWarning)
+            with Image.open(io.BytesIO(data)) as img:        # reads the header only
+                width, height = img.size
+    except Image.DecompressionBombError:
+        width = height = MAX_PIXELS
+    except Exception:
+        logger.debug("a picture could not be opened", exc_info=True)
+        raise UploadRejected("The picture is damaged and cannot be opened.")
+    if width * height > MAX_PIXELS:
+        # Half a megabyte of PNG can hold 170 megapixels, which take 700 MB
+        # of memory once opened.
+        raise UploadRejected("The picture has more than {} megapixels. Make it smaller and "
+                             "upload it again.".format(MAX_PIXELS // 1_000_000))
 
 
 def _check_video(data: bytes, ext: str) -> None:
