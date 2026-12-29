@@ -37,6 +37,18 @@ def reason(e: BaseException) -> str:
 
 # ── what needs the operator's attention ──────────────────
 
+_STORAGE_PROBLEMS = {
+    "another": ["The file storage belongs to another installation's database. Clients' files "
+                "will not be found, and nothing in it is cleaned up. Check DATABASE_URL, "
+                "S3_BUCKET and S3_PREFIX."],
+    "missing": ["This server's file storage is not the one this database's servers have used "
+                "so far, so files clients uploaded before, or through another server, cannot "
+                "be opened here. Set S3_BUCKET, or make DATA_DIR a folder that every server "
+                "mounts and that outlives a restart. If the storage was lost or replaced, see "
+                "docs/OPERATIONS.md: python -m app.migrate --check-storage."],
+}
+
+
 def problems() -> List[str]:
     """What is wrong with how this server is set up, in words for whoever
     runs it."""
@@ -51,13 +63,13 @@ def problems() -> List[str]:
     if setup_required():
         out.append("APP_ADMIN_KEY is not set and there are no accounts: every request is "
                    "refused until it is set (REQUIRE_AUTH is on).")
+    if config.s3_bucket and not db.enabled():
+        out.append("S3_BUCKET is set but DATABASE_URL is not. Clients' files stay on this "
+                   "server's disk, and backups fail, until both are set or neither is.")
     if db.enabled():
         try:
             blobs.store().check()
-            if not blobs.belongs_here():
-                out.append("The file storage belongs to another installation's database. "
-                           "Clients' files will not be found, and nothing in it is cleaned "
-                           "up. Check DATABASE_URL, S3_BUCKET and S3_PREFIX.")
+            out += _STORAGE_PROBLEMS.get(blobs.storage_state(), [])
         except Exception as e:
             out.append(f"The file storage cannot be used: {reason(e)}")
         if os.path.exists(os.path.join(config.data_dir, "users.pkl")) and user_store.is_empty():

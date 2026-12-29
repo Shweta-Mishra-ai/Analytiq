@@ -97,7 +97,7 @@ class SharedKnowledgeBase(KnowledgeBase):
         try:
             stored, old = db.atomic(swap, self._store.eng())
         except BaseException:
-            self._store.drop(key)
+            self._take_back(key)
             raise
         if not stored:
             self._store.drop(key)
@@ -105,6 +105,20 @@ class SharedKnowledgeBase(KnowledgeBase):
         if old:
             self._store.drop(old)
         return replace(v, revision=revision)
+
+
+    def _take_back(self, key: str) -> None:
+        """Delete the file of a change that failed, unless the row points at
+        it after all: when the connection breaks during a commit, the change
+        may have been made. While the database cannot say, the file stays for
+        the cleanup."""
+        try:
+            row = self._row()
+        except Exception:
+            logger.warning("%s stays until the cleanup", key, exc_info=True)
+            return
+        if row is None or row.blob_key != key:
+            self._store.drop(key)
 
 
 class SharedRagStore(RagStore):

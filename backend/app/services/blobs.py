@@ -284,14 +284,32 @@ class S3BlobStore(BlobStore):
     def delete_prefix(self, prefix: str) -> int:
         keys = [self.prefix + b.key for b in self.list(prefix)]
         for i in range(0, len(keys), 1000):
-            self.client.delete_objects(
-                Bucket=self.bucket,
-                Delete={"Objects": [{"Key": k} for k in keys[i:i + 1000]], "Quiet": True})
+            self._delete_many(keys[i:i + 1000])
         return len(keys)
 
+    def _delete_many(self, keys: List[str]) -> None:
+        from botocore.exceptions import ClientError
+        try:
+            answer = self.client.delete_objects(
+                Bucket=self.bucket,
+                Delete={"Objects": [{"Key": k} for k in keys], "Quiet": True})
+        except ClientError:
+            # Not every S3-compatible service takes a batch.
+            logger.info("deleting %d files one at a time", len(keys), exc_info=True)
+            for k in keys:
+                self.client.delete_object(Bucket=self.bucket, Key=k)
+            return
+        # What could not be deleted is listed in an answer that says 200.
+        failed = answer.get("Errors") or []
+        if failed:
+            raise OSError("{} of {} files could not be deleted: {}".format(
+                len(failed), len(keys), failed[0].get("Message") or failed[0].get("Code")))
+
     def check(self) -> None:
-        """Fail now, with the reason, if the bucket cannot be reached."""
-        self.client.head_bucket(Bucket=self.bucket)
+        """Fail now, with the reason, if the bucket cannot be used. (Listing,
+        which the app needs anyway: a key limited to one bucket may not be
+        allowed to ask about the bucket itself.)"""
+        self.client.list_objects_v2(Bucket=self.bucket, Prefix=self.prefix, MaxKeys=1)
 
 
 def _is_missing(e: Exception) -> bool:
@@ -312,8 +330,15 @@ def _s3_client():
     if config.s3_access_key_id and config.s3_secret_access_key:
         kw["aws_access_key_id"] = config.s3_access_key_id
         kw["aws_secret_access_key"] = config.s3_secret_access_key
-    return boto3.client("s3", config=Config(retries={"max_attempts": 5, "mode": "standard"},
-                                            signature_version="s3v4"), **kw)
+    return boto3.client("s3", config=Config(
+        signature_version="s3v4", retries={"max_attempts": 3, "mode": "standard"},
+        # Storage that does not answer is an error in seconds, not a request
+        # that hangs for minutes.
+        connect_timeout=5, read_timeout=60, max_pool_connections=40,
+        # Newer clients add checksums some S3-compatible services refuse.
+        # Every file that matters carries a signature of its own (below).
+        request_checksum_calculation="when_required",
+        response_checksum_validation="when_required"), **kw)
 
 
 _store: Optional[BlobStore] = None
@@ -395,8 +420,24 @@ def folder(name: str) -> BlobStore:
 
 
 # ── whose storage this is ────────────────────────────────
+#
+# Two mistakes in setting up several servers lose clients' files quietly:
+#
+#   - each server keeps files on a disk of its own (DATABASE_URL set, no
+#     S3_BUCKET, DATA_DIR not a folder they all mount). What a client uploads
+#     through one is "no longer in storage" when another answers, and on a
+#     host that starts with an empty disk everything is gone after a deploy;
+#   - the storage belongs to another installation (a test server given the
+#     production bucket, a new database put in front of old files). No row
+#     points at its files, so the cleanup would delete every client's data.
+#
+# So the first server to use the storage marks it with the id of its
+# database's installation, once, and the database remembers that it was
+# marked. Storage without the mark is then not the storage the other servers
+# use, and storage with another mark is somebody else's.
 
 _MARKER = "shared/installation"
+MARKED = "storage_marked"             # the setting that says it has been done
 
 
 def installation_id(eng=None) -> str:
@@ -417,19 +458,31 @@ def mark_storage(ident: str, store_: Optional[BlobStore] = None) -> None:
     (store_ or store()).write_bytes(_MARKER, ident.encode("ascii"))
 
 
-def belongs_here(store_: Optional[BlobStore] = None, eng=None) -> bool:
-    """Whether the storage is this database's.
+def take_storage(store_: Optional[BlobStore] = None, eng=None) -> None:
+    """Make the storage this database's, whatever it was before (a move or a
+    restore, app/migrate.py)."""
+    from app.services import db
+    mark_storage(installation_id(eng), store_)
+    db.put_setting(MARKED, b"1", eng)
 
-    The cleanup deletes files no row of the database points at. Run against
-    storage that belongs to another installation (a test server given the
-    production bucket, a new database put in front of old files) that would
-    be every client's data. So the first server to use the storage marks it
-    with its database's id, and where the two differ nothing is cleaned."""
-    mine, marked = installation_id(eng), storage_owner(store_)
+
+def storage_state(store_: Optional[BlobStore] = None, eng=None) -> str:
+    """"ours"; "another" installation's; or "missing": this database's servers
+    have used storage before, and it was not this."""
+    from app.services import db
+    mine = installation_id(eng)
+
+    def first_use(c) -> None:
+        # One transaction, so that of two servers starting together one
+        # marks the storage and the other then finds the mark, or does not.
+        if db.insert_ignore(c, db.app_settings, {"name": MARKED, "value": b"1"}, ["name"]) \
+                and storage_owner(store_) is None:
+            mark_storage(mine, store_)
+    db.atomic(first_use, eng)
+    marked = storage_owner(store_)
     if marked is None:
-        mark_storage(mine, store_)
-        return True
-    return marked == mine
+        return "missing"
+    return "ours" if marked == mine else "another"
 
 
 # ── signed objects ───────────────────────────────────────
@@ -523,6 +576,6 @@ def stream(f: BinaryIO, chunk: int = 1 << 20) -> Iterator[bytes]:
 
 
 __all__ = ["BadSignature", "Blob", "BlobStore", "LocalBlobStore", "S3BlobStore", "Prefixed",
-           "belongs_here", "dump_signed", "folder", "forget_keys", "installation_id",
-           "load_signed",
-           "mark_storage", "set_store", "storage_owner", "store", "stream"]
+           "dump_signed", "folder", "forget_keys", "installation_id", "load_signed",
+           "mark_storage", "set_store", "storage_owner", "storage_state", "store", "stream",
+           "take_storage"]

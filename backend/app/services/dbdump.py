@@ -21,7 +21,7 @@ from typing import Any, BinaryIO, Dict, Iterable, Iterator, List, Optional, Tupl
 from sqlalchemy import BigInteger, delete, insert, select
 
 from app.config import config
-from app.services import db
+from app.services import blobs, db
 
 logger = logging.getLogger(__name__)
 
@@ -143,11 +143,11 @@ def _rows(src: BinaryIO) -> Iterator[Tuple[str, dict]]:
 
 
 def _identity(name: str, values: dict) -> bool:
-    """The id of the installation the file was made from (see
-    blobs.belongs_here). The database it is read into is another one, and
-    takes an id of its own: if the first is still running after all, neither
-    cleans up the other's files."""
-    return name == "app_settings" and values.get("name") == "installation_id"
+    """What says which installation the file was made from, and that it has
+    storage (see blobs.storage_state). The database it is read into is
+    another one, and takes an id of its own: if the first is still running
+    after all, neither cleans up the other's files."""
+    return name == "app_settings" and values.get("name") in ("installation_id", blobs.MARKED)
 
 
 def check(src: BinaryIO) -> Dict[str, int]:

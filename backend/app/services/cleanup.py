@@ -52,8 +52,29 @@ def _rag_store():
         return None
 
 
-def _sweep_leftovers(result: CleanupResult) -> None:
+def _storage_is_ours(result: CleanupResult) -> bool:
+    """With several servers: whether the files are this database's. Nothing
+    is deleted from storage that belongs to another installation. No row here
+    points at its files; and where this database is a copy of the other, its
+    expired datasets have the same names."""
     from app.services import blobs, db
+    if not db.enabled():
+        return True
+    try:
+        if blobs.storage_state() != "another":
+            return True
+        logger.error("this storage belongs to another installation's database; its "
+                     "files are left alone. Check DATABASE_URL and S3_BUCKET.")
+        result.errors.append("storage: it belongs to another installation's database, "
+                             "so nothing in it was cleaned")
+    except Exception as e:
+        logger.warning("cleanup: the storage could not be checked", exc_info=True)
+        result.errors.append(f"storage: {e}")
+    return False
+
+
+def _sweep_leftovers(result: CleanupResult) -> None:
+    from app.services import blobs
 
     def step(what: str, fn) -> None:
         """One failing step must not keep the others from running."""
@@ -72,51 +93,48 @@ def _sweep_leftovers(result: CleanupResult) -> None:
 
     step("report downloads", reports)
     step("half-written files", lambda: blobs.store().sweep_temporary(LEFTOVER_AGE_SEC))
-    if db.enabled():
-        step("expired counters", lambda: db.prune() and 0)
-        try:
-            ours = blobs.belongs_here()
-        except Exception as e:
-            result.errors.append(f"storage: {e}")
-            return
-        if not ours:
-            # See blobs.belongs_here: deleting here would delete another
-            # installation's clients' data.
-            logger.error("this storage belongs to another installation's database; its "
-                         "files are left alone. Check DATABASE_URL and S3_BUCKET.")
-            result.errors.append("storage: it belongs to another installation's database, "
-                                 "so nothing in it was cleaned")
-            return
     step("dataset files", lambda: dataset_store.sweep_orphans(LEFTOVER_AGE_SEC))
     kbs = _rag_store()
     if kbs is not None:
         step("knowledge-base files", lambda: kbs.sweep_orphans(LEFTOVER_AGE_SEC))
 
 
+def _sweep_old(result: CleanupResult, ttl: int) -> None:
+    """Datasets and knowledge bases older than `ttl` days."""
+    cutoff = time.time() - ttl * 86400
+    for meta in dataset_store.list_all_meta():
+        if meta.uploaded_at < cutoff:
+            try:
+                if dataset_store.delete(meta.owner, meta.dataset_id):
+                    result.datasets_deleted.append(meta.dataset_id)
+            except Exception as e:
+                result.errors.append(f"dataset {meta.dataset_id}: {e}")
+    kbs = _rag_store()
+    for kb in (kbs.list_all() if kbs is not None else ()):
+        if kb.get("created_at", 0) < cutoff:
+            try:
+                if kbs.delete(kb["owner"], kb["kb_id"]):
+                    result.kbs_deleted.append(kb["kb_id"])
+            except Exception as e:
+                result.errors.append(f"kb {kb.get('kb_id')}: {e}")
+
+
 def sweep_expired(ttl_days: int | None = None) -> CleanupResult:
     """Delete leftovers, and datasets and knowledge bases older than the
     TTL."""
+    from app.services import db
     ttl = ttl_days if ttl_days is not None else config.data_ttl_days
-    cutoff = time.time() - ttl * 86400
     result = CleanupResult()
-    _sweep_leftovers(result)
-
-    if ttl > 0:                        # 0 or negative disables expiry entirely
-        for meta in dataset_store.list_all_meta():
-            if meta.uploaded_at < cutoff:
-                try:
-                    if dataset_store.delete(meta.owner, meta.dataset_id):
-                        result.datasets_deleted.append(meta.dataset_id)
-                except Exception as e:
-                    result.errors.append(f"dataset {meta.dataset_id}: {e}")
-        kbs = _rag_store()
-        for kb in (kbs.list_all() if kbs is not None else ()):
-            if kb.get("created_at", 0) < cutoff:
-                try:
-                    if kbs.delete(kb["owner"], kb["kb_id"]):
-                        result.kbs_deleted.append(kb["kb_id"])
-                except Exception as e:
-                    result.errors.append(f"kb {kb.get('kb_id')}: {e}")
+    if db.enabled():
+        try:
+            db.prune()
+        except Exception as e:
+            logger.warning("cleanup of expired counters failed", exc_info=True)
+            result.errors.append(f"expired counters: {e}")
+    if _storage_is_ours(result):
+        _sweep_leftovers(result)
+        if ttl > 0:                    # 0 or negative disables expiry entirely
+            _sweep_old(result, ttl)
 
     if result.total_deleted:
         logger.info(

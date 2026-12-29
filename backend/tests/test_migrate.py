@@ -15,7 +15,7 @@ import shutil
 import numpy as np
 import pandas as pd
 import pytest
-from sqlalchemy import func, insert, select
+from sqlalchemy import func, select
 
 from app import migrate
 from app.config import config
@@ -338,7 +338,7 @@ def test_the_command_explains_what_is_missing(old, tmp_path, shared_mode, monkey
     code, said = _run("--from", old.root)
     assert code == 2 and "used with another database" in said
     assert _run("--from", old.root, "--take-over-storage")[0] == 0
-    assert blobs.belongs_here()
+    assert blobs.storage_state() == "ours"
     monkeypatch.setattr(config, "database_url", "")
     assert "DATABASE_URL is not set" in _run("--from", old.root)[1]
 
@@ -401,7 +401,7 @@ def test_a_backup_of_several_servers_is_restored(old, running, new_database, as_
     assert "3 accounts" in said and "2 datasets" in said
     _check_all_there(old, eng)
     # An installation of its own: neither cleans up after the other.
-    assert blobs.installation_id() not in ("", first) and blobs.belongs_here()
+    assert blobs.installation_id() not in ("", first) and blobs.storage_state() == "ours"
     # What was moved once is not moved again.
     assert "bring back" in _run("--from", old.root)[1]
 
@@ -425,8 +425,8 @@ def test_records_alone_are_put_back_beside_storage_that_went_on(old, running, ne
     assert code == 2 and "used with another database" in said
     code, said = _run("--restore", path, "--take-over-storage")
     assert code == 1, said
-    assert f"Dataset {old.ds2} of 'ravi': its files are in neither" in said
-    assert "files of 1 dataset or knowledge base made after this backup" in said
+    assert f"Dataset {old.ds2} of 'ravi': its files are not in the storage" in said
+    assert "files of 1 dataset or knowledge base that the database has no record of" in said
     now = Now(eng)
     assert len(now.datasets.get_df("asha", old.ds)) == 25, "the latest cleaning was lost"
     assert now.datasets.get_meta("asha", old.ds).rows == 25
@@ -504,3 +504,47 @@ def test_a_backup_cannot_write_outside_its_folder(new_database, as_server, tmp_p
     code, said = _run("--restore", evil)
     assert code == 2, said
     assert not list(tmp_path.rglob("escaped.txt"))
+
+
+# ── storage that was lost, replaced or put back by itself ─
+
+def test_a_move_into_storage_the_servers_do_not_use_is_refused(old, shared_mode, tmp_path):
+    assert blobs.storage_state() == "ours"                       # the servers have started
+    blobs.set_store(blobs.LocalBlobStore(str(tmp_path / "somewhere-else")))
+    code, said = _run("--from", old.root)
+    assert code == 2 and "have kept their files somewhere else so far" in said
+    assert _rows(shared_mode, db.users) == 0
+
+
+def test_storage_put_back_from_an_older_copy_is_used_again(old, running, tmp_path):
+    """The bucket or disk was restored to yesterday's state; the database
+    was not touched. Records name files made since."""
+    now = Now(running)
+    yesterday = tmp_path / "yesterday"
+    shutil.copytree(tmp_path / "disk", yesterday)
+    now.datasets.update_active("asha", old.ds, _sales().head(25))
+    late = now.datasets.create("ravi", _sales(5), "late.csv", 0.1).dataset_id
+    now.rag.get("asha", old.kb).add_chunks(
+        [{"text": "Leave is 24 days.", "source": "l.txt", "locator": "p. 1", "kind": "text"}],
+        "l.txt", "text")
+    blobs.set_store(blobs.LocalBlobStore(str(yesterday)))
+
+    code, said = _run("--check-storage")
+    assert code == 1 and said.startswith("Checked: 3 datasets, 1 knowledge base.")
+    assert f"Dataset {late} of 'ravi': its files are not in the storage" in said
+    assert said.count("Dataset ") == 1
+    now = Now(running)
+    assert len(now.datasets.get_df("asha", old.ds)) == 40       # as it was yesterday
+    assert now.rag.get("asha", old.kb).search("when are refunds paid?")
+    assert _run("--check-storage")[1].count("Dataset ") == 1
+
+
+def test_going_on_after_all_files_were_lost(old, running, tmp_path):
+    from app.services import status
+    blobs.set_store(blobs.LocalBlobStore(str(tmp_path / "new-disk")))
+    assert "is not the one this database's servers have used" in " ".join(status.problems())
+    code, said = _run("--check-storage")
+    assert code == 1 and said.count("its files are not in the storage") == 3
+    assert not [p for p in status.problems() if "storage" in p]
+    now = Now(running)
+    assert now.users.verify("asha", PASSWORD) and now.credits.balance("asha")["paid"] == 48

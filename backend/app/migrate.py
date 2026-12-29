@@ -45,7 +45,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, BinaryIO, Callable, Dict, Iterator, List, Optional, Tuple
 
-from sqlalchemy import delete, insert, select, update
+from sqlalchemy import delete, func, insert, select, update
 from sqlalchemy.exc import DataError, IntegrityError
 
 from app.config import config
@@ -123,18 +123,24 @@ def _database():
     return eng
 
 
-def _claim_storage(eng, take_over: bool, dry: bool) -> None:
-    """Make sure no other installation uses the storage. Two sharing one
-    would each delete the other's files as leftovers."""
+def _claim_storage(eng, take_over: bool, dry: bool, replaced: bool = False) -> None:
+    """Make sure this is the storage of this database's servers, and of no
+    other installation: two sharing one would each delete the other's files
+    as leftovers."""
     owner, mine = blobs.storage_owner(), blobs.installation_id(eng)
+    if owner is None and not replaced and _setting(eng, blobs.MARKED):
+        raise Refused(
+            "The servers of this database have kept their files somewhere else so far. Check "
+            "S3_BUCKET, S3_PREFIX and DATA_DIR. If that storage was lost or replaced, run "
+            "python -m app.migrate --check-storage first.")
     if owner not in (None, mine) and not take_over:
         raise Refused(
             "The file storage was used with another database. Check DATABASE_URL, S3_BUCKET "
             "and S3_PREFIX. Only if the servers with that other database are gone for good, "
             "add --take-over-storage. Files that this database then does not know are "
             "deleted after a day.")
-    if owner != mine and not dry:
-        blobs.mark_storage(mine)
+    if not dry:
+        blobs.take_storage(eng=eng)
 
 
 def _need_room(need: int, what: str, folder: str = "") -> None:
@@ -698,7 +704,7 @@ def _restore_shared(path: str, dump: BinaryIO, size: int, mark: bytes, dry: bool
     if not dbdump.in_use(eng):                       # else an earlier run got as far as this
         _put_back(path, dump, mark, eng)
     blobs.forget_keys()                              # they came with the backup
-    blobs.mark_storage(blobs.installation_id(eng))
+    blobs.take_storage(eng=eng)
     _find_files(eng, report)
     return report
 
@@ -746,15 +752,29 @@ def _find_files(eng, report: Report) -> None:
         extra += len(found)
     if extra:
         report.problems.append(
-            "The storage holds the files of {} dataset{} or knowledge base{} made after this "
-            "backup. They are not in its records, so clients cannot open them, and the cleanup "
-            "deletes them after a day.".format(
+            "The storage also holds the files of {} dataset{} or knowledge base{} that the "
+            "database has no record of: made after the backup it was restored from, or deleted "
+            "since. Clients cannot open them, and the cleanup deletes them after a day.".format(
                 extra, "" if extra == 1 else "s", "" if extra == 1 else "s"))
 
 
-_LOST = ("its files are in neither the backup nor the storage: the client deleted it after the "
-         "backup was made, or they are lost. It is still listed; opening it asks for a new "
-         "upload.")
+_LOST = ("its files are not in the storage: they are lost, or the client deleted it after the "
+         "backup was made. It is still listed; opening it asks for a new upload.")
+
+
+def check_storage(take_over: bool = False) -> Report:
+    """Go on with the file storage as it is now, after it was lost, replaced
+    or put back by itself: point every dataset and knowledge base at the
+    newest file it has there, and say which have none."""
+    eng = _database()
+    blobs.store().check()
+    report = Report()
+    for kind, table in (("dataset", db.datasets), ("knowledge base", db.knowledge_bases)):
+        with db.transaction(eng) as c:
+            report.copied[kind] = c.execute(select(func.count()).select_from(table)).scalar_one()
+    _claim_storage(eng, take_over, dry=False, replaced=True)
+    _find_files(eng, report)
+    return report
 
 
 def _newest(held: Dict[str, blobs.Blob], prefix: str) -> List[str]:
@@ -826,13 +846,20 @@ def main(argv: Optional[List[str]] = None, say: Callable[[str], None] = print) -
                    help="put this backup into an empty database; only one your own server made")
     p.add_argument("--again", action="store_true",
                    help="copy although it has been done; brings back what was deleted since")
+    p.add_argument("--check-storage", action="store_true",
+                   help="copy nothing; go on with the file storage as it is, after it was lost, "
+                        "replaced or put back, and say what is missing in it")
     p.add_argument("--take-over-storage", action="store_true",
                    help="use file storage that belonged to another database, now gone for good")
     a = p.parse_args(argv)
     if a.restore and (a.src or a.again):
         p.error("--restore does not go with --from or --again")
+    if a.check_storage and (a.src or a.again or a.restore or a.dry_run):
+        p.error("--check-storage goes with --take-over-storage only")
     try:
-        if a.restore:
+        if a.check_storage:
+            report = check_storage(a.take_over_storage)
+        elif a.restore:
             report = restore(a.restore, a.dry_run, a.take_over_storage)
         else:
             report = copy(a.src, a.dry_run, a.again, a.take_over_storage)
@@ -845,7 +872,7 @@ def main(argv: Optional[List[str]] = None, say: Callable[[str], None] = print) -
         say(f"Stopped part way: {reason(e)}. When that is put right, run the same command "
             "again: nothing is copied twice.")
         return 2
-    verb = "Restored" if a.restore else "Copied"
+    verb = "Checked" if a.check_storage else "Restored" if a.restore else "Copied"
     say(report.text(("Would be " + verb.lower()) if a.dry_run else verb))
     return 1 if report.problems else 0
 

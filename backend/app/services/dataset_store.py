@@ -875,13 +875,23 @@ class SharedDatasetStore(DatasetStore):
                 owner=owner, dataset_id=ds_id, meta=_meta_to_json(meta), revision=revision,
                 active_key=active_key, uploaded_at=meta.uploaded_at)), self._eng())
         except BaseException:
-            # Not in the index, so it does not exist: take its files back.
-            try:
-                self._blobs().delete_prefix(f"{owner}/{ds_id}/")
-            except Exception:
-                logger.warning("could not remove the files of a failed upload", exc_info=True)
+            self._take_back(owner, ds_id, active_key)
             raise
         return revision
+
+    def _take_back(self, owner: str, ds_id: str, key: str) -> None:
+        """Delete what a change that failed wrote, unless the row points at
+        it after all: when the connection breaks during a commit, the change
+        may have been made. Deleting its file then would lose the data. While
+        the database cannot say, the files stay for the cleanup."""
+        try:
+            now = self._snapshot(owner, ds_id)
+            if now is None:
+                self._blobs().delete_prefix(f"{owner}/{ds_id}/")
+            elif now.active_key != key:
+                self._blobs().delete(key)
+        except Exception:
+            logger.warning("could not take back %s; the cleanup will", key, exc_info=True)
 
     def _store_active(self, owner: str, ds_id: str,
                       df: pd.DataFrame) -> Optional[tuple[str, DatasetMeta]]:
@@ -904,7 +914,7 @@ class SharedDatasetStore(DatasetStore):
         try:
             swapped = self._db.atomic(swap, self._eng())
         except BaseException:
-            self._drop(key)
+            self._take_back(owner, ds_id, key)
             raise
         if swapped is None:
             self._drop(key)
