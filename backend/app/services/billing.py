@@ -20,9 +20,22 @@ credit ledger adds each payment once (credits.grant with a ref).
             itself; until it does, no money moves, so a buyer who never
             returns is not charged.
 
-Opening the billing page also re-checks this account's recent unpaid
-orders with the provider (`reconcile`), so a buyer who paid and closed the
-tab before returning still gets their credits.
+What an order goes through (its `status`):
+
+  pending     started; nobody has paid as far as is known
+  processing  the buyer has paid and the money is on its way: a bank debit,
+              a PayPal payment under review
+  paid        confirmed and credited. Final: nothing changes it any more
+  failed      the provider says the payment will not come
+  expired     the provider's page for it has closed
+  mismatch    less money, or another currency, than was asked for
+  refund      paid for an account that has been deleted
+
+The last two are for the operator to settle, who is told of each once.
+
+A buyer who pays and closes the tab still gets their credits: opening the
+Billing page asks the provider about the account's newest unfinished orders
+(`reconcile`), and an hourly job asks about everybody's (`catch_up`).
 
 Provider calls go through `_http`, which the tests replace.
 """
@@ -37,6 +50,7 @@ import secrets
 import threading
 import time
 import unicodedata
+from contextvars import ContextVar
 from typing import Optional
 
 import httpx
@@ -48,7 +62,19 @@ from app.services.credits import credit_store
 
 logger = logging.getLogger(__name__)
 
-PENDING_RECHECK_SEC = 2 * 86400
+UNFINISHED = ("pending", "processing")
+# How long after an order was started its payment may still arrive: a bank
+# can confirm a payment days later, and a bank debit takes up to weeks.
+LATE_PAYMENT_SEC = 10 * 86400
+PROCESSING_SEC = 30 * 86400
+# Orders nobody paid are forgotten after this long.
+_ABANDONED_SEC = 90 * 86400
+# Checkouts one account may start in an hour without paying for one. Each
+# makes an order at the provider and a record here.
+MAX_UNPAID_PER_HOUR = 20
+# Somebody waits for the Billing page: it asks about this many orders, and
+# for no longer than this.
+_PAGE_ORDERS, _PAGE_SEC = 3, 6
 
 
 def packs() -> list[dict]:
@@ -110,18 +136,41 @@ class OrderBook:
             o = self._orders.get(key)
             return dict(o) if o else None
 
-    def mark(self, key: str, status: str, **extra):
+    @staticmethod
+    def _may_become(old: str, new: str) -> bool:
+        """Two confirmations can cross, and the one that arrives last may know
+        less: what is paid stays paid, and what a provider has decided is not
+        on its way again."""
+        return old not in ("paid", new) and (old == "pending"
+                                             or new not in ("processing", "expired"))
+
+    def mark(self, key: str, status: str, **extra) -> bool:
+        """Change an order's status. Whether it changed."""
         with self._lock:
-            if key in self._orders:
-                self._orders[key].update(status=status, **extra)
-                self._save()
+            o = self._orders.get(key)
+            if o is None or not self._may_become(o["status"], status):
+                return False
+            o.update(status=status, **extra)
+            self._save()
+            return True
+
+    def checked(self, keys: list[str], when: float) -> None:
+        """Remember when these orders were last asked about."""
+        with self._lock:
+            for key in keys:
+                if key in self._orders:
+                    self._orders[key]["checked"] = when
+            self._save()
+
+    def for_user(self, username: str, since: float = 0.0) -> list[tuple[str, dict]]:
+        """The account's orders made after `since`, newest first."""
+        return [(k, o) for k, o in self.all(since) if o["user"] == username]
 
     def pending_for(self, username: str) -> list[tuple[str, dict]]:
+        """The account's orders whose payment may still arrive, newest first."""
         now = time.time()
-        with self._lock:
-            return [(k, dict(o)) for k, o in self._orders.items()
-                    if o["user"] == username and o["status"] == "pending"
-                    and now - o["created"] < PENDING_RECHECK_SEC]
+        return [(k, o) for k, o in self.for_user(username, now - PROCESSING_SEC)
+                if _may_still_be_paid(o, now)]
 
     def all(self, since: float = 0.0) -> list[tuple[str, dict]]:
         """Every order made after `since`, newest first."""
@@ -129,6 +178,19 @@ class OrderBook:
             return sorted(((k, dict(o)) for k, o in self._orders.items()
                            if o.get("created", 0) > since),
                           key=lambda ko: -ko[1].get("created", 0))
+
+    _NEVER_PAID = ("pending", "expired", "failed")
+
+    def forget_abandoned(self, before: float) -> int:
+        """Drop orders started before `before` that nobody paid."""
+        with self._lock:
+            old = [k for k, o in self._orders.items()
+                   if o["status"] in self._NEVER_PAID and o["created"] < before]
+            for k in old:
+                del self._orders[k]
+            if old:
+                self._save()
+            return len(old)
 
 
 class SqlOrderBook(OrderBook):
@@ -180,28 +242,32 @@ class SqlOrderBook(OrderBook):
             row = c.execute(select(t).where(t.c.key == key)).first()
         return self._order(row) if row is not None else None
 
-    def mark(self, key: str, status: str, **extra):
+    def _change(self, c, key: str, status: Optional[str], extra: dict) -> bool:
         from sqlalchemy import select, update
         t = self._db.orders
+        row = c.execute(select(t).where(t.c.key == key).with_for_update()).first()
+        if row is None or (status and not self._may_become(row.status, status)):
+            return False
+        merged = {**json.loads(row.extra or "{}"), **extra}
+        c.execute(update(t).where(t.c.key == key)
+                  .values(status=status or row.status, extra=json.dumps(merged)))
+        return True
 
-        def run(c):
-            row = c.execute(select(t).where(t.c.key == key).with_for_update()).first()
-            if row is None:
-                return
-            merged = json.loads(row.extra or "{}")
-            merged.update(extra)
-            c.execute(update(t).where(t.c.key == key)
-                      .values(status=status, extra=json.dumps(merged)))
-        self._db.atomic(run, self._eng())
+    def mark(self, key: str, status: str, **extra) -> bool:
+        return self._db.atomic(lambda c: self._change(c, key, status, extra), self._eng())
 
-    def pending_for(self, username: str) -> list[tuple[str, dict]]:
+    def checked(self, keys: list[str], when: float) -> None:
+        for key in keys:
+            self._db.atomic(lambda c, k=key: self._change(c, k, None, {"checked": when}),
+                            self._eng())
+
+    def for_user(self, username: str, since: float = 0.0) -> list[tuple[str, dict]]:
         from sqlalchemy import select
         t = self._db.orders
-        since = time.time() - PENDING_RECHECK_SEC
         with self._db.transaction(self._eng()) as c:
             rows = c.execute(select(t).where(t.c.username == username)
-                             .where(t.c.status == "pending")
-                             .where(t.c.created > since)).all()
+                             .where(t.c.created > since)
+                             .order_by(t.c.created.desc())).all()
         return [(r.key, self._order(r)) for r in rows]
 
     def all(self, since: float = 0.0) -> list[tuple[str, dict]]:
@@ -211,6 +277,18 @@ class SqlOrderBook(OrderBook):
             rows = c.execute(select(t).where(t.c.created > since)
                              .order_by(t.c.created.desc())).all()
         return [(r.key, self._order(r)) for r in rows]
+
+    def forget_abandoned(self, before: float) -> int:
+        from sqlalchemy import delete
+        t = self._db.orders
+        return self._db.atomic(
+            lambda c: c.execute(delete(t).where(t.c.status.in_(self._NEVER_PAID))
+                                .where(t.c.created < before)).rowcount, self._eng())
+
+
+def _may_still_be_paid(order: dict, now: float) -> bool:
+    longest = {"pending": LATE_PAYMENT_SEC, "processing": PROCESSING_SEC}
+    return now - order["created"] < longest.get(order["status"], 0)
 
 
 def _make_order_book() -> OrderBook:
@@ -230,26 +308,50 @@ def _buyer_is_here(username: str, since: float) -> bool:
     return account is not None and account.created_at <= since + 60
 
 
-def _fulfil(key: str, order: dict, amount: int, currency: str, provider_ref: str) -> bool:
-    """Credit a confirmed payment. The amount and currency the provider
-    reports must be what the server asked for.
-
-    Each step happens once however often this runs, and the order stays
-    pending until the credits are given, so a server that stops half way
-    leaves nothing a second attempt (the provider's webhook, the buyer's
-    next visit, catch_up) does not finish."""
-    if int(amount) != int(order["amount"]) or currency.upper() != order["currency"].upper():
+def _check_amount(key: str, order: dict, amount: int, currency: str, provider_ref: str) -> None:
+    """The money must be what the server asked for, or more: with Razorpay's
+    "customer pays the fee" a payment is the order plus the fee."""
+    if int(amount) >= int(order["amount"]) and currency.upper() == order["currency"].upper():
+        return
+    if order_book.mark(key, "mismatch", provider_ref=provider_ref):
         logger.error("payment %s amount mismatch: got %s %s, expected %s %s", key, amount,
                      currency, order["amount"], order["currency"])
-        order_book.mark(key, "mismatch")
-        raise HTTPException(409, "The payment does not match the order. Nothing was "
-                                 "credited; please contact support with reference "
-                                 f"{provider_ref}.")
+        _tell_operator("Payment that does not match its order", (
+            "A payment of {:,.2f} {} by '{}' arrived for an order of {:,.2f} {}. Nothing was "
+            "credited. Look it up in your {} dashboard (reference {}), then refund it or give "
+            "the credits on /admin.").format(
+                int(amount) / 100, currency.upper(), order["user"], order["amount"] / 100,
+                order["currency"], order["provider"].title(), provider_ref))
+    raise HTTPException(409, "The payment does not match the order. Nothing was "
+                             "credited; please contact support with reference "
+                             f"{provider_ref}.")
+
+
+def _on_its_way(key: str, order: dict, said: str, reason: str = "") -> dict:
+    """The buyer has paid; the money has not arrived. The hourly job asks
+    until it has. `reason`: why the provider holds it, which can be something
+    only the operator can change."""
+    if order_book.mark(key, "processing") and reason:
+        _tell_operator("Payment waiting", (
+            "The {} payment of {:,.2f} {} by '{}' is waiting ({}). Open your {} account: it may "
+            "need you to accept it. The credits are added when it completes.").format(
+                order["provider"].title(), order["amount"] / 100, order["currency"],
+                order["user"], reason.replace("_", " ").lower(), order["provider"].title()))
+    return {"credited": 0, "already": False, "processing": said}
+
+
+def _fulfil(key: str, order: dict, amount: int, currency: str, provider_ref: str) -> bool:
+    """Credit a confirmed payment.
+
+    Each step happens once however often this runs, and the order is not
+    marked paid until the credits are given, so a server that stops half way
+    leaves nothing a second attempt (the provider's webhook, the buyer's
+    next visit, catch_up) does not finish."""
+    _check_amount(key, order, amount, currency, provider_ref)
     if order.get("status") != "paid" and not _buyer_is_here(order["user"], order["created"]):
         # Credits for a deleted account would wait for whoever takes the
         # username next.
-        if order.get("status") != "refund":
-            order_book.mark(key, "refund", provider_ref=provider_ref)
+        if order_book.mark(key, "refund", provider_ref=provider_ref):
             logger.error("payment %s (%s) is for the deleted account %s", key, provider_ref,
                          order["user"])
             _tell_operator("Payment to refund", (
@@ -261,8 +363,7 @@ def _fulfil(key: str, order: dict, amount: int, currency: str, provider_ref: str
     added = credit_store.grant(order["user"], order["credits"],
                                "{} pack via {}".format(order["pack"], order["provider"]),
                                ref=key)
-    if order.get("status") != "paid":
-        order_book.mark(key, "paid", provider_ref=provider_ref)
+    order_book.mark(key, "paid", provider_ref=provider_ref)
     if added:
         logger.info("credited %s credits to %s for %s", order["credits"], order["user"], key)
     _invoice(order["user"], order["pack"], order["credits"], order["amount"],
@@ -288,19 +389,29 @@ def _invoice(user, pack_id, credits, amount, currency, provider, ref) -> bool:
 
 # ── HTTP ────────────────────────────────────────────────────
 
+# Seconds a provider has to answer.
+_timeout: ContextVar[float] = ContextVar("payment_provider_timeout", default=20.0)
+
+
+class ProviderDown(HTTPException):
+    """The provider cannot be asked right now: this passes, and the next
+    question would fare no better."""
+
+
 def _http(method: str, url: str, **kw) -> httpx.Response:
     try:
-        return httpx.request(method, url, timeout=20, **kw)
+        return httpx.request(method, url, timeout=_timeout.get(), **kw)
     except httpx.HTTPError as e:
         logger.warning("payment provider unreachable: %s %s: %s", method, url, e)
-        raise HTTPException(502, "The payment provider could not be reached. "
-                                 "Please try again in a minute.")
+        raise ProviderDown(502, "The payment provider could not be reached. "
+                               "Please try again in a minute.")
 
 
 def _ok(r: httpx.Response, what: str) -> dict:
     if r.status_code >= 400:
         logger.error("%s failed: %s %s", what, r.status_code, r.text[:500])
-        raise HTTPException(502, f"The payment provider refused the request ({what}).")
+        trouble = ProviderDown if r.status_code >= 500 or r.status_code == 429 else HTTPException
+        raise trouble(502, f"The payment provider refused the request ({what}).")
     return r.json()
 
 
@@ -315,6 +426,10 @@ def start_checkout(provider: str, pack_id: str, username: str, email: str,
                    base_url: str) -> dict:
     _require(provider)
     p = pack(pack_id)
+    started = order_book.for_user(username, time.time() - 3600)
+    if sum(o["status"] != "paid" for _k, o in started) >= MAX_UNPAID_PER_HOUR:
+        raise HTTPException(429, "You have started many payments without finishing one. "
+                                 "Please try again in an hour, or contact support.")
     amount, currency = price_for(provider, p)
     common = dict(user=username, pack=p["id"], credits=p["credits"], provider=provider,
                   amount=amount, currency=currency)
@@ -402,14 +517,46 @@ def _settle_razorpay_payment(key: str, order: dict, pay: dict) -> dict:
     if pay.get("order_id") != key.split(":", 1)[1]:
         raise HTTPException(400, "That payment belongs to a different order.")
     if pay.get("status") == "authorized":
-        pay = _ok(_http("POST", f"https://api.razorpay.com/v1/payments/{pay['id']}/capture",
-                        auth=_rzp_auth(),
-                        json={"amount": order["amount"], "currency": order["currency"]}),
-                  "capture Razorpay payment")
+        pay = _capture(key, order, pay)
     if pay.get("status") != "captured":
         raise HTTPException(402, "The payment has not gone through yet.")
     added = _fulfil(key, order, pay["amount"], pay["currency"], pay["id"])
     return {"credited": order["credits"] if added else 0, "already": not added}
+
+
+def _capture(key: str, order: dict, pay: dict) -> dict:
+    """Take the money of an authorised payment. -> the payment as it is then.
+
+    Several can try at once (the buyer's return, the hourly job, Razorpay
+    itself when set to), and all but the first are refused although the money
+    was taken. So a refusal is followed by a look at the payment."""
+    _check_amount(key, order, pay["amount"], pay["currency"], pay["id"])
+    if not _buyer_is_here(order["user"], order["created"]):
+        return pay          # not taken: Razorpay gives it back by itself
+    url = f"https://api.razorpay.com/v1/payments/{pay['id']}"
+    # The amount authorised; or the order's, should Razorpay count the fee a
+    # customer pays apart from it.
+    for amount in dict.fromkeys((pay["amount"], order["amount"])):
+        r = _http("POST", url + "/capture", auth=_rzp_auth(),
+                  json={"amount": amount, "currency": order["currency"]})
+        if r.status_code < 400:
+            return r.json()
+        logger.warning("Razorpay did not capture %s: %s %s", pay["id"], r.status_code,
+                       r.text[:300])
+        now = _ok(_http("GET", url, auth=_rzp_auth()), "fetch Razorpay payment")
+        if now.get("status") != "authorized":
+            return now
+    return pay
+
+
+def _from_webhook(key: str, order: dict, amount: int, currency: str, ref: str) -> dict:
+    """Credit a payment a webhook tells of. One that does not match its order
+    is recorded and the operator told; answered with an error, it would be
+    sent again for a day, after which Razorpay switches the webhook off."""
+    try:
+        return {"credited": _fulfil(key, order, amount, currency, ref)}
+    except HTTPException as e:
+        return {"ignored": e.detail}
 
 
 def razorpay_webhook(body: bytes, signature: str) -> dict:
@@ -429,8 +576,7 @@ def razorpay_webhook(body: bytes, signature: str) -> dict:
         return {"ignored": "unknown order"}
     if pay.get("status") != "captured":
         return {"ignored": "not captured"}
-    added = _fulfil(key, order, pay["amount"], pay["currency"], pay["id"])
-    return {"credited": added}
+    return _from_webhook(key, order, pay["amount"], pay["currency"], pay["id"])
 
 
 # ── Stripe ──────────────────────────────────────────────────
@@ -438,13 +584,28 @@ def razorpay_webhook(body: bytes, signature: str) -> dict:
 def stripe_confirm(username: str, session_id: str) -> dict:
     _require("stripe")
     key = "stripe:" + session_id
-    order = _own(key, username)
-    s = _ok(_http("GET", f"https://api.stripe.com/v1/checkout/sessions/{session_id}",
-                  auth=(config.stripe_secret_key, "")), "fetch Stripe session")
-    if s.get("payment_status") != "paid":
-        raise HTTPException(402, "The payment has not gone through yet.")
-    added = _fulfil(key, order, s["amount_total"], s["currency"], s.get("payment_intent") or s["id"])
-    return {"credited": order["credits"] if added else 0, "already": not added}
+    return _settle_stripe(key, _own(key, username), _stripe_session(session_id))
+
+
+def _stripe_session(session_id: str) -> dict:
+    return _ok(_http("GET", f"https://api.stripe.com/v1/checkout/sessions/{session_id}",
+                     auth=(config.stripe_secret_key, "")), "fetch Stripe session")
+
+
+def _settle_stripe(key: str, order: dict, s: dict) -> dict:
+    if s.get("payment_status") == "paid":
+        added = _fulfil(key, order, s["amount_total"], s["currency"],
+                        s.get("payment_intent") or s["id"])
+        return {"credited": order["credits"] if added else 0, "already": not added}
+    if order["status"] == "failed":
+        raise HTTPException(402, "Your bank did not make this payment, so no credits were added.")
+    if s.get("status") == "complete":
+        return _on_its_way(key, order, "Your bank is still processing this payment. Your "
+                                       "credits are added when it completes; you need not "
+                                       "pay again.")
+    if s.get("status") == "expired":
+        order_book.mark(key, "expired")
+    raise HTTPException(402, "The payment has not gone through yet.")
 
 
 def stripe_webhook(body: bytes, header: str, now: Optional[float] = None) -> dict:
@@ -460,16 +621,22 @@ def stripe_webhook(body: bytes, header: str, now: Optional[float] = None) -> dic
     if not any(hmac.compare_digest(expected, s) for s in sigs):
         raise HTTPException(400, "Bad signature.")
     event = json.loads(body)
-    if event.get("type") not in ("checkout.session.completed",
-                                 "checkout.session.async_payment_succeeded"):
-        return {"ignored": event.get("type")}
+    kind = event.get("type")
+    if kind not in ("checkout.session.completed", "checkout.session.async_payment_succeeded",
+                    "checkout.session.async_payment_failed"):
+        return {"ignored": kind}
     s = event["data"]["object"]
     key = "stripe:" + s["id"]
     order = order_book.get(key)
-    if order is None or s.get("payment_status") != "paid":
-        return {"ignored": "unknown or unpaid"}
-    added = _fulfil(key, order, s["amount_total"], s["currency"], s.get("payment_intent") or s["id"])
-    return {"credited": added}
+    if order is None:
+        return {"ignored": "unknown order"}
+    if s.get("payment_status") == "paid":
+        return _from_webhook(key, order, s["amount_total"], s["currency"],
+                             s.get("payment_intent") or s["id"])
+    # Paid from a bank account: told of now, the money days later, or not.
+    status = "failed" if kind.endswith("async_payment_failed") else "processing"
+    order_book.mark(key, status)
+    return {"credited": False, "status": status}
 
 
 # ── PayPal ──────────────────────────────────────────────────
@@ -496,6 +663,9 @@ def paypal_confirm(username: str, order_id: str) -> dict:
               headers=dict(headers, **{"PayPal-Request-Id": key}))
     if r.status_code == 422 and "ORDER_ALREADY_CAPTURED" in r.text:
         r = _http("GET", f"{_paypal_base()}/v2/checkout/orders/{order_id}", headers=headers)
+    if r.status_code == 422 and "INSTRUMENT_DECLINED" in r.text:
+        raise HTTPException(402, "PayPal declined that card or account and took nothing. "
+                                 "Please buy the pack again and choose another one.")
     if r.status_code == 422:
         raise HTTPException(402, "The payment was not approved on PayPal.")
     return _settle_paypal(key, order, _ok(r, "capture PayPal order"))
@@ -504,10 +674,20 @@ def paypal_confirm(username: str, order_id: str) -> dict:
 def _settle_paypal(key: str, order: dict, data: dict) -> dict:
     if data.get("status") != "COMPLETED":
         raise HTTPException(402, "The payment has not gone through yet.")
-    cap = data["purchase_units"][0]["payments"]["captures"][0]
-    if cap.get("status") != "COMPLETED":
-        raise HTTPException(402, "PayPal is still processing this payment; your credits "
-                                 "will be added when it completes.")
+    # A completed order says that the buyer is done; only its capture says
+    # whether the money moved.
+    captures = [c for unit in data.get("purchase_units", [])
+                for c in (unit.get("payments") or {}).get("captures", [])]
+    cap = next((c for c in captures if c.get("status") == "COMPLETED"),
+               captures[-1] if captures else {})
+    if cap.get("status") == "PENDING":
+        return _on_its_way(key, order, "PayPal is still processing this payment. Your credits "
+                                       "are added when it completes; you need not pay again.",
+                           (cap.get("status_details") or {}).get("reason") or "no reason given")
+    if cap.get("status") != "COMPLETED":        # DECLINED, FAILED, or given back
+        order_book.mark(key, "failed", reason=str(cap.get("status")))
+        raise HTTPException(402, "PayPal did not complete this payment, so no credits were "
+                                 "added. Please check your PayPal account before you pay again.")
     value = int(round(float(cap["amount"]["value"]) * 100))
     added = _fulfil(key, order, value, cap["amount"]["currency_code"], cap["id"])
     return {"credited": order["credits"] if added else 0, "already": not added}
@@ -515,34 +695,81 @@ def _settle_paypal(key: str, order: dict, data: dict) -> dict:
 
 # ── catching up ─────────────────────────────────────────────
 
-def reconcile(username: str) -> int:
-    """Credit this account's recent orders that were paid but never
-    confirmed (the buyer closed the tab). A PayPal order is only looked at,
-    never captured here: money is not taken from a buyer who did not come
-    back. One already captured by a server that stopped before crediting it
-    is credited."""
-    credited = 0
-    for key, order in order_book.pending_for(username):
+class _Round:
+    """One look at several orders: PayPal is signed in to once, and a provider
+    that does not answer is left alone until the next."""
+
+    def __init__(self) -> None:
+        self.down: set[str] = set()
+        self._paypal: dict = {}
+
+    def paypal(self) -> dict:
+        if not self._paypal:
+            try:
+                self._paypal = _paypal_headers()
+            except HTTPException as e:
+                raise ProviderDown(502, e.detail)
+        return self._paypal
+
+    def ask(self, key: str, order: dict) -> int:
+        """Credit an unfinished order if it was paid. -> the credits added.
+
+        A PayPal order is only looked at, never captured here: money is not
+        taken from a buyer who did not come back. One already captured by a
+        server that stopped before crediting it is credited."""
         provider, ref = key.split(":", 1)
+        if provider in self.down or not providers().get(provider):
+            return 0
         try:
-            if provider == "stripe" and providers()["stripe"]:
-                credited += stripe_confirm(username, ref)["credited"]
-            elif provider == "razorpay" and providers()["razorpay"]:
-                r = _http("GET", f"https://api.razorpay.com/v1/orders/{ref}/payments",
-                          auth=_rzp_auth())
-                if r.status_code < 400:
-                    for pay in r.json().get("items", []):
-                        if pay.get("status") in ("captured", "authorized"):
-                            credited += _settle_razorpay_payment(key, order, pay)["credited"]
-                            break
-            elif provider == "paypal" and providers()["paypal"]:
+            if provider == "stripe":
+                return _settle_stripe(key, order, _stripe_session(ref))["credited"]
+            if provider == "razorpay":
+                tried = _ok(_http("GET", f"https://api.razorpay.com/v1/orders/{ref}/payments",
+                                  auth=_rzp_auth()), "fetch Razorpay payments").get("items", [])
+                good = [p for state in ("captured", "authorized") for p in tried
+                        if p.get("status") == state]
+                return _settle_razorpay_payment(key, order, good[0])["credited"] if good else 0
+            if provider == "paypal":
                 r = _http("GET", f"{_paypal_base()}/v2/checkout/orders/{ref}",
-                          headers=_paypal_headers())
-                if r.status_code < 400 and r.json().get("status") == "COMPLETED":
-                    credited += _settle_paypal(key, order, r.json())["credited"]
-        except HTTPException:
-            continue
+                          headers=self.paypal())
+                if r.status_code == 404:        # PayPal forgets what nobody approved
+                    return 0
+                data = _ok(r, "fetch PayPal order")
+                if data.get("status") == "COMPLETED":
+                    return _settle_paypal(key, order, data)["credited"]
+        except ProviderDown:
+            self.down.add(provider)
+        except HTTPException as e:
+            logger.info("order %s: %s", key, e.detail)
+        except Exception:
+            logger.exception("order %s could not be checked", key)
+        return 0
+
+
+def reconcile(username: str) -> int:
+    """Credit this account's newest orders that were paid but never confirmed
+    (the buyer closed the tab). For a page somebody is waiting for: it gives
+    up after a few seconds, and the hourly job finishes."""
+    credited, this, until = 0, _Round(), time.monotonic() + _PAGE_SEC
+    for key, order in order_book.pending_for(username)[:_PAGE_ORDERS]:
+        left = until - time.monotonic()
+        if left <= 0:
+            break
+        token = _timeout.set(left)
+        try:
+            credited += this.ask(key, order)
+        finally:
+            _timeout.reset(token)
     return credited
+
+
+def _due(order: dict, now: float) -> bool:
+    """Whether to ask about an order in this run. One nobody paid is asked
+    about less and less often: every hour at first, once a day after a week."""
+    if not _may_still_be_paid(order, now):
+        return False
+    age = now - order["created"]
+    return order["status"] == "processing" or now - order.get("checked", 0) >= age / 8
 
 
 # How far back a missing invoice is looked for.
@@ -556,13 +783,15 @@ def catch_up() -> dict:
     paid, closed the tab and came back after two days was never credited."""
     now = time.time()
     credited = invoices = 0
-    pending = {o["user"] for _k, o in order_book.all(now - PENDING_RECHECK_SEC)
-               if o["status"] == "pending"}
-    for username in sorted(pending):
-        try:
-            credited += reconcile(username)
-        except Exception:
-            logger.exception("payments of %s could not be checked", username)
+    this, asked = _Round(), []
+    for key, order in order_book.all(now - PROCESSING_SEC):
+        if _due(order, now):
+            credited += this.ask(key, order)
+            if order["provider"] not in this.down:
+                asked.append(key)
+    if asked:
+        order_book.checked(asked, now)
+    order_book.forget_abandoned(now - _ABANDONED_SEC)
     from app.services.invoices import invoice_book
     since = now - _INVOICE_CATCH_UP_SEC
     invoiced = {i["ref"] for i in invoice_book.all(since)}
@@ -881,12 +1110,10 @@ def _notify_admin(item: dict) -> None:
 def _tell_operator(subject: str, text: str) -> None:
     """Tell whoever runs the server, by email to SUPPORT_EMAIL and at
     ALERT_WEBHOOK_URL, when set. Never fails the buyer's request."""
-    try:
-        from app.services import emails
-        if emails.enabled() and config.support_email:
-            emails.send(config.support_email, subject, text)
-    except Exception:
-        logger.warning("%r email to the operator not sent", subject, exc_info=True)
+    from app.services import emails
+    if emails.enabled() and config.support_email:
+        to = config.support_email
+        emails.send_later(f"{subject!r} to the operator", lambda: emails.send(to, subject, text))
     if config.alert_webhook_url:
         import threading as _t
         from app.services.alerts import _post

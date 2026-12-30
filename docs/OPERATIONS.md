@@ -126,9 +126,26 @@ so `/admin` keeps saying so while a provider is in test mode.
 | PayPal (USD) | `PAYPAL_CLIENT_ID`, `PAYPAL_CLIENT_SECRET`, `PAYPAL_MODE` (`sandbox` or `live`) | none: the server captures each payment itself |
 
 Webhooks are a second path: credits are added when the buyer returns to the
-app, and when the buyer pays but closes the tab, the next visit to Billing
-checks the order with the provider. Set `APP_PUBLIC_URL`: Stripe and PayPal
-send buyers back to it.
+app. When the buyer pays but closes the tab, the next visit to Billing asks
+the provider, and so does the server by itself: every hour at first, once a
+day after a week, for ten days. Set `APP_PUBLIC_URL`: Stripe and PayPal send
+buyers back to it.
+
+**Payments that take days.** A bank debit through Stripe, or a PayPal payment
+under review, is shown to the buyer as on its way, asked about every hour for
+30 days, and credited when it arrives. If you take bank debits, add Stripe's
+event `checkout.session.async_payment_failed` to the webhook, so the buyer
+sees at once when one fails. PayPal holds some payments until **you** accept
+them (a currency your account does not hold, for example): you are told by
+email to `SUPPORT_EMAIL` and at `ALERT_WEBHOOK_URL`, with PayPal's reason.
+
+**Payments you must settle** are told to you the same way, once each, and
+nothing is credited: less money or another currency than the order's, and a
+payment for an account that has been deleted. Look the reference up in the
+provider's dashboard and refund it, or give the credits on `/admin`. More
+money than the order's is accepted: with Razorpay's "customer pays the fee"
+the payment is the price plus the fee, and the invoice shows the price. (Buy
+a pack in Razorpay's test mode first if you use that setting.)
 
 UPI is taken through Razorpay, which confirms each payment. You can also
 take UPI transfers straight to your own UPI ID, with no gateway fee: set

@@ -121,16 +121,25 @@ def _fresh_billing_state(tmp_path_factory):
         store.open(root)
 
 
+class AtOnce:
+    """In place of the thread that sends the emails nobody waits for."""
+
+    @staticmethod
+    def submit(job):
+        job()
+
+
 @pytest.fixture(autouse=True)
-def _nothing_remembered():
+def _nothing_remembered(monkeypatch):
     """What one server remembers for a while (wrong admin keys by address,
     the AI failures it has reported, the questions it did not charge for)
     starts empty in each test."""
     from app.ai import replies
-    from app.services import auth, credits
+    from app.services import auth, credits, emails
     getattr(auth.admin_throttle, "_failures", {}).clear()
     getattr(credits._without_answer, "_seen", {}).clear()
     replies._reported.clear()
+    monkeypatch.setattr(emails, "_later", AtOnce)
     yield
 
 

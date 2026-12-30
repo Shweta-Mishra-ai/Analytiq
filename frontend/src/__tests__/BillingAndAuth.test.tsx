@@ -36,6 +36,7 @@ const overview = (extra: Record<string, unknown> = {}) => ({
   providers: { razorpay: false, stripe: false, paypal: false, upi: true },
   stripe_currency: 'USD',
   invoices: [],
+  payments: [],
   upi: { id: 'shop@okaxis', payee: 'Shop', links: { starter: 'upi://pay?pa=shop%40okaxis' } },
   upi_requests: [],
   ...extra,
@@ -79,6 +80,44 @@ describe('BillingPage', () => {
     expect(await screen.findByText('AQ-2627-00001')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Tax invoice PDF' })).toBeInTheDocument()
     expect(screen.getByText('Payment not found')).toBeInTheDocument()
+  })
+})
+
+describe('back from paying', () => {
+  const at = (address: string) =>
+    render(
+      <MemoryRouter initialEntries={[address]}>
+        <BillingPage />
+      </MemoryRouter>,
+    )
+  const payment = { provider: 'paypal', credits: 50, amount: 500, currency: 'USD', created: 1795000000 }
+
+  it('a payment still on its way is a notice, not an error, and stays listed', async () => {
+    const calls = serve({
+      'POST /api/billing/paypal/confirm': { credited: 0, processing: 'PayPal is still processing this payment.' },
+      'GET /api/billing': overview({ payments: [{ ...payment, status: 'processing' }] }),
+    })
+    at('/billing?provider=paypal&token=PP1')
+    expect(await screen.findByText('PayPal is still processing this payment.')).toHaveClass('text-teal')
+    expect(calls[0].body).toEqual({ order_id: 'PP1' })
+    const list = await screen.findByTestId('payments')
+    expect(list).toHaveTextContent('50 credits for $5')
+    expect(list).toHaveTextContent('you need not pay again')
+    expect(list).toHaveTextContent('on its way')
+  })
+
+  it('a payment that failed is said once, and not as "out of credits"', async () => {
+    serve({
+      'POST /api/billing/stripe/confirm': () => [402, { detail: 'Your bank did not make this payment.' }],
+      'GET /api/billing': overview({ payments: [{ ...payment, provider: 'stripe', status: 'failed' }] }),
+    })
+    const seen = vi.fn()
+    window.addEventListener(OUT_OF_CREDITS_EVENT, seen)
+    at('/billing?provider=stripe&session_id=cs_1')
+    expect(await screen.findByText('Your bank did not make this payment.')).toBeInTheDocument()
+    expect(await screen.findByText('not completed')).toBeInTheDocument()
+    window.removeEventListener(OUT_OF_CREDITS_EVENT, seen)
+    expect(seen).not.toHaveBeenCalled()
   })
 })
 

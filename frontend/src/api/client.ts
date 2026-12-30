@@ -53,9 +53,11 @@ export const OUT_OF_CREDITS_EVENT = 'analytiq-out-of-credits'
 function creditsChanged() {
   window.dispatchEvent(new Event(CREDITS_EVENT))
 }
-async function failure(res: Response): Promise<ApiError> {
+async function failure(res: Response, path: string): Promise<ApiError> {
   const message = await errorMessage(res)
-  if (res.status === 402) {
+  // While buying, 402 is a payment that did not go through: the Billing page
+  // says so itself, and "buy credits" beside it would be no help.
+  if (res.status === 402 && !path.startsWith('/api/billing/')) {
     window.dispatchEvent(new CustomEvent(OUT_OF_CREDITS_EVENT, { detail: message }))
   }
   return new ApiError(res.status, message)
@@ -70,7 +72,8 @@ export class ApiError extends Error {
   }
 }
 
-async function handle<T>(res: Response): Promise<T> {
+async function handle<T>(path: string, init: RequestInit): Promise<T> {
+  const res = await fetch(`${BASE}${path}`, init)
   if (res.status === 401) {
     // Only a request that carried a token means the session ended. A 401
     // from the login form is a wrong password, and replacing the server's
@@ -81,7 +84,7 @@ async function handle<T>(res: Response): Promise<T> {
     if (hadToken) onUnauthorized()
     throw new ApiError(401, hadToken ? 'Your session has ended — please sign in again' : message)
   }
-  if (!res.ok) throw await failure(res)
+  if (!res.ok) throw await failure(res, path)
   return res.json() as Promise<T>
 }
 
@@ -97,37 +100,27 @@ function json(body: unknown): string {
 }
 
 export async function apiGet<T>(path: string): Promise<T> {
-  return handle<T>(await fetch(`${BASE}${path}`, { headers: authHeaders() }))
+  return handle<T>(path, { headers: authHeaders() })
 }
 
 export async function apiPost<T>(path: string, body?: unknown): Promise<T> {
-  const out = await handle<T>(
-    await fetch(`${BASE}${path}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...authHeaders() },
-      body: json(body),
-    }),
-  )
+  const out = await handle<T>(path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...authHeaders() },
+    body: json(body),
+  })
   creditsChanged()
   return out
 }
 
 export async function apiDelete<T>(path: string): Promise<T> {
-  return handle<T>(
-    await fetch(`${BASE}${path}`, { method: 'DELETE', headers: authHeaders() }),
-  )
+  return handle<T>(path, { method: 'DELETE', headers: authHeaders() })
 }
 
 export async function apiUpload<T>(path: string, file: File): Promise<T> {
   const form = new FormData()
   form.append('file', file)
-  const out = await handle<T>(
-    await fetch(`${BASE}${path}`, {
-      method: 'POST',
-      body: form,
-      headers: authHeaders(),
-    }),
-  )
+  const out = await handle<T>(path, { method: 'POST', body: form, headers: authHeaders() })
   creditsChanged() // a picture or video is read by an AI model
   return out
 }
@@ -149,7 +142,7 @@ export async function apiBlob(
     onUnauthorized()
     throw new ApiError(401, 'Not authenticated — please log in')
   }
-  if (!res.ok) throw await failure(res)
+  if (!res.ok) throw await failure(res, path)
   if (method === 'POST') creditsChanged()
   return res.blob()
 }

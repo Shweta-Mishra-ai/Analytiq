@@ -5,6 +5,7 @@ webhooks. The money logic is in services/billing.py and credits.py.
 from __future__ import annotations
 
 import logging
+import time
 
 from fastapi import APIRouter, Depends, File, Request, UploadFile
 from pydantic import BaseModel, Field
@@ -66,6 +67,13 @@ def overview(request: Request, owner: str = Depends(current_owner)):
                           "credits": i["credits"], "tax_invoice": i["tax_invoice"]}
                          for i in invoice_book.for_user(owner, since=opened)],
             "upi_requests": billing.upi_queue.for_user(owner, since=opened),
+            # Paid, and the money not here yet; or refused after all.
+            "payments": [{"provider": o["provider"], "credits": o["credits"],
+                          "amount": o["amount"], "currency": o["currency"],
+                          "created": o["created"], "status": o["status"]}
+                         for _k, o in billing.order_book.for_user(
+                             owner, since=max(opened, time.time() - billing.PROCESSING_SEC))
+                         if o["status"] in ("processing", "failed")][:10],
             "recovered": caught_up, **_public_plans()}
 
 

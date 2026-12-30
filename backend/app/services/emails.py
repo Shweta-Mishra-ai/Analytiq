@@ -18,8 +18,9 @@ from __future__ import annotations
 import logging
 import smtplib
 import ssl
+from concurrent.futures import ThreadPoolExecutor
 from email.message import EmailMessage
-from typing import Optional
+from typing import Callable, Optional
 
 from fastapi import HTTPException
 
@@ -94,6 +95,28 @@ def _deliver(msg: EmailMessage) -> None:
         if config.smtp_user:
             server.login(config.smtp_user, config.smtp_password)
         server.send_message(msg)
+
+
+_later: Optional[ThreadPoolExecutor] = None
+
+
+def send_later(what: str, compose: Callable[[], None]) -> None:
+    """Send an email nobody waits for (a receipt, a note to the operator).
+
+    A mail server that does not answer takes 15 seconds to give up on. The
+    buyer waited for that after paying, and so did the provider's webhook,
+    which counts as failed after a few. A normal stop of the server waits
+    for what is still to be sent."""
+    global _later
+    if _later is None:
+        _later = ThreadPoolExecutor(max_workers=2, thread_name_prefix="email")
+
+    def run() -> None:
+        try:
+            compose()
+        except Exception:
+            logger.warning("%s: not sent", what, exc_info=True)
+    _later.submit(run)
 
 
 def send(to: str, subject: str, text: str,

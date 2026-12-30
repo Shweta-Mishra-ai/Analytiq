@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { CheckCircle2, Coins, CreditCard, Infinity as InfinityIcon, Smartphone } from 'lucide-react'
-import { apiBlob, apiGet, apiPost, downloadBlob } from '../api/client'
+import { CREDITS_EVENT, apiBlob, apiGet, apiPost, downloadBlob } from '../api/client'
 import { Badge, Btn, ErrorBox, PageHeader, Panel, Skeleton, Stat } from '../components/Ui'
 
 interface Pack {
@@ -42,6 +42,7 @@ interface Overview {
     credits: number
     tax_invoice: boolean
   }[]
+  payments: { provider: string; credits: number; amount: number; currency: string; created: number; status: string }[]
   upi: { id: string; payee: string; links: Record<string, string> } | null
   upi_requests: { id: string; pack: string; credits: number; utr: string; status: string; created: number; note: string }[]
 }
@@ -138,6 +139,16 @@ function UpiDirect({ data, onDone }: { data: Overview; onDone: () => void }) {
   )
 }
 
+/** What the server says about a payment the buyer has come back from. */
+interface Confirmed {
+  credited: number
+  /** Set while the money is still on its way: what to tell the buyer. */
+  processing?: string
+}
+const outcome = (r: Confirmed) =>
+  r.processing ??
+  (r.credited ? `Payment received: ${r.credited} credits added.` : 'This payment was already added.')
+
 type RazorpayResponse = {
   razorpay_order_id: string
   razorpay_payment_id: string
@@ -176,8 +187,10 @@ export default function BillingPage() {
     try {
       const d = await apiGet<Overview>('/api/billing')
       setData(d)
-      if (d.recovered > 0)
+      if (d.recovered > 0) {
         setNotice(`${d.recovered} credits from an earlier payment have been added.`)
+        window.dispatchEvent(new Event(CREDITS_EVENT))
+      }
     } catch (e) {
       setError((e as Error).message)
     }
@@ -191,15 +204,11 @@ export default function BillingPage() {
     const confirm = async () => {
       try {
         if (provider === 'stripe' && params.get('session_id')) {
-          const r = await apiPost<{ credited: number }>('/api/billing/stripe/confirm', {
-            session_id: params.get('session_id'),
-          })
-          setNotice(r.credited ? `Payment received: ${r.credited} credits added.` : 'This payment was already added.')
+          setNotice(
+            outcome(await apiPost<Confirmed>('/api/billing/stripe/confirm', { session_id: params.get('session_id') })),
+          )
         } else if (provider === 'paypal' && params.get('token')) {
-          const r = await apiPost<{ credited: number }>('/api/billing/paypal/confirm', {
-            order_id: params.get('token'),
-          })
-          setNotice(r.credited ? `Payment received: ${r.credited} credits added.` : 'This payment was already added.')
+          setNotice(outcome(await apiPost<Confirmed>('/api/billing/paypal/confirm', { order_id: params.get('token') })))
         } else if (params.get('cancelled')) {
           setNotice('Payment cancelled. Nothing was charged.')
         }
@@ -234,7 +243,7 @@ export default function BillingPage() {
           theme: { color: '#2563eb' },
           handler: async (resp: RazorpayResponse) => {
             try {
-              const v = await apiPost<{ credited: number }>('/api/billing/razorpay/verify', {
+              const v = await apiPost<Confirmed>('/api/billing/razorpay/verify', {
                 order_id: resp.razorpay_order_id,
                 payment_id: resp.razorpay_payment_id,
                 signature: resp.razorpay_signature,
@@ -242,8 +251,8 @@ export default function BillingPage() {
               setNotice(`Payment received: ${v.credited || pack.credits} credits added.`)
             } catch (e) {
               setError(
-                `${(e as Error).message} If money left your account, it will be added ` +
-                  'automatically the next time you open this page.',
+                `${(e as Error).message} If money left your account, the credits are added ` +
+                  'by themselves, usually within the hour; you need not pay again.',
               )
             }
             load()
@@ -312,6 +321,30 @@ export default function BillingPage() {
           />
           <Stat label="Bought credits" value={b.paid} hint="Never expire" />
         </div>
+      )}
+
+      {data.payments.length > 0 && (
+        <ul className="mb-6 space-y-2" data-testid="payments">
+          {data.payments.map((p) => (
+            <li
+              key={`${p.provider}${p.created}`}
+              className="surface flex flex-wrap items-center justify-between gap-2 px-4 py-3 text-sm"
+            >
+              <span className="text-ink2">
+                {p.credits} credits for {money(p.amount, p.currency)},{' '}
+                {new Date(p.created * 1000).toLocaleDateString()}
+                <span className="block text-xs text-mute">
+                  {p.status === 'processing'
+                    ? 'The payment is on its way. The credits are added when it arrives; you need not pay again.'
+                    : 'This payment was not completed, so no credits were added.'}
+                </span>
+              </span>
+              <Badge tone={p.status === 'processing' ? 'amber' : 'rose'}>
+                {p.status === 'processing' ? 'on its way' : 'not completed'}
+              </Badge>
+            </li>
+          ))}
+        </ul>
       )}
 
       <Panel title="Buy credits" subtitle="One-time payment. No subscription, nothing renews.">
@@ -394,7 +427,7 @@ export default function BillingPage() {
                     size="sm"
                     onClick={async () => {
                       try {
-                        downloadBlob(await apiBlob(`/api/billing/invoices/${i.number}`), `${i.number}.pdf`)
+                        downloadBlob(await apiBlob(`/api/billing/invoices/${encodeURIComponent(i.number)}`), `${i.number}.pdf`)
                       } catch (e) {
                         setError((e as Error).message)
                       }

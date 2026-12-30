@@ -327,13 +327,11 @@ def issue_and_send(*, user: str, description: str, credits: int, amount: int,
                                   provider=provider, ref=ref)
     from app.services import emails
     if new and email and emails.enabled():
-        try:
-            emails.send(email, f"Your {config.app_name} receipt {inv['number']}",
-                        f"Hello {user},\n\nThank you for your payment of "
-                        f"{_money(amount, currency)}. {credits} credits have been added to "
-                        f"your account.\n\nYour {'tax invoice' if inv['tax_invoice'] else 'receipt'} "
-                        f"{inv['number']} is attached, and on the Billing page.\n",
-                        attachment=(inv["number"] + ".pdf", render_pdf(inv), "application/pdf"))
-        except Exception:
-            logger.warning("receipt email for %s not sent", inv["number"], exc_info=True)
+        text = (f"Hello {user},\n\nThank you for your payment of {_money(amount, currency)}. "
+                f"{credits} credits have been added to your account.\n\n"
+                f"Your {'tax invoice' if inv['tax_invoice'] else 'receipt'} {inv['number']} is "
+                "attached, and on the Billing page.\n")
+        emails.send_later(f"receipt {inv['number']}", lambda: emails.send(
+            email, f"Your {config.app_name} receipt {inv['number']}", text,
+            attachment=(inv["number"] + ".pdf", render_pdf(inv), "application/pdf")))
     return inv
