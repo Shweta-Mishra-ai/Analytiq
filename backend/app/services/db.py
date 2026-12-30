@@ -284,6 +284,10 @@ datasets = Table(
     Column("revision", String(32), nullable=False),
     Column("active_key", String(200), nullable=False),  # the blob holding the working frame
     Column("uploaded_at", Float, nullable=False),
+    # The size of its two files, so that what a client stores is a question
+    # to this table and not a listing of the storage.
+    Column("raw_bytes", BigInteger, nullable=False, default=0),
+    Column("active_bytes", BigInteger, nullable=False, default=0),
 )
 
 knowledge_bases = Table(
@@ -296,6 +300,7 @@ knowledge_bases = Table(
     Column("blob_key", String(200), nullable=False),    # the blob holding it at that revision
     Column("files", Integer, nullable=False, default=0),
     Column("chunks", Integer, nullable=False, default=0),
+    Column("bytes", BigInteger, nullable=False, default=0),
 )
 
 
@@ -344,6 +349,10 @@ def make_engine(url: str) -> Engine:
             "connect_timeout": 5,
             "keepalives": 1, "keepalives_idle": 30, "keepalives_interval": 10,
             "keepalives_count": 3,
+            # The same for a connection that is open already: without this, a
+            # question sent just as the network goes silent is sent again for
+            # a quarter of an hour, and every worker ends up waiting for one.
+            "tcp_user_timeout": 15_000,
             # Prepared statements belong to one connection; a pooler in
             # transaction mode (Neon, Supabase, PgBouncer) hands the next
             # statement to another, which does not know them.
@@ -626,10 +635,15 @@ def prune(eng: Optional[Engine] = None, now: Optional[float] = None) -> dict:
 ERRORS_KEPT = 200
 
 
+def check(eng: Optional[Engine] = None) -> None:
+    """Raise, with the reason, if the database does not answer."""
+    with (eng or engine()).connect() as conn:
+        conn.execute(text("SELECT 1"))
+
+
 def ping(eng: Optional[Engine] = None) -> bool:
     try:
-        with (eng or engine()).connect() as conn:
-            conn.execute(text("SELECT 1"))
+        check(eng)
         return True
     except Exception:
         logger.warning("database unreachable", exc_info=True)

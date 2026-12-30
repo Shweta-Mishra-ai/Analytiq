@@ -15,10 +15,10 @@ import logging
 import time
 import uuid
 from dataclasses import replace
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 from fastapi import HTTPException
-from sqlalchemy import delete, insert, select, update
+from sqlalchemy import delete, func, insert, select, update
 
 from app.rag.vector_store import (LOCAL_INDEX, KbGone, KnowledgeBase, RagStore, _reindexed,
                                   _Version)
@@ -75,11 +75,11 @@ class SharedKnowledgeBase(KnowledgeBase):
         t = db.knowledge_bases
         revision = uuid.uuid4().hex
         key = "{}/{}/{}.pkl".format(self.owner, self.kb_id, revision)
-        blobs.dump_signed(self._store.blobs(), key, {
+        size = blobs.dump_signed(self._store.blobs(), key, {
             "chunks": v.chunks, "vectors": v.vectors, "embedder": v.embedder,
             "files": v.files, "local_index": LOCAL_INDEX}, self._store.eng())
         row = {"name": self.name[:200], "created_at": self.created_at, "revision": revision,
-               "blob_key": key, "files": len(v.files), "chunks": len(v.chunks)}
+               "blob_key": key, "files": len(v.files), "chunks": len(v.chunks), "bytes": size}
 
         def swap(c) -> tuple[bool, str]:
             """(stored?, the file it replaces)"""
@@ -105,7 +105,6 @@ class SharedKnowledgeBase(KnowledgeBase):
         if old:
             self._store.drop(old)
         return replace(v, revision=revision)
-
 
     def _take_back(self, key: str) -> None:
         """Delete the file of a change that failed, unless the row points at
@@ -186,7 +185,14 @@ class SharedRagStore(RagStore):
         return existed
 
     def bytes_stored(self, owner: str) -> int:
-        return self.blobs().usage(self._safe(owner) + "/")
+        return self.held_by([self._safe(owner)])[owner]
+
+    def held_by(self, owners: List[str]) -> Dict[str, int]:
+        t = db.knowledge_bases
+        with db.transaction(self.eng()) as c:
+            rows = c.execute(select(t.c.owner, func.sum(t.c.bytes))
+                             .where(t.c.owner.in_(owners)).group_by(t.c.owner)).all()
+        return {**dict.fromkeys(owners, 0), **{o: int(size) for o, size in rows}}
 
     def sweep_orphans(self, older_than: float = 86400) -> int:
         """Delete files no knowledge base points at: left by a server that

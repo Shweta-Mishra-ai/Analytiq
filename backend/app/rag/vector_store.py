@@ -27,7 +27,7 @@ import unicodedata
 import uuid
 import weakref
 from dataclasses import dataclass, field, replace
-from typing import Any, Callable, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 import numpy as np
 from fastapi import HTTPException
@@ -629,6 +629,10 @@ class RagStore:
             except OSError:
                 pass
         return total
+
+    def held_by(self, owners: List[str]) -> Dict[str, int]:
+        """{owner: bytes stored} for each of `owners`."""
+        return {o: self.bytes_stored(o) for o in owners}
 
 
 def _make_store() -> RagStore:

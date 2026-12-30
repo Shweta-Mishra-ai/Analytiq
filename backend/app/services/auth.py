@@ -132,7 +132,13 @@ def _identify_admin(request: Request, token: str) -> tuple[str, bool]:
         if check_admin_key(token):
             return "admin", True
         # also allow a regular admin-flagged user account
-        user = _user_for_token(token)
+        try:
+            user = _user_for_token(token)
+        except Exception:
+            # Accounts cannot be read just now. It was not the admin key, so
+            # it counts, or an outage would be the time to guess at it.
+            admin_throttle.record_failure(address)
+            raise
         if user is not None and user.is_admin:
             return user.username, True
         if user is None:
@@ -265,17 +271,44 @@ class SharedLoginThrottle(LoginThrottle):
         self._window.clear(self._k(username))
 
 
-def _make_throttle(max_failures: int, prefix: str) -> LoginThrottle:
+class AdminKeyThrottle(SharedLoginThrottle):
+    """The shared throttle, and this server's own count while the database
+    cannot be reached. The admin key is checked without the database, and the
+    screen that says what is wrong with it is behind that key."""
+
+    def __init__(self, max_failures: int, window_sec: float = 900.0, engine=None,
+                 prefix: str = "admin:"):
+        super().__init__(max_failures, window_sec, engine, prefix)
+        self._own = LoginThrottle(max_failures, window_sec)
+
+    def _count(self, shared, own, key: str):
+        from app.services import db
+        try:
+            return shared(key)
+        except Exception as e:
+            if not db.is_unavailable(e):
+                raise
+            logger.warning("wrong admin keys are counted by this server alone: %s", e)
+            return own(key)
+
+    def retry_after(self, username: str) -> int:
+        return self._count(super().retry_after, self._own.retry_after, username)
+
+    def record_failure(self, username: str) -> None:
+        self._count(super().record_failure, self._own.record_failure, username)
+
+
+def _make_throttle(max_failures: int, prefix: str, shared=SharedLoginThrottle) -> LoginThrottle:
     from app.services import db
     if db.enabled():
-        return SharedLoginThrottle(max_failures, prefix=prefix)
+        return shared(max_failures, prefix=prefix)
     return LoginThrottle(max_failures)
 
 
 login_throttle = _make_throttle(10, "login:")
 # Wrong admin keys, by address. The admin page makes three requests with the
 # key that was typed, so this is about ten tries.
-admin_throttle = _make_throttle(30, "admin:")
+admin_throttle = _make_throttle(30, "admin:", AdminKeyThrottle)
 
 
 def check_admin_key(candidate: str) -> bool:

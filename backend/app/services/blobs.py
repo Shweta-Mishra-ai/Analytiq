@@ -535,13 +535,14 @@ class _SigningWriter:
         return memoryview(data).nbytes
 
 
-def dump_signed(store_: BlobStore, key: str, obj: Any, eng=None) -> None:
-    """Pickle `obj` to `key`, signed."""
+def dump_signed(store_: BlobStore, key: str, obj: Any, eng=None) -> int:
+    """Pickle `obj` to `key`, signed. Returns the size of the file."""
     mac = _mac_for(store_, key, eng)
     with store_.open_write(key) as f:
         f.write(_MAGIC)
         pickle.dump(obj, _SigningWriter(f, mac), protocol=pickle.HIGHEST_PROTOCOL)
         f.write(mac.digest())
+        return f.tell()
 
 
 def load_signed(store_: BlobStore, key: str, eng=None) -> Any:

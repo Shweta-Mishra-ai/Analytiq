@@ -211,6 +211,10 @@ class UserStore:
         with self._lock:
             return len(self._users) == 0
 
+    def count(self) -> int:
+        with self._lock:
+            return len(self._users)
+
     def exists(self, username: str) -> bool:
         with self._lock:
             return username.strip().lower() in self._users
@@ -359,6 +363,14 @@ class UserStore:
         out.sort(key=lambda u: u.created_at)
         return out
 
+    def page(self, find: str = "", limit: int = 50, offset: int = 0) -> tuple[list, int]:
+        """(`limit` accounts from `offset` on, how many there are in all), of
+        those whose name or email address contains `find`, newest first."""
+        find = find.strip().lower()
+        found = [u for u in reversed(self.list())
+                 if find in u.username or find in u.email.lower()]
+        return found[offset:offset + limit], len(found)
+
     def delete(self, username: str) -> bool:
         username = username.strip().lower()
         with self._lock:
@@ -421,6 +433,11 @@ class SqlUserStore:
     def _email_key(email: str) -> Optional[str]:
         from app.services.emails import normalize_email
         return normalize_email(email) or None
+
+    def count(self) -> int:
+        from sqlalchemy import func, select
+        with self._db.transaction(self._eng()) as c:
+            return c.execute(select(func.count()).select_from(self._db.users)).scalar_one()
 
     def is_empty(self) -> bool:
         from sqlalchemy import select
@@ -557,6 +574,19 @@ class SqlUserStore:
         with self._db.transaction(self._eng()) as c:
             rows = c.execute(select(t).order_by(t.c.created_at)).all()
         return [_public(self._user(r)) for r in rows]
+
+    def page(self, find: str = "", limit: int = 50, offset: int = 0) -> tuple[list, int]:
+        from sqlalchemy import func, or_, select
+        t = self._db.users
+        find = find.strip().lower()
+        which = or_(t.c.username.contains(find, autoescape=True),
+                    func.lower(t.c.email).contains(find, autoescape=True))
+        with self._db.transaction(self._eng()) as c:
+            total = c.execute(select(func.count()).select_from(t).where(which)).scalar_one()
+            rows = c.execute(select(t).where(which)
+                             .order_by(t.c.created_at.desc(), t.c.username.desc())
+                             .limit(limit).offset(offset)).all()
+        return [_public(self._user(r)) for r in rows], total
 
     def delete(self, username: str) -> bool:
         from sqlalchemy import delete

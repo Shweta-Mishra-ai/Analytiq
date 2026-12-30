@@ -113,18 +113,29 @@ def _balance_view(unlimited: bool, allowance: int, free_used: int, paid: int,
             "account_unlimited": bool(account_unlimited)}
 
 
-def _always_unlimited(username: str, is_admin: bool) -> bool:
+def _always_unlimited(username: str, is_admin: bool, account=None) -> bool:
     """Unlimited whatever the store says: admins, the open single-user
-    mode, admin accounts and FREE_USERS."""
+    mode, admin accounts and FREE_USERS. `account` is the user store's, when
+    it has been read already."""
     from app.services.auth import LOCAL_OWNER
     if is_admin or username in ("admin", LOCAL_OWNER):
         return True
     from app.services.user_store import user_store
-    account = user_store.get(username)
+    account = account or user_store.get(username)
     if account is not None and account.is_admin:
         return True
     free = {u.strip().lower() for u in config.free_users.split(",") if u.strip()}
     return username in free
+
+
+def _allowance(account) -> int:
+    """Free credits a day for this account (None: one the user store does not
+    have): none until a signed-up account confirms its email (see
+    services/emails.py), which is what keeps one person from collecting them
+    on many accounts."""
+    if account is not None and not account.email_verified:
+        return 0
+    return config.free_daily_credits
 
 
 class CreditStore:
@@ -227,14 +238,9 @@ class CreditStore:
 
     @staticmethod
     def free_allowance(username: str) -> int:
-        """Free credits a day for this account: none until a signed-up
-        account confirms its email (see services/emails.py), which is what
-        keeps one person from collecting them on many accounts."""
+        """Free credits a day for this account (see _allowance)."""
         from app.services.user_store import user_store
-        account = user_store.get(username)
-        if account is not None and not account.email_verified:
-            return 0
-        return config.free_daily_credits
+        return _allowance(user_store.get(username))
 
     def balance(self, username: str, is_admin: bool = False) -> dict:
         unlimited = self.is_unlimited(username, is_admin)
@@ -243,6 +249,10 @@ class CreditStore:
             a = self._acct(username)
             return _balance_view(unlimited, allowance, a["free_used"], a["paid"],
                                  self._net_left(a), bool(a.get("unlimited")))
+
+    def balances(self, accounts: list) -> dict[str, dict]:
+        """The balance of each of these accounts (the user store's), by name."""
+        return {a.username: self.balance(a.username, a.is_admin) for a in accounts}
 
     def history(self, username: str, limit: int = _HISTORY, since: float = 0.0) -> list[dict]:
         """The account's latest entries from `since` on, newest first (at
@@ -416,22 +426,34 @@ class SqlCreditStore(CreditStore):
         row = self._peek(username)
         return bool(row and row["unlimited"])
 
-    def balance(self, username: str, is_admin: bool = False) -> dict:
+    def _balances(self, who: dict, is_admin: bool = False) -> dict[str, dict]:
+        """{username: balance} for {username: its account or None}, however
+        many there are, in two questions to the database."""
         from sqlalchemy import select
-        unlimited = self.is_unlimited(username, is_admin)
-        allowance = self.free_allowance(username)
-        row = self._peek(username) or {"paid": 0, "free_day": "", "free_used": 0,
-                                       "unlimited": False, "net": ""}
-        free_used = row["free_used"] if row["free_day"] == _today() else 0
-        net_left = None
-        if row["net"] and config.free_credits_per_network > 0:
-            t = self._db.credit_networks
-            with self._db.transaction(self._eng()) as c:
-                nr = c.execute(select(t).where(t.c.net == row["net"])).first()
-            used = int(nr.used) if nr is not None and nr.day == _today() else 0
-            net_left = max(0, config.free_credits_per_network - used)
-        return _balance_view(unlimited, allowance, free_used, row["paid"], net_left,
-                             bool(row["unlimited"]))
+        t, n = self._db.credit_accounts, self._db.credit_networks
+        today, cap = _today(), config.free_credits_per_network
+        with self._db.transaction(self._eng()) as c:
+            rows = {r.username: r for r in c.execute(select(t).where(t.c.username.in_(who)))}
+            nets = {r.net for r in rows.values() if r.net} if cap > 0 else set()
+            used = {r.net: int(r.used) if r.day == today else 0
+                    for r in c.execute(select(n).where(n.c.net.in_(nets)))} if nets else {}
+        out = {}
+        for name, account in who.items():
+            r = rows.get(name)
+            free_used = r.free_used if r is not None and r.free_day == today else 0
+            net_left = max(0, cap - used.get(r.net, 0)) if r is not None and r.net in nets else None
+            own = bool(r is not None and r.unlimited)
+            out[name] = _balance_view(own or _always_unlimited(name, is_admin, account),
+                                      _allowance(account), free_used,
+                                      r.paid if r is not None else 0, net_left, own)
+        return out
+
+    def balance(self, username: str, is_admin: bool = False) -> dict:
+        from app.services.user_store import user_store
+        return self._balances({username: user_store.get(username)}, is_admin)[username]
+
+    def balances(self, accounts: list) -> dict[str, dict]:
+        return self._balances({a.username: a for a in accounts}) if accounts else {}
 
     def history(self, username: str, limit: int = 50, since: float = 0.0) -> list[dict]:
         from sqlalchemy import select

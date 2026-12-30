@@ -15,14 +15,16 @@ interface ClientUser {
 interface Status {
   memory_mb: number | null
   heavy_jobs: { slots: number; running: number; waiting: number }
-  disk_free_mb: number
-  disk_total_mb: number
-  clients: number
+  // null: it could not be read (see problems).
+  disk_free_mb: number | null
+  disk_total_mb: number | null
+  clients: number | null
   limits: Record<string, number>
   recent_errors: { reference: string; at: number; method: string; path: string; user: string; error: string }[]
   alerts_configured: boolean
-  backups: { name: string; created_at: number; size_mb: number }[]
+  backups: { name: string; created_at: number; size_mb: number }[] | null
   backup_every_hours: number
+  storage: { database: string; files: string }
   /** What is wrong with how the server is set up, in sentences. */
   problems: string[]
   your_address: { ip: string; problem: string }
@@ -55,6 +57,15 @@ interface UpiPayment {
 }
 
 const KEY = 'analytiq-admin-key'
+const PAGE = 50
+
+class Refused extends Error {
+  status: number
+  constructor(message: string, status: number) {
+    super(message)
+    this.status = status
+  }
+}
 
 async function call<T>(key: string, path: string, method = 'GET', body?: unknown): Promise<T> {
   const res = await fetch(path, {
@@ -69,7 +80,7 @@ async function call<T>(key: string, path: string, method = 'GET', body?: unknown
     } catch {
       /* not JSON */
     }
-    throw new Error(res.status === 401 ? 'That admin key was not accepted.' : String(detail))
+    throw new Refused(res.status === 401 ? 'That admin key was not accepted.' : String(detail), res.status)
   }
   return res.json() as Promise<T>
 }
@@ -83,7 +94,12 @@ export default function AdminPage() {
     }
   })
   const [typed, setTyped] = useState('')
+  const [open, setOpen] = useState(false)
+  // null: they cannot be read just now.
   const [users, setUsers] = useState<ClientUser[] | null>(null)
+  const [total, setTotal] = useState(0)
+  const [shown, setShown] = useState({ find: '', offset: 0 })
+  const [find, setFind] = useState('')
   const [status, setStatus] = useState<Status | null>(null)
   const [error, setError] = useState('')
   const [note, setNote] = useState('')
@@ -93,26 +109,39 @@ export default function AdminPage() {
 
   const load = useCallback(async (k: string) => {
     setError('')
-    try {
-      const [u, s, p] = await Promise.all([
-        call<{ users: ClientUser[] }>(k, '/api/admin/users'),
-        call<Status>(k, '/api/admin/status'),
-        call<{ pending: UpiPayment[] }>(k, '/api/admin/upi-payments'),
-      ])
-      setUsers(u.users)
-      setStatus(s)
-      setUpi(p.pending)
-      try {
-        sessionStorage.setItem(KEY, k)
-      } catch {
-        /* private window */
-      }
-    } catch (e) {
-      setUsers(null)
+    // Each part on its own: when the database is down the clients cannot be
+    // listed, and that is when the server's status is wanted.
+    const list = new URLSearchParams({ find: shown.find, limit: String(PAGE), offset: String(shown.offset) })
+    const [u, s, p] = await Promise.allSettled([
+      call<{ users: ClientUser[]; total: number }>(k, `/api/admin/users?${list}`),
+      call<Status>(k, '/api/admin/status'),
+      call<{ pending: UpiPayment[] }>(k, '/api/admin/upi-payments'),
+    ])
+    const failed = [u, s, p].flatMap((r) => (r.status === 'rejected' ? [r.reason as Error] : []))
+    const refused = failed.find((e) => e instanceof Refused && [401, 429].includes(e.status))
+    if (failed.length) setError((refused ?? failed[0]).message)
+    if (refused || failed.length === 3) {
+      setOpen(false)
       setKey('')
-      setError((e as Error).message)
+      if (!refused) setTyped(k) // nothing wrong with the key: Open tries again
+      return
     }
-  }, [])
+    setOpen(true)
+    if (u.status === 'fulfilled' && !u.value.users.length && shown.offset) {
+      // The last client of the last page was deleted.
+      setShown({ ...shown, offset: Math.max(0, shown.offset - PAGE) })
+      return
+    }
+    setUsers(u.status === 'fulfilled' ? u.value.users : null)
+    setTotal(u.status === 'fulfilled' ? u.value.total : 0)
+    if (s.status === 'fulfilled') setStatus(s.value)
+    if (p.status === 'fulfilled') setUpi(p.value.pending)
+    try {
+      sessionStorage.setItem(KEY, k)
+    } catch {
+      /* private window */
+    }
+  }, [shown])
 
   useEffect(() => {
     if (key) load(key)
@@ -165,7 +194,7 @@ export default function AdminPage() {
     'rounded-lg border border-edge bg-panel2 px-3 py-2 text-sm text-ink outline-none focus:border-accent'
   const btn = 'rounded-lg border border-edge px-2.5 py-1 text-[11px] font-semibold text-ink2 hover:bg-panel2'
 
-  if (!key || !users) {
+  if (!key || !open) {
     return (
       <div className="flex h-full items-center justify-center p-6">
         <form
@@ -207,7 +236,8 @@ export default function AdminPage() {
               /* private window */
             }
             setKey('')
-            setUsers(null)
+            setTyped('')
+            setOpen(false)
           }}
         >
           Lock
@@ -220,9 +250,14 @@ export default function AdminPage() {
         <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
           {[
             ['Memory in use', status.memory_mb != null ? `${status.memory_mb} MB` : '—'],
-            ['Disk free', `${(status.disk_free_mb / 1024).toFixed(1)} of ${(status.disk_total_mb / 1024).toFixed(1)} GB`],
+            [
+              'Disk free',
+              status.disk_free_mb != null && status.disk_total_mb != null
+                ? `${(status.disk_free_mb / 1024).toFixed(1)} of ${(status.disk_total_mb / 1024).toFixed(1)} GB`
+                : '—',
+            ],
             ['Heavy jobs', `${status.heavy_jobs.running} running, ${status.heavy_jobs.waiting} waiting`],
-            ['Clients', String(status.clients)],
+            ['Clients', status.clients?.toLocaleString() ?? '—'],
           ].map(([label, value]) => (
             <div key={label} className="rounded-xl border border-edge bg-panel p-3">
               <div className="text-[10px] uppercase text-mute">{label}</div>
@@ -358,11 +393,25 @@ export default function AdminPage() {
       )}
 
       <div className="rounded-xl border border-edge bg-panel p-4">
-        <div className="flex items-center justify-between">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <h2 className="text-sm font-bold text-ink">Clients</h2>
-          <button className={btn} onClick={() => backup()}>
-            Download backup
-          </button>
+          <form
+            className="flex gap-2"
+            onSubmit={(e) => {
+              e.preventDefault()
+              setShown({ find: find.trim(), offset: 0 })
+            }}
+          >
+            <input
+              className={`${input} w-56 py-1 text-xs`}
+              type="search"
+              placeholder="Name or email address"
+              aria-label="Find a client"
+              value={find}
+              onChange={(e) => setFind(e.target.value)}
+            />
+            <button className={btn}>Find</button>
+          </form>
         </div>
         <table className="mt-3 w-full text-left text-xs">
           <thead className="text-[10px] uppercase text-mute">
@@ -376,7 +425,7 @@ export default function AdminPage() {
             </tr>
           </thead>
           <tbody>
-            {users.map((u) => (
+            {(users ?? []).map((u) => (
               <tr key={u.username} className="border-t border-edge text-ink2">
                 <td className="py-2">
                   <div className="font-semibold">{u.username}</div>
@@ -448,15 +497,38 @@ export default function AdminPage() {
                 </td>
               </tr>
             ))}
-            {users.length === 0 && (
+            {!users?.length && (
               <tr>
                 <td colSpan={6} className="py-4 text-center text-mute">
-                  No clients yet. Create the first one above.
+                  {!users
+                    ? 'The clients cannot be listed just now.'
+                    : shown.find
+                      ? `No client's name or email address contains “${shown.find}”.`
+                      : 'No clients yet. Create the first one above.'}
                 </td>
               </tr>
             )}
           </tbody>
         </table>
+        {total > PAGE && (
+          <div className="mt-3 flex items-center justify-end gap-3 text-xs text-mute" data-testid="client-pages">
+            {shown.offset + 1}–{Math.min(shown.offset + PAGE, total)} of {total.toLocaleString()}, newest first
+            <button
+              className={`${btn} disabled:opacity-40`}
+              disabled={shown.offset === 0}
+              onClick={() => setShown({ ...shown, offset: Math.max(0, shown.offset - PAGE) })}
+            >
+              Newer
+            </button>
+            <button
+              className={`${btn} disabled:opacity-40`}
+              disabled={shown.offset + PAGE >= total}
+              onClick={() => setShown({ ...shown, offset: shown.offset + PAGE })}
+            >
+              Older
+            </button>
+          </div>
+        )}
       </div>
 
       {status && (
@@ -464,21 +536,30 @@ export default function AdminPage() {
           <div className="rounded-xl border border-edge bg-panel p-4" data-testid="backups">
             <div className="flex items-center justify-between">
               <h2 className="text-sm font-bold text-ink">Saved backups</h2>
-              <button
-                className={btn}
-                onClick={() => act(() => call(key, '/api/admin/backups', 'POST'), 'Backup taken.')}
-              >
-                Back up now
-              </button>
+              <span className="space-x-2">
+                <button className={btn} onClick={() => backup()}>
+                  Download everything now
+                </button>
+                <button
+                  className={btn}
+                  onClick={() => act(() => call(key, '/api/admin/backups', 'POST'), 'Backup taken.')}
+                >
+                  Back up now
+                </button>
+              </span>
             </div>
             <p className="mt-1 text-[11px] text-mute">
               {status.backup_every_hours > 0
-                ? `Taken every ${status.backup_every_hours} hours and kept on the server's disk.`
+                ? `Taken every ${status.backup_every_hours} hours and kept ${
+                    status.storage.files === 's3' ? 'in your S3 bucket.' : "on the server's disk."
+                  }`
                 : 'Scheduled backups are off (BACKUP_EVERY_HOURS=0).'}{' '}
-              They do not survive losing that disk: download one regularly and keep it elsewhere.
+              {status.storage.files === 's3'
+                ? 'They hold accounts, credits and invoices, not clients’ files, which are in the bucket itself.'
+                : 'They do not survive losing that disk: download one regularly and keep it elsewhere.'}
             </p>
             <ul className="mt-3 space-y-1.5 text-xs">
-              {status.backups.map((b) => (
+              {status.backups?.map((b) => (
                 <li key={b.name} className="flex items-center justify-between text-ink2">
                   <span>
                     {new Date(b.created_at * 1000).toLocaleString()} · {b.size_mb} MB
@@ -488,15 +569,19 @@ export default function AdminPage() {
                   </button>
                 </li>
               ))}
-              {status.backups.length === 0 && <li className="text-mute">None yet.</li>}
+              {!status.backups?.length && (
+                <li className="text-mute">{status.backups ? 'None yet.' : 'They cannot be listed just now.'}</li>
+              )}
             </ul>
           </div>
 
           <div className="rounded-xl border border-edge bg-panel p-4" data-testid="errors">
             <h2 className="text-sm font-bold text-ink">Recent errors</h2>
             <p className="mt-1 text-[11px] text-mute">
-              Unexpected failures since the server last started, newest first. A client quoting a reference
-              is quoting one of these.{' '}
+              {status.storage.database === 'files'
+                ? 'Unexpected failures since the server last started, newest first.'
+                : 'The latest unexpected failures of all your servers, newest first.'}{' '}
+              A client quoting a reference is quoting one of these.{' '}
               {status.alerts_configured
                 ? 'Alerts are being sent to your webhook.'
                 : 'Set ALERT_WEBHOOK_URL to be told as they happen.'}

@@ -124,16 +124,23 @@ def media_job(what: str = "file", client: str = ""):
 def owner_usage(owner: str) -> dict:
     """What a client stores: bytes held (datasets and knowledge bases) and
     number of datasets."""
+    return usage_of([owner])[owner]
+
+
+def usage_of(owners: list) -> dict[str, dict]:
+    """`owner_usage` of each of these clients."""
     from app.services.dataset_store import store
-    used = store.bytes_stored(owner)
+    held = store.held_by(owners)
     try:
         from app.rag.vector_store import rag_store
-        used += rag_store.bytes_stored(owner)
+        for owner, size in rag_store.held_by(owners).items():
+            held[owner] = (held[owner][0], held[owner][1] + size)
     except ImportError:
         pass  # RAG deps not installed in this environment
-    return {"used_mb": round(used / 2**20, 1), "datasets": store.count(owner),
-            "quota_mb": config.max_storage_mb_per_owner,
-            "max_datasets": config.max_datasets_per_owner}
+    return {owner: {"used_mb": round(size / 2**20, 1), "datasets": n,
+                    "quota_mb": config.max_storage_mb_per_owner,
+                    "max_datasets": config.max_datasets_per_owner}
+            for owner, (n, size) in held.items()}
 
 
 def check_storage(owner: str, incoming_bytes: int, dataset: bool = True) -> None:

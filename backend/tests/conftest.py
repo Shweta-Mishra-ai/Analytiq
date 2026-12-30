@@ -20,7 +20,6 @@ from __future__ import annotations
 import io
 import os
 import sys
-import uuid
 
 import numpy as np
 import pandas as pd
@@ -34,6 +33,8 @@ os.environ["APP_PASSWORD"] = ""
 # request-rate limit has its own tests (test_production_limits.py).
 os.environ["RATE_LIMIT_PER_MINUTE"] = "0"
 os.environ["BACKUP_EVERY_HOURS"] = "0"
+
+from _databases import KINDS, empty_databases  # noqa: E402  (after the settings above)
 
 
 def _make_hr_df(seed: int = 42, n: int = 500) -> pd.DataFrame:
@@ -145,32 +146,11 @@ def _nothing_remembered(monkeypatch):
 
 # ── several servers on one database ──────────────────────
 
-_POSTGRES = os.environ.get("TEST_POSTGRES_URL", "").strip()
-
-
-@pytest.fixture(params=["sqlite", "postgresql"] if _POSTGRES else ["sqlite"])
+@pytest.fixture(params=KINDS)
 def new_database(request, tmp_path):
-    """new_database(): the address of an empty database, a SQLite file or a
-    schema of its own on the Postgres server TEST_POSTGRES_URL names."""
-    if request.param == "sqlite":
-        yield lambda: f"sqlite:///{tmp_path}/shared-{uuid.uuid4().hex[:6]}.db"
-        return
-    from sqlalchemy import create_engine, text
-    from app.services import db
-    admin = create_engine(db.normalize_url(_POSTGRES), isolation_level="AUTOCOMMIT")
-    schemas = []
-
-    def make() -> str:
-        schemas.append("t_" + uuid.uuid4().hex[:12])
-        with admin.connect() as c:
-            c.execute(text(f"CREATE SCHEMA {schemas[-1]}"))
-        return "{}{}options=-csearch_path%3D{}".format(
-            _POSTGRES, "&" if "?" in _POSTGRES else "?", schemas[-1])
-    yield make
-    with admin.connect() as c:
-        for schema in schemas:
-            c.execute(text(f"DROP SCHEMA {schema} CASCADE"))
-    admin.dispose()
+    """new_database(): the address of an empty database."""
+    with empty_databases(request.param, tmp_path) as make:
+        yield make
 
 
 @pytest.fixture()

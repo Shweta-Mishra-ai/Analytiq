@@ -38,6 +38,9 @@ def reason(e: BaseException) -> str:
 
 # ── what needs the operator's attention ──────────────────
 
+_OUTAGES = ("The shared database (DATABASE_URL) cannot be reached",
+            "The file storage cannot be used")
+
 _STORAGE_PROBLEMS = {
     "another": ["The file storage belongs to another installation's database. Clients' files "
                 "will not be found, and nothing in it is cleaned up. Check DATABASE_URL, "
@@ -135,9 +138,9 @@ def problems() -> List[str]:
     out += _quiet_mistakes()
     if db.enabled():
         try:
-            db.engine()
+            db.check()
         except Exception as e:
-            return [f"The shared database (DATABASE_URL) cannot be reached: {reason(e)}"] + out
+            return [f"{_OUTAGES[0]}: {reason(e)}"] + out
     if setup_required() and not key:
         out.append("APP_ADMIN_KEY is not set and there are no accounts: every request is "
                    "refused until it is set (REQUIRE_AUTH is on).")
@@ -149,7 +152,7 @@ def problems() -> List[str]:
             blobs.store().check()
             out += _STORAGE_PROBLEMS.get(blobs.storage_state(), [])
         except Exception as e:
-            out.append(f"The file storage cannot be used: {reason(e)}")
+            out.append(f"{_OUTAGES[1]}: {reason(e)}")
         if os.path.exists(os.path.join(config.data_dir, "users.pkl")) and user_store.is_empty():
             out.append("DATA_DIR holds the accounts and data of a single server, and the "
                        "shared database is empty. Run: python -m app.migrate")
@@ -232,26 +235,30 @@ def overview() -> dict:
     from app.services.limits import job_gate
     from app.services.user_store import user_store
     wrong: List[str] = []
+    outage = False                       # already named by problems()
 
     def part(what: str, fn: Callable[[], T], default: T) -> T:
         try:
             return fn()
         except Exception as e:
             logger.warning("admin status: %s unavailable", what, exc_info=True)
-            wrong.append(f"{what} could not be read: {reason(e)}")
+            if not (outage and is_outage(e)):
+                wrong.append(f"{what} could not be read: {reason(e)}")
             return default
 
+    # Unknown is null, never 0: "0 clients" would be a false figure.
     wrong += part("The setup", problems, [])
+    outage = any(p.startswith(_OUTAGES) for p in wrong)
     disk = part("The data disk", lambda: shutil.disk_usage(_disk_folder()), None)
     out: dict[str, Any] = {
         "memory_mb": _memory_mb(), "heavy_jobs": job_gate.stats(),
         "datasets_in_memory": dataset_store.memory_stats(),
-        "disk_free_mb": disk.free // 2**20 if disk else 0,
-        "disk_total_mb": disk.total // 2**20 if disk else 0,
-        "clients": part("The accounts", lambda: len(user_store.list()), 0),
+        "disk_free_mb": disk.free // 2**20 if disk else None,
+        "disk_total_mb": disk.total // 2**20 if disk else None,
+        "clients": part("The accounts", user_store.count, None),
         "recent_errors": recent_errors()[:20],
         "alerts_configured": bool(config.alert_webhook_url),
-        "backups": part("The backups", list_backups, []),
+        "backups": part("The backups", list_backups, None),
         "backup_every_hours": config.backup_every_hours,
         "server": db.INSTANCE_ID,
         "storage": {"database": _database_kind(), "files": part(

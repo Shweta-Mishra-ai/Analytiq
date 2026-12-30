@@ -294,6 +294,10 @@ class DatasetStore:
                     pass
         return total
 
+    def held_by(self, owners: list[str]) -> dict[str, tuple[int, int]]:
+        """{owner: (datasets, bytes stored)} for each of `owners`."""
+        return {o: (self.count(o), self.bytes_stored(o)) for o in owners}
+
     # ── dataframes ───────────────────────────────────────
     def get_df(self, owner: str, ds_id: str) -> Optional[pd.DataFrame]:
         """Active (possibly cleaned) dataframe."""
@@ -798,9 +802,9 @@ class SharedDatasetStore(DatasetStore):
         t = self._db.datasets
         return stmt.where(t.c.owner == owner).where(t.c.dataset_id == ds_id)
 
-    def _dump(self, key: str, obj: Any) -> None:
+    def _dump(self, key: str, obj: Any) -> int:
         from app.services.blobs import dump_signed
-        dump_signed(self._blobs(), key, obj, self._eng())
+        return dump_signed(self._blobs(), key, obj, self._eng())
 
     def _load_blob(self, key: str) -> Optional[Any]:
         from app.services.blobs import load_signed
@@ -851,14 +855,21 @@ class SharedDatasetStore(DatasetStore):
             return [_meta_from_json(r.meta) for r in c.execute(stmt)]
 
     def count(self, owner: str) -> int:
+        return self.held_by([self._safe(owner)])[owner][0]
+
+    def bytes_stored(self, owner: str) -> int:
+        return self.held_by([self._safe(owner)])[owner][1]
+
+    def held_by(self, owners: list[str]) -> dict[str, tuple[int, int]]:
+        """Uploads and working copies; not the caches, which the app makes
+        for itself."""
         from sqlalchemy import func, select
         t = self._db.datasets
         with self._db.transaction(self._eng()) as c:
-            return int(c.execute(select(func.count()).select_from(t)
-                                 .where(t.c.owner == self._safe(owner))).scalar_one())
-
-    def bytes_stored(self, owner: str) -> int:
-        return self._blobs().usage(self._safe(owner) + "/")
+            rows = c.execute(select(t.c.owner, func.count(),
+                                    func.sum(t.c.raw_bytes + t.c.active_bytes))
+                             .where(t.c.owner.in_(owners)).group_by(t.c.owner)).all()
+        return {**{o: (0, 0) for o in owners}, **{o: (int(n), int(size)) for o, n, size in rows}}
 
     # changes --------------------------------------------------------------
     def _store_new(self, owner: str, ds_id: str, df: pd.DataFrame, meta: DatasetMeta) -> str:
@@ -873,11 +884,12 @@ class SharedDatasetStore(DatasetStore):
         revision = uuid.uuid4().hex
         active_key = self._key(owner, ds_id, f"active-{revision}.pkl")
         try:
-            self._dump(self._key(owner, ds_id, "raw.pkl"), _without_roles(frame("raw")))
-            self._dump(active_key, _without_roles(frame("active")))
+            raw = self._dump(self._key(owner, ds_id, "raw.pkl"), _without_roles(frame("raw")))
+            active = self._dump(active_key, _without_roles(frame("active")))
             self._db.atomic(lambda c: c.execute(insert(self._db.datasets).values(
                 owner=owner, dataset_id=ds_id, meta=_meta_to_json(meta), revision=revision,
-                active_key=active_key, uploaded_at=meta.uploaded_at)), self._eng())
+                active_key=active_key, uploaded_at=meta.uploaded_at, raw_bytes=raw,
+                active_bytes=active)), self._eng())
         except BaseException:
             self._take_back(owner, ds_id, active_key)
             raise
@@ -903,7 +915,7 @@ class SharedDatasetStore(DatasetStore):
         t = self._db.datasets
         revision = uuid.uuid4().hex
         key = self._key(owner, ds_id, f"active-{revision}.pkl")
-        self._dump(key, _without_roles(df))
+        size = self._dump(key, _without_roles(df))
 
         def swap(c):
             row = c.execute(self._where(select(t.c.active_key, t.c.meta), owner, ds_id)
@@ -913,7 +925,8 @@ class SharedDatasetStore(DatasetStore):
             meta = dataclasses.replace(_meta_from_json(row.meta), rows=len(df),
                                        cols=df.shape[1])
             c.execute(self._where(update(t), owner, ds_id).values(
-                revision=revision, active_key=key, meta=_meta_to_json(meta)))
+                revision=revision, active_key=key, meta=_meta_to_json(meta),
+                active_bytes=size))
             return row.active_key, meta
         try:
             swapped = self._db.atomic(swap, self._eng())

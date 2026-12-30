@@ -9,7 +9,7 @@ import logging
 import os
 import time
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel
 from starlette.background import BackgroundTask
@@ -40,15 +40,18 @@ def create_client_user(req: CreateUserRequest):
 
 
 @router.get("/users")
-def list_client_users():
+def list_client_users(find: str = Query("", max_length=200), limit: int = Query(50, ge=1, le=200),
+                      offset: int = Query(0, ge=0)):
+    """Client accounts, newest first, a page at a time; `find` is part of a
+    name or an email address."""
     from app.services.credits import credit_store
-    from app.services.limits import owner_usage
-    return {"users": [
+    from app.services.limits import usage_of
+    users, total = user_store.page(find, limit, offset)
+    usage, credits = usage_of([u.username for u in users]), credit_store.balances(users)
+    return {"total": total, "users": [
         {"username": u.username, "created_at": u.created_at, "is_admin": u.is_admin,
-         "email": u.email, "usage": owner_usage(u.username),
-         "credits": credit_store.balance(u.username, u.is_admin)}
-        for u in user_store.list()
-    ]}
+         "email": u.email, "email_verified": u.email_verified,
+         "usage": usage[u.username], "credits": credits[u.username]} for u in users]}
 
 
 class ResetPasswordRequest(BaseModel):
