@@ -11,7 +11,9 @@ import pandas as pd
 
 from scipy import stats as scipy_stats
 
-from app.engines.domains.base import Insight, build_insight, col_stats
+from app.engines.domains.base import build_insight
+from app.services.columns import (RATES, cost_column, event_date, money_column, named,
+                                  order_column, period_name, periods, pick, profit_column, words)
 from app.services.stat_guards import MIN_N
 from app.services.wording import count
 
@@ -19,42 +21,32 @@ logger = logging.getLogger(__name__)
 
 
 
-from app.services.stat_guards import p_eq  # noqa: E402
+from app.services.stat_guards import HEADLINE_P, p_eq  # noqa: E402
 
 def _detect_finance_cols(df: pd.DataFrame) -> dict:
-    """Detect finance columns by keyword matching. Returns dict of col roles."""
-    def _find(*kws, excl=(), numeric_only=False):
-        for c in df.columns:
-            cl = c.lower()
-            if numeric_only and not pd.api.types.is_numeric_dtype(df[c]):
-                continue
-            if any(k in cl for k in kws) and not any(e in cl for e in excl):
-                return c
-        return None
-
-    # Rate/percentage suffixes that indicate a column is NOT an absolute
-    # monetary value even if it contains "cost"/"revenue"/etc. — e.g.
-    # 'cost_percentage', 'revenue_pct', 'margin_rate' must be excluded from
-    # matchers looking for absolute money columns, or a value like 65 (%)
-    # gets summed as if it were 65 (currency units), producing wildly wrong
-    # margin/variance figures.
-    RATE_EXCL = ("percentage", "percent", "_pct", "rate", "ratio", "ppm")
-
+    """Which column holds the revenue, the cost, the budget... and, under
+    "period", the period each row belongs to (a Series), in order of time."""
+    money, what = money_column(df)
     return {
-        "rev":    _find("revenue", "total_revenue", "income", "turnover", "net_sales",
-                        excl=RATE_EXCL, numeric_only=True),
-        "cost":   _find("cost", "cogs", "cost_of_goods", "expense", excl=RATE_EXCL,
-                        numeric_only=True),
-        "profit": _find("net_profit", "profit", "net_income", "ebitda", "operating_profit",
-                        excl=RATE_EXCL, numeric_only=True),
-        "budget": _find("budget", "plan", "target", "forecast", excl=RATE_EXCL,
-                        numeric_only=True),
-        "actual": _find("actual", "actuals", excl=RATE_EXCL, numeric_only=True),
-        "opex":   _find("opex", "operating_expense", "operating_cost", excl=RATE_EXCL,
-                        numeric_only=True),
-        "period": _find("month", "quarter", "period", "date", "year"),
-        "cat":    _find("category", "department", "account", "cost_centre", "segment"),
+        "rev":    money if what == "Revenue" else None,
+        # In a list of payments the amount is the cost.
+        "cost":   cost_column(df) or (money if what == "Spend" else None),
+        "profit": profit_column(df),
+        "budget": pick(df, "budget", "budgeted", "plan", "planned", "target", "forecast",
+                       kind="number", but=RATES),
+        "actual": pick(df, "actual", kind="number", but=RATES + ("price", "budget")),
+        "opex":   pick(df, "opex", "operating expense", "operating cost", kind="number",
+                       but=RATES),
+        "period": periods(df),
+        "cat":    pick(df, "category", "department", "account", "cost center", "cost centre",
+                       "segment", kind="group"),
     }
+
+
+def _is_cogs(cost_col) -> bool:
+    """Whether revenue less this cost is a gross margin; less "cost" or
+    "expense" it is a margin after costs nobody has named."""
+    return named(cost_col, "cogs", "cost of goods", "cost of sales")
 
 
 def _finance_margin_insights(df, cols, stats, insights, findings, risks, opps) -> None:
@@ -65,49 +57,76 @@ def _finance_margin_insights(df, cols, stats, insights, findings, risks, opps) -
         total_rev  = float(df[rev_col].sum())
         total_cost = float(df[cost_col].sum())
         if total_rev > 0:
-            gross_margin = (total_rev - total_cost) / total_rev * 100
-            finding_text = (
-                f"Gross margin: {gross_margin:.1f}% "
-                f"(Revenue: {total_rev:,.0f}, COGS: {total_cost:,.0f})"
-            )
-            findings.append(finding_text)
+            margin = (total_rev - total_cost) / total_rev * 100
+            cogs = _is_cogs(cost_col)
+            findings.append(
+                (f"Gross margin: {margin:.1f}% (Revenue: {total_rev:,.0f}, "
+                 f"COGS: {total_cost:,.0f})") if cogs else
+                f"Margin: {margin:.1f}% (Revenue: {total_rev:,.0f}, Cost: {total_cost:,.0f})")
 
-            # Cost increase (as % of current COGS) that would wipe out gross
-            # profit: costs rise until they equal revenue. GM% = profit/rev, so
-            # the buffer as a % of COGS is profit/cost = GM/(100-GM)*100.
-            breakeven_cost_rise = (gross_margin / (100 - gross_margin) * 100
-                                   if 0 < gross_margin < 100 else 0)
-            if gross_margin < 10:
-                risks.append(
-                    f"Thin gross margin ({gross_margin:.1f}%) — leaves little buffer "
-                    "for operating expenses and downturns (internal review threshold: 10%)."
-                )
+            # Cost increase (as % of current cost) that would wipe out the
+            # profit: costs rise until they equal revenue. M% = profit/rev, so
+            # the buffer as a % of cost is profit/cost = M/(100-M)*100.
+            room = margin / (100 - margin) * 100 if 0 < margin < 100 else 0
+            evidence = (f"Revenue={total_rev:,.0f} | Cost={total_cost:,.0f} | "
+                        f"Margin={margin:.1f}%")
+            if margin <= 0:
+                short = total_cost - total_rev
+                risks.append(f"Costs exceed revenue by {short:,.0f}: the margin is "
+                             f"{margin:.1f}%.")
                 insights.append(build_insight(
-                    title=f"Gross Margin Low: {gross_margin:.1f}% (Below 10% Review Threshold)",
-                    problem=f"Gross margin of {gross_margin:.1f}% leaves a narrow buffer.",
-                    cause="Costs are consuming most of revenue — worth checking whether "
-                          "COGS is rising faster than revenue in this data.",
-                    evidence=f"Revenue={total_rev:,.0f} | Cost={total_cost:,.0f} | "
-                             f"GM={gross_margin:.1f}%",
-                    action="1. Audit COGS line items  2. Identify the top cost drivers  "
+                    title=f"Costs exceed revenue by {short:,.0f}",
+                    problem=f"Costs of {total_cost:,.0f} against revenue of {total_rev:,.0f} "
+                            f"leave a margin of {margin:.1f}%.",
+                    cause="The data shows the shortfall, not its cause: prices, volumes and "
+                          "costs would each need to be looked at.",
+                    evidence=evidence,
+                    action="1. Check that both columns cover the same business and period  "
+                           "2. Identify the top cost drivers  "
                            "3. Compare against your own historical periods  4. Review pricing",
-                    impact=f"A COGS increase of about {breakeven_cost_rise:.0f}% would erase "
-                           "gross profit entirely — that is the buffer at this margin.",
+                    impact=f"Costs would have to fall {short / total_cost * 100:.0f}% to break "
+                           "even at this revenue.",
                     severity="critical", category="finance_margin"
                 ))
-            elif gross_margin < 25:
-                risks.append(f"Gross margin is {gross_margin:.1f}%: costs could rise about "
-                             f"{breakeven_cost_rise:.0f}% before gross profit is gone.")
+            elif margin < 10:
+                risks.append(
+                    (f"Thin gross margin ({margin:.1f}%) — leaves little buffer "
+                     "for operating expenses and downturns (internal review threshold: 10%).")
+                    if cogs else
+                    f"Thin margin ({margin:.1f}%) — leaves little buffer for costs not in this "
+                    "file and for downturns (internal review threshold: 10%).")
+                insights.append(build_insight(
+                    title=(f"Gross Margin Low: {margin:.1f}% (Below 10% Review Threshold)"
+                           if cogs else
+                           f"Margin Low: {margin:.1f}% (Below 10% Review Threshold)"),
+                    problem=(f"Gross margin of {margin:.1f}% leaves a narrow buffer." if cogs
+                             else f"A margin of {margin:.1f}% leaves a narrow buffer."),
+                    cause="Costs are consuming most of revenue — worth checking whether "
+                          "they are rising faster than revenue in this data.",
+                    evidence=evidence,
+                    action="1. Audit the cost line items  2. Identify the top cost drivers  "
+                           "3. Compare against your own historical periods  4. Review pricing",
+                    impact=f"A cost increase of about {room:.0f}% would erase "
+                           "the profit entirely — that is the buffer at this margin.",
+                    severity="critical", category="finance_margin"
+                ))
+            elif margin < 25:
+                risks.append((f"Gross margin is {margin:.1f}%: costs could rise about "
+                              f"{room:.0f}% before gross profit is gone.") if cogs else
+                             f"The margin is {margin:.1f}%: costs could rise about "
+                             f"{room:.0f}% before it is gone.")
 
     if profit_col:
         try:
             total_profit = float(df[profit_col].sum())
             loss_rows    = int((df[profit_col] < 0).sum())
             loss_pct     = loss_rows / len(df) * 100
+            # Named as the file names it: "gross income" was reported as
+            # "Net profit".
             findings.append(
-                f"Net profit: {total_profit:,.0f} | "
-                f"Loss periods/items: {loss_rows} ({loss_pct:.1f}%)"
-            )
+                f"'{profit_col}' totals {total_profit:,.0f}; "
+                + (f"{loss_rows:,} of {len(df):,} records ({loss_pct:.1f}%) made a loss."
+                   if loss_rows else "no record made a loss."))
             if loss_rows > 0:
                 risks.append(
                     f"{loss_rows} loss-making records ({loss_pct:.1f}% of total). "
@@ -134,14 +153,14 @@ def _period_trend(series: pd.Series):
 
 def _finance_revenue_trend(df, cols, stats, insights, findings, risks, opps) -> None:
     """Period-over-period revenue trend analysis."""
-    rev_col, period_col = cols["rev"], cols["period"]
-    if not (rev_col and period_col):
+    rev_col, period = cols["rev"], cols["period"]
+    if not rev_col or period is None:
         return
     try:
         # A first-half against second-half comparison with no test called a
         # 0.7% wobble "revenue declining". The trend is fitted across every
         # period and reported only when it is distinguishable from noise.
-        period_rev = df.groupby(period_col)[rev_col].sum().sort_index()
+        period_rev = df[rev_col].groupby(period).sum().sort_index()
         trend = _period_trend(period_rev)
         if trend is None:
             return
@@ -150,6 +169,11 @@ def _finance_revenue_trend(df, cols, stats, insights, findings, risks, opps) -> 
             findings.append(
                 f"Revenue per period shows no trend beyond ordinary variation "
                 f"(p{p_eq(p)}, n={n} periods).")
+            return
+        if p >= HEADLINE_P:
+            findings.append(
+                f"Revenue per period leans {'up' if change_pct > 0 else 'down'}, but not "
+                f"clearly enough to call it a trend (p{p_eq(p)}, n={n} periods).")
             return
         direction = "rising" if change_pct > 0 else "falling"
         findings.append(
@@ -175,24 +199,24 @@ def _finance_revenue_trend(df, cols, stats, insights, findings, risks, opps) -> 
         logger.warning("Revenue trend analysis failed", exc_info=True)
 
 
-_ACTUAL_WORDS = ("amount", "spend", "spent", "expense", "expenditure", "cost", "value",
-                 "total", "paid")
-
-
 def _actual_column(df, cols) -> Optional[str]:
     """The money column a budget is compared with: one named 'actual', or,
     beside a budget, the amount spent ('amount', 'spend', 'expense'...).
     Only a column literally named 'actual' was used, so the commonest layout,
     'amount' next to 'budget', had no variance analysis at all."""
-    if cols["actual"] and cols["actual"] != cols["budget"]:
+    budget = cols["budget"]
+    if not budget:
+        return None
+    if cols["actual"] and cols["actual"] != budget:
         return cols["actual"]
-    from app.engines.data_loader import _name_words
-    for c in df.columns:
-        if c == cols["budget"] or not pd.api.types.is_numeric_dtype(df[c]):
-            continue
-        if _name_words(c) & set(_ACTUAL_WORDS):
-            return c
-    return None
+    if cols["rev"] and cols["cost"]:
+        # Whose budget it is has to be said in its name ("cost_budget"): set
+        # against the cost, a revenue budget read as 38% under-spent.
+        about = set(words(budget)) - {"budget", "budgeted", "plan", "planned", "target",
+                                      "forecast", "total", "amount"}
+        return next((c for c in (cols["rev"], cols["cost"]) if about & set(words(c))), None)
+    return pick(df, "amount", "spend", "spent", "expense", "expenditure", "cost", "paid",
+                "total", "value", kind="number", but=RATES, where=lambda c: c != budget)
 
 
 def _variance_breakdown(df, budget_col, actual_col, cols, insights, findings, risks) -> None:
@@ -221,10 +245,10 @@ def _variance_breakdown(df, budget_col, actual_col, cols, insights, findings, ri
         findings.append("Budget variance by '{}': {}.".format(cat, " · ".join(
             "{} {:+.1f}% ({:+,.0f})".format(k, r["pct"], r["over"]) for k, r in top.iterrows())))
     # Latest three months against the months before, per category.
-    dates = df.select_dtypes(include="datetime")
-    if dates.empty:
+    date = event_date(df)
+    if date is None:
         return
-    when = dates[dates.notna().sum().idxmax()]
+    when = df[date]
     last = when.max()
     if pd.isna(last):
         return
@@ -308,7 +332,8 @@ def _finance_budget_variance(df, cols, stats, insights, findings, risks, opps) -
             )
             insights.append(build_insight(
                 title=f"Budget Variance: {variance_pct:+.1f}%",
-                problem=f"Actual spend/revenue is {abs(variance_pct):.1f}% {'above' if variance_pct > 0 else 'below'} budget.",
+                problem=f"'{actual_col}' is {abs(variance_pct):.1f}% "
+                        f"{'above' if variance_pct > 0 else 'below'} '{budget_col}'.",
                 cause="The data shows the gap, not whether the budget or the trading "
                       "moved; that needs the assumptions behind the budget.",
                 evidence=f"Budget: {total_budget:,.0f} | Actual: {total_actual:,.0f} | "
@@ -334,14 +359,11 @@ def _finance_cost_concentration(df, cols, stats, insights, findings, risks, opps
             if len(cat_cost) > 1:
                 top_cat     = str(cat_cost.index[0])
                 top_cat_pct = float(cat_cost.iloc[0] / cat_cost.sum() * 100)
+                # Not a "supplier dependency": a category is not a supplier.
                 findings.append(
-                    f"Top cost category: '{top_cat}' = {top_cat_pct:.1f}% of total cost"
+                    f"Top cost category: '{top_cat}' = {top_cat_pct:.1f}% of total cost, so a "
+                    f"10% rise there adds {top_cat_pct / 10:.1f}% to the total."
                 )
-                if top_cat_pct > 60:
-                    risks.append(
-                        f"'{top_cat}' represents {top_cat_pct:.1f}% of total costs — "
-                        "high concentration creates supplier/vendor dependency risk."
-                    )
                 # Two of four categories holding half the cost is arithmetic,
                 # not a finding; it was printed as a "Pareto opportunity".
                 top2 = float(cat_cost.iloc[:2].sum() / cat_cost.sum() * 100)
@@ -372,7 +394,7 @@ def _finance_cost_concentration(df, cols, stats, insights, findings, risks, opps
 
 def _finance_revenue_concentration(df, cols, stats, insights, findings, risks, opps) -> None:
     """Revenue concentration by category and period-over-period cost growth."""
-    rev_col, cat_col, cost_col, period_col = (
+    rev_col, cat_col, cost_col, period = (
         cols["rev"], cols["cat"], cols["cost"], cols["period"])
 
     # Revenue concentration
@@ -381,7 +403,8 @@ def _finance_revenue_concentration(df, cols, stats, insights, findings, risks, o
             cat_rev = df.groupby(cat_col)[rev_col].sum().sort_values(ascending=False)
             if len(cat_rev) > 1:
                 top_pct = float(cat_rev.iloc[0] / cat_rev.sum() * 100)
-                if top_pct > 50:
+                # One of two groups always holds half or more.
+                if top_pct > max(50, 150 / len(cat_rev)):
                     risks.append(
                         f"Revenue concentration: '{cat_rev.index[0]}' = {top_pct:.1f}% of total. "
                         f"Losing this segment would remove {top_pct:.1f}% of revenue — "
@@ -405,10 +428,10 @@ def _finance_revenue_concentration(df, cols, stats, insights, findings, risks, o
 
     # Cost trend. Comparing the first period with the last read a −46%
     # "cost growth" off two noisy weeks; the fitted trend uses every period.
-    if cost_col and period_col:
+    if cost_col and period is not None:
         try:
-            trend = _period_trend(df.groupby(period_col)[cost_col].sum().sort_index())
-            if trend and trend[1] < 0.05 and trend[2] >= 0.10 and abs(trend[0]) > 15:
+            trend = _period_trend(df[cost_col].groupby(period).sum().sort_index())
+            if trend and trend[1] < HEADLINE_P and abs(trend[0]) > 15:
                 findings.append(
                     f"Cost per period is {'rising' if trend[0] > 0 else 'falling'}: the "
                     f"fitted trend moves {trend[0]:+.1f}% across {trend[3]} periods "
@@ -441,6 +464,12 @@ def _finance_cost_structure(df, cols, stats, insights, findings, risks, opps) ->
     rev_col, cost_col = cols["rev"], cols["cost"]
     if not (rev_col and cost_col) or rev_col == cost_col:
         return
+    # The lines of an order have no fixed cost of their own: cost there is
+    # price times quantity, and "break-even per record" means nothing.
+    order = order_column(df)
+    if (order and df[order].nunique() < 0.98 * df[order].notna().sum()
+            or pick(df, "quantity", "units sold", kind="number") and pick(df, "price", kind="number")):
+        return
     try:
         pair = df[[rev_col, cost_col]].dropna()
         pair = pair[(pair[rev_col] > 0) & (pair[cost_col] >= 0)]
@@ -462,7 +491,9 @@ def _finance_cost_structure(df, cols, stats, insights, findings, risks, opps) ->
         # 0 and 1 (cost rising with revenue but not faster than it), and a
         # non-negative fixed component. Outside that, the model does not
         # describe a cost structure and no break-even is derivable.
-        if r2 < 0.50 or fit.pvalue >= 0.05 or not (0 < slope < 1) or intercept <= 0:
+        # An intercept that could be zero is no fixed cost either.
+        if (r2 < 0.50 or fit.pvalue >= 0.05 or not (0 < slope < 1)
+                or intercept <= 2.6 * float(fit.intercept_stderr)):
             return
 
         contribution_margin = 1.0 - slope
@@ -526,19 +557,6 @@ def _finance_cost_structure(df, cols, stats, insights, findings, risks, opps) ->
 #  MARGIN STABILITY
 # ══════════════════════════════════════════════════════════
 
-def _period_label(value) -> str:
-    """A period as a reader would write it.
-
-    `str()` on a Timestamp gives "2023-07-01 00:00:00", and a midnight
-    time nobody supplied reads as machine output in a client report.
-    """
-    if isinstance(value, pd.Timestamp):
-        if value.hour or value.minute or value.second:
-            return value.strftime("%d %b %Y %H:%M")
-        return value.strftime("%d %b %Y")
-    return str(value)
-
-
 def _finance_margin_volatility(df, cols, stats, insights, findings, risks, opps) -> None:
     """How much the margin moves between periods.
 
@@ -546,11 +564,11 @@ def _finance_margin_volatility(df, cols, stats, insights, findings, risks, opps)
     business from a steady 22%, and only the second can be planned
     against. The average alone hides that completely.
     """
-    rev_col, cost_col, period_col = cols["rev"], cols["cost"], cols["period"]
-    if not (rev_col and cost_col and period_col):
+    rev_col, cost_col, period = cols["rev"], cols["cost"], cols["period"]
+    if not (rev_col and cost_col) or period is None:
         return
     try:
-        grouped = df.groupby(period_col)[[rev_col, cost_col]].sum()
+        grouped = df[[rev_col, cost_col]].groupby(period).sum()
         grouped = grouped[grouped[rev_col] > 0]
         if len(grouped) < 6:      # fewer periods than this cannot show a pattern
             return
@@ -566,12 +584,21 @@ def _finance_margin_volatility(df, cols, stats, insights, findings, risks, opps)
             return
         cv = abs(sd_m / mean_m)
         lo, hi = float(margin.min()), float(margin.max())
-        worst_period = _period_label(margin.idxmin())
+        worst_period = period_name(margin.idxmin())
 
         findings.append(
             f"Margin averages {mean_m:.1f}% across {len(margin)} periods but ranges "
             f"{lo:.1f}% to {hi:.1f}% (SD {sd_m:.1f}pp, CV {cv:.2f})"
         )
+
+        # A steady loss was given as an opportunity ("Margin is stable at
+        # -21.6%, so it can be used as a planning assumption").
+        if mean_m < 0:
+            lost = int((margin < 0).sum())
+            risks.append(
+                f"The margin was negative in {lost} of {len(margin)} periods"
+                + (", so the loss is not a one-off." if lost > len(margin) / 2 else "."))
+            return
 
         # A coefficient of variation above 0.30 means the period-to-period
         # swing is comparable to the margin itself.
@@ -696,6 +723,27 @@ def _finance_loss_making_segments(df, cols, stats, insights, findings, risks, op
 _BENFORD_P = np.log10(1 + 1 / np.arange(1, 10))
 
 
+def _digits_by_shape(amounts: np.ndarray) -> np.ndarray:
+    """The share of each leading digit that a smooth curve through these
+    amounts gives. Payments of around 5,000 seldom start with a 9, and that
+    is their size, not an irregularity; a pile just below a limit is what a
+    smooth curve cannot follow. The curve ends where the amounts end: what it
+    would place beyond the largest or the smallest is folded back, or amounts
+    of anything up to 50,000 have too many that start with a 4."""
+    from scipy.special import ndtr
+    logs = np.log10(amounts)
+    low = float(np.floor(logs.min()))
+    cells = np.bincount(((logs - low) / 0.005).astype(int))
+    at = np.flatnonzero(cells)
+    centre, weight = low + (at + 0.5) * 0.005, cells[at] / cells.sum()
+    smallest, largest = float(logs.min()), float(logs.max())
+    decades = np.arange(low, np.ceil(largest) + 1)
+    edges = np.clip(decades[:, None] + np.log10(np.arange(1, 11)), smallest, largest)[:, :, None]
+    below = sum(ndtr((edges - c) / 0.1)
+                for c in (centre, 2 * largest - centre, 2 * smallest - centre))
+    return ((below[:, 1:] - below[:, :-1]) * weight).sum(axis=(0, 2))
+
+
 def _finance_benford(df, cols, stats, insights, findings, risks, opps) -> None:
     """First-digit conformity on a monetary column.
 
@@ -714,7 +762,17 @@ def _finance_benford(df, cols, stats, insights, findings, risks, opps) -> None:
     try:
         s = pd.to_numeric(df[col], errors="coerce").dropna()
         s = s[s > 0]
+        if cols["cat"]:
+            # Salaries and rents are set at a level, whose first digit says
+            # nothing: such categories are left out.
+            kind = df[cols["cat"]].reindex(s.index)
+            quarters = s.groupby(kind).quantile([0.25, 0.75]).unstack()
+            level = quarters.index[quarters[0.75] < 1.5 * quarters[0.25]]
+            s = s[~kind.isin(level)]
         if len(s) < 300:      # below this the digit shares are too noisy
+            return
+        # A price list has the digits of its few prices, not of transactions.
+        if s.nunique() < min(0.3 * len(s), 1000):
             return
         # Benford applies to values spanning orders of magnitude. A column
         # of prices between 90 and 110 will fail the test while being
@@ -723,16 +781,21 @@ def _finance_benford(df, cols, stats, insights, findings, risks, opps) -> None:
         if span < 2:
             return
 
-        lead = s.astype(str).str.replace(r"[^1-9]", "", regex=True).str[:1]
-        lead = lead[lead != ""].astype(int)
-        if len(lead) < 300:
-            return
-
-        observed = np.array([(lead == d).sum() for d in range(1, 10)], dtype=float)
+        # From the number itself: its text can be "1.2e-05" or "0.0".
+        v = s.to_numpy(dtype=float)
+        lead = (v / 10.0 ** np.floor(np.log10(v)) + 1e-9).astype(int).clip(1, 9)
+        observed = np.bincount(lead, minlength=10)[1:].astype(float)
         n = observed.sum()
         expected_share = _BENFORD_P
         observed_share = observed / n
         mad = float(np.abs(observed_share - expected_share).mean())
+        # Twice the deviation that chance gives this many amounts: 300 of
+        # them failed a third of the time with nothing wrong.
+        chance = 2 * 0.2355 / np.sqrt(n)
+        if mad >= 0.015:
+            unexplained = float(np.abs(observed_share - _digits_by_shape(v)).mean())
+            if mad < chance or unexplained < max(0.012, chance):
+                return
 
         # Nigrini's published thresholds for first-digit MAD.
         if mad < 0.006:
@@ -764,7 +827,7 @@ def _finance_benford(df, cols, stats, insights, findings, risks, opps) -> None:
                       "narrow value band all produce this pattern, as does data entered "
                       "rather than transacted. This test cannot distinguish between them "
                       "and is not, on its own, an indication of anything improper.",
-                evidence="; ".join(
+                evidence=" · ".join(
                     f"{d}: {observed_share[d - 1] * 100:.1f}% vs {expected_share[d - 1] * 100:.1f}%"
                     for d in range(1, 10)) + f" (n={int(n):,}, MAD {mad:.4f})",
                 action=f"1. Check whether values starting {worst_digit} cluster at a "
@@ -788,14 +851,6 @@ def _insights_finance(df: pd.DataFrame, stats: Dict, corrs: List) -> Dict:
     insights, findings, risks, opps, actions = [], [], [], [], []
 
     cols = _detect_finance_cols(df)
-
-    if not any(cols.values()):
-        findings.append(
-            "No standard finance columns detected. "
-            "Rename columns to include: revenue, cost, profit, budget, actual, period, category."
-        )
-        return {"findings": findings, "risks": risks, "opportunities": opps,
-                "actions": actions, "insights": insights}
 
     _finance_margin_insights(df, cols, stats, insights, findings, risks, opps)
     _finance_revenue_trend(df, cols, stats, insights, findings, risks, opps)

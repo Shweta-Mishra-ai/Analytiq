@@ -20,6 +20,8 @@ from __future__ import annotations
 import logging
 from typing import Optional, NamedTuple
 
+import pandas as pd
+
 logger = logging.getLogger(__name__)
 
 
@@ -367,7 +369,7 @@ _COLUMN_KEYWORD_MAP = {
         (("satisfaction",), "satisfaction_score"),
         (("enps", "net promoter"), "enps"),
         (("time_to_fill", "time to fill", "days_to_fill"), "time_to_fill_days"),
-        (("absentee",), "absenteeism_rate"),
+        (("absentee", "absenteeism"), "absenteeism_rate"),
         (("training_hours", "training hours"), "training_hours_per_employee"),
         (("cost_per_hire",), "cost_per_hire"),
         (("offer_acceptance",), "offer_acceptance_rate"),
@@ -443,33 +445,64 @@ _COLUMN_KEYWORD_MAP = {
         (("occupancy", "bed_occupancy"), "bed_occupancy"),
         (("readmission",), "readmission_rate_30d"),
         (("length_of_stay", "los"), "average_length_of_stay"),
-        (("dna_rate", "no_show", "did_not_attend"), "did_not_attend_rate"),
+        (("dna_rate", "no_show", "noshow", "did_not_attend"), "did_not_attend_rate"),
         (("patient_satisfaction",), "patient_satisfaction"),
     ],
 }
 
 
-def lookup_benchmark(domain: str, column_name: str,
-                     published_only: bool = False) -> Optional[BenchmarkRange]:
+def lookup_benchmark(domain: str, column_name: str, published_only: bool = False,
+                     series=None) -> Optional[BenchmarkRange]:
     """Find a general industry range for a column, if this domain has one
     that plausibly matches the column's name. Returns None if there's no
     confident match — callers should fall back to internal (top-quartile)
     benchmarking rather than guessing.
+
+    The name is read as whole words: "operating_income" holds "rating" and
+    was set against a range for customer ratings, "closed" holds "los", a
+    length of stay. Pass the column to have its values checked as well: a
+    range in percent says nothing about an EBITDA in rupees.
     """
+    from app.services.columns import named, words
     keyword_map = _COLUMN_KEYWORD_MAP.get(domain.lower())
     benchmarks = DOMAIN_BENCHMARKS.get(domain.lower())
     if not keyword_map or not benchmarks:
         return None
-    col_norm = column_name.lower().replace("_", "").replace(" ", "")
     for keywords, key in keyword_map:
-        for kw in keywords:
-            kw_norm = kw.lower().replace("_", "").replace(" ", "")
-            if kw_norm in col_norm:
-                bm = benchmarks.get(key)
-                if bm is not None and published_only and not bm.published:
-                    return None
-                return bm
+        phrases = [" ".join(words(kw)) for kw in keywords]
+        if not named(column_name, *phrases):
+            continue
+        bm = benchmarks.get(key)
+        if bm is None or (published_only and not bm.published) or not _same_unit(
+                bm, column_name, series):
+            return None
+        return bm
     return None
+
+
+def _same_unit(bm: BenchmarkRange, name: str, series) -> bool:
+    """Whether a column can hold what the range is about."""
+    from app.engines.domains.base import scale_bounds
+    from app.services.columns import named
+    if named(name, "count", "number", "num", "total") and bm.unit in ("%", "x", "/5", "/10"):
+        return False                    # "rating_count", "number of defects"
+    if series is None:
+        return True
+    if pd.api.types.is_bool_dtype(series):
+        return bm.unit == "%"
+    known = series.dropna()
+    v = pd.to_numeric(known, errors="coerce")
+    if len(known) and v.isna().all():   # yes/no answers are a rate of their own
+        return bm.unit == "%" and known.astype(str).str.strip().str.lower().isin(
+            ("yes", "no", "y", "n", "true", "false")).all()
+    v = v.dropna()
+    if v.empty:
+        return False
+    if bm.unit == "%":
+        return bool(v.abs().quantile(0.99) <= 100)
+    if bm.unit.startswith("/"):
+        return "/{:g}".format(scale_bounds(v)[1]) == bm.unit
+    return True
 
 
 def format_benchmark_context(bm: BenchmarkRange) -> str:

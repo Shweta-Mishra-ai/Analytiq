@@ -188,6 +188,7 @@ def staff():
     left = rng.random(n) < np.where(overtime, .35, .08)
     df = pd.DataFrame({f"code_{i}": rng.choice(list("ABC"), n) for i in range(7)})
     return df.assign(OverTime=np.where(overtime, "Yes", "No"), Age=rng.integers(18, 60, n),
+                     MonthlyIncome=rng.gamma(4, 1500, n).round(),
                      Attrition=np.where(left, "Yes", "No"))
 
 

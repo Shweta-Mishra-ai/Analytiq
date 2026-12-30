@@ -16,160 +16,12 @@ from typing import List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
-from app.services.dtypes import is_categorical_like
+from app.services.columns import named
 
 logger = logging.getLogger(__name__)
 
 _BINARY_TARGET_NAMES = ("attrition", "left", "churn", "churned", "exited",
-                        "resigned", "terminated", "is_fraud", "default")
-
-
-@dataclass
-class TopCluster:
-    description: str      # e.g. "Sales Representative + tenure ≤ 2 yrs"
-    n: int                # size of the cluster
-    n_events: int         # events (e.g. leavers) inside it
-    rate: float           # event rate inside the cluster (%)
-    base_rate: float      # overall event rate (%)
-    share_of_events: float  # % of ALL events this cluster accounts for
-
-
-def pick_heatmap_dims(df: pd.DataFrame, target_col: str):
-    """Two low-cardinality categorical columns that best separate the target —
-    the axes for a 2-way risk heatmap. Returns (dim_a, dim_b) or None."""
-    try:
-        y = _to_binary(df[target_col])
-        if y is None:
-            return None
-        cats = []
-        for c in df.columns:
-            if c == target_col:
-                continue
-            s = df[c]
-            if (is_categorical_like(s)
-                    or s.nunique() <= 8):
-                nun = s.nunique(dropna=True)
-                if 2 <= nun <= 9:
-                    # variance of group event-rate = how well it separates
-                    try:
-                        rate = df.assign(_e=y.values).groupby(c, observed=True)["_e"].mean()
-                        cats.append((c, float(rate.std()), nun))
-                    except Exception:
-                        logger.warning("candidate-column event-rate calc failed for '%s'", c, exc_info=True)
-        if len(cats) < 2:
-            return None
-        cats.sort(key=lambda x: x[1], reverse=True)
-        # Prefer a small (≤3) dimension as the columns axis for a compact grid.
-        a = cats[0][0]
-        b = next((c for c, _, n in cats[1:] if n <= 4), cats[1][0])
-        return (a, b)
-    except Exception:
-        logger.warning("pick_heatmap_dims failed", exc_info=True)
-        return None
-
-
-def find_top_cluster(df: pd.DataFrame, target_col: str) -> Optional[TopCluster]:
-    """
-    The single most concrete, actionable finding: the 2-way segment that
-    accounts for the LARGEST share of events while having an elevated rate.
-    Produces the reviewer's ideal — "Sales Reps with tenure ≤2 yrs are the
-    largest attrition cluster" — instead of a generic template.
-    """
-    try:
-        y = _to_binary(df[target_col])
-        if y is None or y.sum() < 10:
-            return None
-        base = float(y.mean())
-        total_events = int(y.sum())
-        work = df.copy()
-        work["_evt"] = y.values
-
-        # Build candidate segment columns: categoricals (2-12 vals) + binned
-        # key numerics (tenure/income/age/hours…) into quartile-ish bands.
-        seg_cols = []
-        for c in df.columns:
-            if c == target_col:
-                continue
-            s = df[c]
-            if is_categorical_like(s) or s.nunique() <= 6:
-                if 2 <= s.nunique(dropna=True) <= 12:
-                    seg_cols.append(c)
-                    work[c] = s.astype(str)
-            elif pd.api.types.is_numeric_dtype(s) and s.nunique() > 8 \
-                    and any(k in c.lower() for k in
-                            ("year", "tenure", "age", "income", "salary", "hour",
-                             "rate", "distance", "experience", "month", "charge")):
-                try:
-                    q = s.quantile([0, .25, .5, .75, 1]).values
-                    edges = sorted(set(round(float(e), 2) for e in q))
-                    if len(edges) >= 3:
-                        labels = []
-                        for k in range(len(edges) - 1):
-                            lo, hi = edges[k], edges[k + 1]
-                            if k == 0:
-                                labels.append(f"≤ {hi:g}")
-                            elif k == len(edges) - 2:
-                                labels.append(f"> {lo:g}")
-                            else:
-                                labels.append(f"{lo:g}–{hi:g}")
-                        band = pd.cut(s, bins=edges, labels=labels,
-                                      include_lowest=True).astype(str)
-                        work[c + "__band"] = band
-                        if 2 <= band.nunique() <= 6:
-                            seg_cols.append(c + "__band")
-                except Exception:
-                    logger.warning("numeric-band candidate calc failed for '%s'", c, exc_info=True)
-        if len(seg_cols) < 2:
-            return None
-
-        best = None
-        # Limit combinatorics — top segments only
-        for i in range(len(seg_cols)):
-            for j in range(i + 1, len(seg_cols)):
-                a, b = seg_cols[i], seg_cols[j]
-                try:
-                    grp = work.groupby([a, b], observed=True)["_evt"].agg(["mean", "sum", "count"])
-                    # A genuine hotspot: rate >= 1.5x base, meaningful size,
-                    # and NOT just the majority segment (< 60% of all records).
-                    grp = grp[(grp["count"] >= 15)
-                              & (grp["mean"] >= base * 1.5)
-                              & (grp["count"] <= 0.6 * len(work))]
-                    if grp.empty:
-                        continue
-                    # Score = events contributed x lift — rewards clusters that
-                    # are both large AND sharply elevated (a true concentration).
-                    grp = grp.assign(_score=grp["sum"] * (grp["mean"] / base))
-                    top = grp.sort_values("_score", ascending=False).iloc[0]
-                    score = float(top["_score"])
-                    if best is None or score > best[4]:
-                        va, vb = grp.sort_values("_score", ascending=False).index[0]
-                        best = (
-                            (a, va, b, vb),
-                            int(top["sum"]),
-                            int(top["count"]),
-                            float(top["mean"]) * 100,
-                            score,
-                        )
-                except Exception:
-                    logger.debug("cluster pair failed %s x %s", a, b, exc_info=True)
-
-        if not best:
-            return None
-        (a, va, b, vb), n_events, n, rate, _ = best
-
-        def _clean(col, val):
-            col = col.replace("__band", "").replace("_", " ")
-            return f"{col} = {val}"
-
-        desc = f"{_clean(a, va)} AND {_clean(b, vb)}"
-        return TopCluster(
-            description=desc, n=n, n_events=n_events, rate=rate,
-            base_rate=base * 100,
-            share_of_events=n_events / max(total_events, 1) * 100,
-        )
-    except Exception:
-        logger.warning("find_top_cluster failed", exc_info=True)
-        return None
+                        "resigned", "terminated", "fraud", "default")
 
 
 @dataclass
@@ -236,8 +88,7 @@ def find_binary_target(df: pd.DataFrame) -> Optional[str]:
     """A column suitable as a prediction target: named like a churn/attrition
     flag AND effectively binary (2 classes, both present, not degenerate)."""
     for col in df.columns:
-        cl = col.lower().strip()
-        if not any(k in cl for k in _BINARY_TARGET_NAMES):
+        if not named(col, *_BINARY_TARGET_NAMES):
             continue
         s = df[col].dropna()
         if s.nunique() == 2 and 20 <= len(s):
@@ -252,21 +103,21 @@ def binary_target_candidates(df: pd.DataFrame) -> List[str]:
     first. Detection by name alone missed ordinary outcomes such as
     "returned" or "converted", and the page then said there was none."""
     from app.engines.domains.base import is_id_column
-    named, flagged, other = [], [], []
+    by_name, flagged, other = [], [], []
     for col in df.columns:
         s = df[col].dropna()
         if len(s) < 40 or s.nunique() != 2 or is_id_column(col, df[col]):
             continue
         if s.value_counts(normalize=True).min() < 0.02:
             continue
-        if any(k in str(col).lower() for k in _BINARY_TARGET_NAMES):
-            named.append(col)
+        if named(col, *_BINARY_TARGET_NAMES):
+            by_name.append(col)
         elif {str(v).lower().strip() for v in s.unique()} & (_EVENT_WORDS | {"no", "false", "n", "0", "0.0"}):
             # Yes/No-style values read as an outcome; web/store does not.
             flagged.append(col)
         else:
             other.append(col)
-    return named + flagged + other
+    return by_name + flagged + other
 
 
 _EVENT_WORDS = {"yes", "1", "1.0", "true", "left", "churned", "y", "t", "returned",

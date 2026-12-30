@@ -269,3 +269,28 @@ def test_an_agency_name_with_initials_is_kept_whole_in_the_health_report(client)
     assert "Dr. S. Rao Clinic" in text
     assert _latin_words(text) <= {"Dr", "S", "Rao", "Clinic"}, _latin_words(text)
     assert i18n.misses() == {}
+
+
+def test_a_full_stop_in_a_name_does_not_end_the_sentence(client):
+    """"Revenue by customer: highest in ABC Pvt." was an exhibit's title, and in
+    Hindi every sentence with "Pvt. Ltd." or "Invoice Amt." stayed English."""
+    rng = np.random.default_rng(4)
+    n = 900
+    who = rng.choice(["ABC Pvt. Ltd.", "St. Louis Mfg. Co.", "Dr. Rao & Sons", "Om Traders"], n)
+    df = pd.DataFrame({
+        "Vch No.": np.arange(1, n + 1), "Party Name": who,
+        "Vch Date": pd.Timestamp("2023-01-01") + pd.to_timedelta(rng.integers(0, 700, n), "D"),
+        "Pay Mode": rng.choice(["Cash", "Chq. No. given", "UPI"], n),
+        "Invoice Amt.": (rng.gamma(2, 4000, n)
+                         * np.where(who == "ABC Pvt. Ltd.", 2.5, 1)).round(2)})
+    ds = _upload(client, df, "f.csv")
+    english = _text(client.post(f"/api/reports/{ds}/pdf", json={"language": "en"}).content)
+    assert "ABC Pvt. Ltd." in english
+    # Every "Pvt." is followed by the rest of the name (or the line's end).
+    assert not re.findall(r"ABC Pvt\.(?!\s*Ltd\.)[^\n]{0,20}", english)
+    i18n.clear_misses()
+    hindi = _text(client.post(f"/api/reports/{ds}/pdf", json={"language": "hi"}).content)
+    missing = [k for k in i18n.misses() if not k.endswith("…")]
+    assert missing == []
+    # The mark that stands for these full stops while text is taken apart.
+    assert "\u2024" not in english + hindi and "ABC Pvt. Ltd." in hindi

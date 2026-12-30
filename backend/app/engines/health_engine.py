@@ -21,7 +21,6 @@ from __future__ import annotations
 import logging
 from typing import Dict, List
 
-import numpy as np
 import pandas as pd
 from app.services.duplicates import repeated_rows
 from app.services.wording import agree, count
@@ -29,7 +28,7 @@ from app.services.wording import agree, count
 logger = logging.getLogger(__name__)
 
 
-from app.services.stat_guards import p_eq  # noqa: E402
+from app.services.stat_guards import HEADLINE_P, p_eq  # noqa: E402
 
 def compute_health(df: pd.DataFrame) -> dict:
     rows, cols   = len(df), len(df.columns)
@@ -88,16 +87,6 @@ def compute_health(df: pd.DataFrame) -> dict:
 
 def build_insights(df: pd.DataFrame, niche: str) -> list:
     insights = []
-    cols_lower = {c.lower(): c for c in df.columns}
-
-    def _find(keywords, numeric_only=False):
-        for kw in keywords:
-            for cl, c in cols_lower.items():
-                if numeric_only and not pd.api.types.is_numeric_dtype(df[c]):
-                    continue
-                if kw in cl:
-                    return c
-        return None
 
     def _ins(tag, title, body, action, severity):
         border, bg = _CARD_COLORS.get(severity, _CARD_COLORS["info"])
@@ -113,11 +102,15 @@ def build_insights(df: pd.DataFrame, niche: str) -> list:
     from app.engines.chart_exporter import _measures, fmt
     from app.engines.domains.hr import (_exit_sentence, _find_left_mask,
                                         _segment_exit_rates, describe_rates,
-                                        group_exit_gap)
+                                        group_exit_gap, satisfaction_column)
+    from app.services.columns import (cost_column, customer_column, named, order_column, pick,
+                                      revenue_column)
 
     # ── Universal: skew ────────────────────────────────────
     from app.engines.outliers import is_discrete
-    for c in _measures(df)[:3]:
+    for c in _measures(df):              # all of them: "no measure is skewed" is said below
+        if len(insights) == 3:
+            break
         s = df[c].dropna()
         if len(s) < 10 or is_discrete(s):
             continue
@@ -137,7 +130,7 @@ def build_insights(df: pd.DataFrame, niche: str) -> list:
     # ── HR-specific ────────────────────────────────────────
     if niche == "hr":
         left = _find_left_mask(df)
-        sat_col = _find(["satisfaction", "engagement"], numeric_only=True)
+        sat_col = satisfaction_column(df)
 
         if left is not None and len(left):
             rate = float(left.mean() * 100)
@@ -166,9 +159,9 @@ def build_insights(df: pd.DataFrame, niche: str) -> list:
             ))
 
         if sat_col:
-            from app.engines.domains.base import infer_scale_bounds
+            from app.engines.domains.base import scale_bounds
             s = df[sat_col].dropna()
-            lo, hi = infer_scale_bounds(float(s.min()), float(s.max()))
+            lo, hi = scale_bounds(s)
             pct = (float(s.mean()) - lo) / (hi - lo) * 100 if hi > lo else 0.0
             insights.append(_ins(
                 "EMPLOYEE SATISFACTION",
@@ -179,12 +172,20 @@ def build_insights(df: pd.DataFrame, niche: str) -> list:
             ))
 
         # Tenure cohorts: only when cohorts really leave at different rates.
-        tenure_col = _find(["tenure", "years_at", "seniority", "time_spend"], numeric_only=True)
+        tenure_col = pick(df, "tenure", "years at company", "years with company",
+                          "time spend company", "years of service", "length of service",
+                          "seniority", kind="number", but=("level", "band", "grade"))
+        years = None
         if tenure_col and left is not None:
-            cohorts = pd.cut(df[tenure_col], bins=[-0.01, 2, 5, float("inf")],
+            years = df[tenure_col] / (12 if named(tenure_col, "month") else
+                                      365.25 if named(tenure_col, "day") else 1)
+            if years.max() > 60:                 # months under a name that does not say so
+                years = None
+        if years is not None:
+            cohorts = pd.cut(years, bins=[-0.01, 2, 5, float("inf")],
                              labels=["0–2 years", "3–5 years", "6+ years"])
             gap = group_exit_gap(cohorts, left)
-            if gap and gap["p"] < 0.05:
+            if gap and gap["p"] < HEADLINE_P:
                 insights.append(_ins(
                     "TENURE",
                     "'{}' tenure leaves at {:.0f}%, against {:.0f}% for '{}'".format(
@@ -195,14 +196,17 @@ def build_insights(df: pd.DataFrame, niche: str) -> list:
                     "warning"
                 ))
 
-        # Promotion: measured exit rates, not a cited multiplier.
-        promo_col = _find(["promotion", "promoted"])
+        # Promotion: measured exit rates, not a cited multiplier. A yes/no
+        # column only: 0 in "YearsSinceLastPromotion" is someone promoted this
+        # year, and this card called them "without a recent promotion".
+        promo_col = pick(df, "promotion", "promoted", but=("since", "date"),
+                         where=lambda c: df[c].nunique() == 2)
         if promo_col and left is not None:
             p = df[promo_col]
             p = (pd.to_numeric(p, errors="coerce") if pd.api.types.is_numeric_dtype(p)
                  else p.astype(str).str.lower().isin(["yes", "true", "1"]).astype(float))
             exits = _segment_exit_rates(df, p == 0)
-            if exits and exits[2] == exits[2] and exits[2] < 0.05 and exits[0] > exits[1]:
+            if exits and exits[2] < HEADLINE_P and exits[0] > exits[1]:
                 insights.append(_ins(
                     "PROMOTION",
                     "Employees without a recent promotion leave at {:.0f}%, against "
@@ -222,8 +226,7 @@ def build_insights(df: pd.DataFrame, niche: str) -> list:
             n_flight, risk_pct, _ = compute_flight_risk(df, left_mask=left)
             q25 = float(df.loc[~left, sat_col].quantile(0.25))
             exits = _segment_exit_rates(df, df[sat_col] < q25)
-            if n_flight and exits and exits[2] == exits[2] and exits[2] < 0.05 \
-                    and exits[0] > exits[1]:
+            if n_flight and exits and exits[2] < HEADLINE_P and exits[0] > exits[1]:
                 insights.append(_ins(
                     "FLIGHT RISK",
                     "{:,} current employees sit in the satisfaction group that leaves most".format(
@@ -237,8 +240,11 @@ def build_insights(df: pd.DataFrame, niche: str) -> list:
 
     # ── SALES-specific ────────────────────────────────────
     elif niche == "sales":
-        rev_col    = _find(["revenue","amount","deal_value","deal_size","value","gmv","arr"], numeric_only=True)
-        status_col = _find(["status","stage","outcome","result"])
+        # The amounts of open and lost deals are not revenue.
+        from app.engines.domains.pipeline import _status, detect_columns
+        pipeline   = detect_columns(df)
+        rev_col    = None if pipeline.usable else revenue_column(df)
+        status_col = pipeline.stage
 
         if rev_col:
             s     = df[rev_col].dropna()
@@ -256,32 +262,33 @@ def build_insights(df: pd.DataFrame, niche: str) -> list:
             ))
 
         if status_col:
-            s    = df[status_col].dropna().astype(str).str.lower()
-            won  = int(s.isin(["won","win","closed won","success"]).sum())
-            lost = int(s.isin(["lost","lose","closed lost","loss","failed"]).sum())
+            s    = _status(df[status_col])
+            won  = int((s == "won").sum())
+            lost = int((s == "lost").sum())
             total = won + lost
             if total >= 20:
                 win_rate = won / total * 100
                 insights.append(_ins(
                     "WIN RATE",
                     "{:.0f}% of closed deals were won".format(win_rate),
-                    "{:,} won and {:,} lost. A 25–40% win rate is a common planning "
-                    "band; it varies a great deal by market.".format(won, lost),
+                    "{:,} won and {:,} lost.".format(won, lost),
                     "Compare won and lost deals by region, product and rep to see "
                     "where the rate drops.",
-                    "warning" if win_rate < 25 else "info"
+                    "info"
                 ))
 
     # ── E-COMMERCE-specific ──────────────────────────────
     elif niche == "ecommerce":
         # Not "price": in a product catalogue that is a list price, and the
-        # card called it "average order".
-        order_val_col = _find(["order_value","gmv","amount","order_total","revenue","aov"],
-                              numeric_only=True)
-        customer_col  = _find(["customer","user","buyer","client"])
+        # card called it "average order". An order's lines are added up; the
+        # average line was given as the average order.
+        order_val_col = revenue_column(df)
+        customer_col  = customer_column(df, at_least=20)
+        order_col     = order_column(df)
 
-        if order_val_col:
-            s = df[order_val_col].dropna()
+        if order_val_col and (order_col or named(order_val_col, "order", "cart", "basket")):
+            s = (df.groupby(order_col)[order_val_col].sum() if order_col
+                 else df[order_val_col].dropna())
             insights.append(_ins(
                 "ORDER VALUE",
                 "Average order {}; median {}".format(fmt(s.mean()), fmt(s.median())),
@@ -314,8 +321,7 @@ def build_insights(df: pd.DataFrame, niche: str) -> list:
 
     # ── FINANCE-specific ─────────────────────────────────
     elif niche == "finance":
-        rev_col  = _find(["revenue","income","sales","turnover","gross"], numeric_only=True)
-        cost_col = _find(["cost","expense","cogs","expenditure","opex"], numeric_only=True)
+        rev_col, cost_col = revenue_column(df), cost_column(df)
 
         if rev_col and cost_col:
             rev    = float(df[rev_col].dropna().sum())
@@ -342,8 +348,9 @@ def build_insights(df: pd.DataFrame, niche: str) -> list:
             "DATA QUALITY RISK",
             "{} {} >30% missing data".format(count(len(bad_cols), "column"),
                                              agree(len(bad_cols), "has", "have")),
-            "Columns with high missing rates: **{}**. Any analysis or model trained on these columns will be statistically unreliable.".format(col_list),
-            "Either impute with domain-appropriate values, or exclude from client-facing insights.",
+            "Columns with the most gaps: {}. Their figures describe only the records that "
+            "have a value.".format(col_list),
+            "Find out why these values are missing before relying on the columns.",
             sev
         ))
 

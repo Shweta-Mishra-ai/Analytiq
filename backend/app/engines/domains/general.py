@@ -9,9 +9,11 @@ from typing import Dict, List
 
 import pandas as pd
 
-from app.engines.domains.base import Insight, build_insight, col_stats, correlations
+from app.engines.domains.base import build_insight
 from app.engines.domains.general_depth import run_general_depth
 from app.engines.chart_exporter import fmt_pair
+from app.engines.outliers import is_discrete
+from app.services.columns import money_column, named, words
 from app.services.stat_guards import p_eq
 
 logger = logging.getLogger(__name__)
@@ -33,6 +35,12 @@ def _num(x: float) -> str:
 MIN_SEGMENT_EFFECT = 0.25
 
 
+def _quoted(names: List[str], most: int = 3) -> str:
+    """'a', 'b', 'c': without an "and", which a translated sentence would
+    keep in English."""
+    return ", ".join("'{}'".format(n) for n in names[:most])
+
+
 def _insights_general(df: pd.DataFrame, stats: Dict, corrs: List) -> Dict:
     from app.engines.domains.base import measure_columns
     findings, risks, opps, actions = [], [], [], []
@@ -41,6 +49,9 @@ def _insights_general(df: pd.DataFrame, stats: Dict, corrs: List) -> Dict:
     # Identifiers, flags and parts of a date are not measures.
     num_cols = measure_columns(df)
     analysable = [c for c in stats if c in num_cols]
+    # A score or a count has a highest answer, not "a few large values".
+    continuous = [c for c in num_cols if not is_discrete(df[c])]
+    said = set()
 
     for col in analysable[:8]:
         st = stats.get(col, {})
@@ -74,7 +85,8 @@ def _insights_general(df: pd.DataFrame, stats: Dict, corrs: List) -> Dict:
                        "the typical one.".format(col),
                 severity="info", category="data_quality"
             ))
-        if abs(skew) > 1.5:
+        if abs(skew) > 1.5 and col in continuous:
+            said.add(col)
             # "Report median for this column" was a note to an analyst.
             average, typical = fmt_pair(mean, median)
             findings.append(
@@ -83,20 +95,18 @@ def _insights_general(df: pd.DataFrame, stats: Dict, corrs: List) -> Dict:
                  "'{}' has a few small values: its average ({}) is below the typical record "
                  "({}).").format(col, average, typical))
 
-    for corr in corrs[:3]:
-        if corr.get("strength") in ("strong", "moderate"):
-            # correlations() decides significance on the p adjusted for every
-            # pair it tested; that is the p to quote.
-            q = corr.get("q", corr.get("p"))
-            if corr.get("significant"):
-                sig_txt = "adjusted p" + p_eq(q) if q is not None else "significant"
-            else:
-                sig_txt = "not significant (adjusted p{})".format(p_eq(q)) if q is not None \
-                          else "significance unknown"
-            findings.append(
-                "{} {} relationship: '{}' and '{}' (r={:.2f}, {})".format(
-                    corr["strength"].title(), corr["direction"],
-                    corr["col_a"], corr["col_b"], corr["r"], sig_txt))
+    # correlations() decides significance on the p adjusted for every pair it
+    # tested; that is the p to quote. A pair that could be chance, or whose
+    # link is arithmetic (units and revenue), is not a finding.
+    from app.engines.story_engine import is_obvious_pair
+    linked = [c for c in corrs if c.get("strength") in ("strong", "moderate")
+              and c.get("significant") and not is_obvious_pair(c["col_a"], c["col_b"])]
+    for corr in linked[:3]:
+        q = corr.get("q", corr.get("p"))
+        findings.append(
+            "{} {} relationship: '{}' and '{}' (r={:.2f}, {})".format(
+                corr["strength"].title(), corr["direction"], corr["col_a"], corr["col_b"],
+                corr["r"], "adjusted p" + p_eq(q) if q is not None else "significant"))
 
     # ── Generic opportunity detection — works on ANY column names ────────────
     # Looks for P90/median uplift potential, high-variability improvement room
@@ -112,7 +122,8 @@ def _insights_general(df: pd.DataFrame, stats: Dict, corrs: List) -> Dict:
             cv   = s.std() / abs(mean_v) * 100 if mean_v != 0 else 0
 
             # Uplift opportunity: large spread between P10 and P90
-            if p50 > 0 and p90 / p50 >= 2.0 and cv > 40:
+            if p50 > 0 and p90 / p50 >= 2.0 and cv > 40 and col in continuous \
+                    and col not in said:
                 # This called the 10th percentile "the bottom quartile" and
                 # quoted the top-decile gap as the gain from lifting it.
                 findings.append(
@@ -120,13 +131,15 @@ def _insights_general(df: pd.DataFrame, stats: Dict, corrs: List) -> Dict:
                     f"{p90/p50:.1f}× the median ({_num(p50)}); the bottom 10% are "
                     f"below {_num(p10)}."
                 )
-            # High concentration risk: >50% in one value for numeric col
-            top_val_pct = float(s.value_counts(normalize=True).iloc[0]) * 100
+            # Most records at one value, usually zero. Not a fault of the
+            # data: "potential data collection bias" was said of overtime
+            # hours and of gifts, which most people simply do not have.
+            shares = s.value_counts(normalize=True)
+            top_val_pct = float(shares.iloc[0]) * 100
             if top_val_pct > 60 and s.nunique() > 3:
-                risks.append(
-                    f"'{col}': {top_val_pct:.0f}% of records share the same value "
-                    f"({_num(s.value_counts().index[0])}). "
-                    "Potential data collection bias or limited diversity."
+                findings.append(
+                    f"'{col}' is {_num(shares.index[0])} on {top_val_pct:.0f}% of records, "
+                    "so its average describes few of them."
                 )
         except Exception:
             logger.warning("Opportunity check failed for %s", col, exc_info=True)
@@ -171,8 +184,7 @@ def _insights_general(df: pd.DataFrame, stats: Dict, corrs: List) -> Dict:
                     "{k} groups, n={n:,}. "
                     "Highest: '{hi_seg}' (median {hi_txt}) | Lowest: '{lo_seg}' "
                     "(median {lo_txt}).".format(**seg))
-        from app.engines.scorecard import _is_spending
-        spending = _is_spending(df, seg["num"])
+        spending = money_column(df) == (seg["num"], "Spend")
         if mix:
             # Product groups differ in what they sell for. Headlined as
             # "segments differ significantly", it read as a performance gap.
@@ -256,10 +268,13 @@ def _insights_general(df: pd.DataFrame, stats: Dict, corrs: List) -> Dict:
     run_general_depth(df, insights, findings, risks, opps)
 
     # Each only where the data shows the reason for it.
-    if any(stats.get(c, {}).get("outlier_pct", 0) > 1 for c in analysable):
-        actions.append("Validate the outliers flagged above before analysis or modelling")
-    if any(abs(stats.get(c, {}).get("skew", 0)) > 1 for c in analysable):
-        actions.append("Use the median, not the mean, for the skewed columns in executive reports")
+    odd = [c for c in analysable if stats.get(c, {}).get("outlier_pct", 0) > 1]
+    if odd:
+        actions.append("Check the most extreme values of {} by hand before relying on an "
+                       "average.".format(_quoted(odd)))
+    if said:
+        actions.append("Quote the median rather than the average for {}.".format(
+            _quoted([c for c in analysable if c in said])))
     if seg and not _is_product_mix(seg["cat"]):
         actions.append("Find out what separates '{hi_seg}' from '{lo_seg}' on "
                        "'{num}'.".format(**seg))
@@ -270,10 +285,12 @@ def _insights_general(df: pd.DataFrame, stats: Dict, corrs: List) -> Dict:
 def _is_product_mix(cat: str) -> bool:
     """Whether a categorical column groups products (whose value per record
     differs by price) rather than units that perform (regions, teams)."""
-    import re
-    words = [w for w in re.split(r"[^a-z0-9]+", str(cat).lower()) if w]
-    return any(w.startswith(k) for w in words for k in (
-        "product", "category", "categor", "sku", "item", "brand", "subcategor", "line"))
+    return named(cat, "product", "category", "subcategory", "sku", "item", "brand", "line")
+
+
+# Words that say what a column belongs to, not what it measures.
+_SHARED = {"total", "average", "monthly", "annual", "number", "customer", "product", "order",
+           "employee", "item", "sales", "unit"}
 
 
 def _is_obvious_segment_pair(cat: str, num: str) -> bool:
@@ -282,18 +299,17 @@ def _is_obvious_segment_pair(cat: str, num: str) -> bool:
     roles), or a metric grouped by a near-synonym of itself. Statistically
     significant but worthless as a finding — 'managers are older than interns'.
     """
-    c, n = cat.lower(), num.lower()
-    demographic = ("age", "tenure", "years", "experience", "yearsat",
-                   "yearsin", "yearssince")
-    seniority   = ("level", "grade", "band", "seniority", "rank", "role",
-                   "title", "position", "designation", "job")
-    if any(d in n for d in demographic) and any(s in c for s in seniority):
+    if (named(num, "age", "tenure", "years", "experience")
+            and named(cat, "level", "grade", "band", "seniority", "rank", "role", "title",
+                      "position", "designation", "job")):
         return True
-    # Metric grouped by a column whose name contains it (near-tautology).
-    stem = n.replace("_", "").replace(" ", "")[:6]
-    if len(stem) >= 4 and stem in c.replace("_", "").replace(" ", ""):
-        return True
-    return False
+    # A metric grouped by its own bands ("income" by "Income Category"). The
+    # first six letters were compared, so price per product was left out
+    # wherever the two were called "product_price" and "product_line".
+    own = {w for w in words(num) if len(w) >= 4} - _SHARED
+    return bool(own) and named(cat, *own) and named(
+        cat, "category", "band", "group", "range", "bucket", "level", "class", "tier", "bin",
+        "segment", *own - {"age"}) and set(words(cat)) >= own
 
 
 def _reverses_within(df: pd.DataFrame, seg: dict, min_rows: int = 10) -> str | None:

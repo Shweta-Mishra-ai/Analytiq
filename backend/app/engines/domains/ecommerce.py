@@ -6,18 +6,18 @@ from __future__ import annotations
 import logging
 from typing import Dict, List
 
-import numpy as np
 import pandas as pd
 
-from app.engines.domains.base import (Insight, build_insight, col_stats,
-                               infer_scale_bounds)
+from app.engines.domains.base import build_insight, scale_bounds
 from app.engines.domains.customer_analytics import run_customer_analytics
 from app.engines.industry_benchmarks import lookup_benchmark
+from app.services.columns import (customer_column, discount_rate, named, order_column, pick,
+                                  revenue_column)
 
 logger = logging.getLogger(__name__)
 
 
-from app.services.stat_guards import p_eq  # noqa: E402
+from app.services.stat_guards import HEADLINE_P, p_eq  # noqa: E402
 
 def _repeat_purchase_insights(df: pd.DataFrame, insights: List, findings: List,
                               risks: List, opps: List) -> None:
@@ -25,10 +25,7 @@ def _repeat_purchase_insights(df: pd.DataFrame, insights: List, findings: List,
     Not a column that exists in most flat order-level datasets; derived
     from a customer identifier column by counting orders per customer.
     """
-    cust_kw = ("customer_id", "customerid", "customer_key", "buyer_id", "user_id", "client_id")
-
-    cust_col = next((c for c in df.columns if any(k in c.lower().replace(" ", "_")
-                    for k in cust_kw)), None)
+    cust_col = customer_column(df)
     if not cust_col:
         return
 
@@ -36,7 +33,6 @@ def _repeat_purchase_insights(df: pd.DataFrame, insights: List, findings: List,
         # Prefer counting distinct ORDERS per customer if an order-id column
         # exists (multiple line items can share one order); otherwise fall
         # back to counting ROWS per customer.
-        from app.engines.transactions import order_column
         order_col = order_column(df, exclude=(cust_col,))
         if order_col:
             # A cancellation invoice is not another order.
@@ -52,6 +48,11 @@ def _repeat_purchase_insights(df: pd.DataFrame, insights: List, findings: List,
             return
 
         repeat_customers = int((orders_per_cust > 1).sum())
+        if not repeat_customers:
+            # One row per customer: a customer list, or an export that gives
+            # every order a customer number of its own. Neither says that
+            # nobody came back.
+            return
         repeat_rate = repeat_customers / n_customers * 100
         avg_orders  = float(orders_per_cust.mean())
 
@@ -123,11 +124,14 @@ def _rating_revenue_evidence(df: pd.DataFrame, rating_col, rev_col,
             return "", False
         med_low, med_high = float(low.median()), float(high.median())
         p = float(_sc.mannwhitneyu(high, low, alternative="two-sided").pvalue)
-        holds = med_high > med_low and p < 0.05
+        holds = med_high > med_low and p < HEADLINE_P
+        # Low ratings that earn more were "within chance" at p<0.001 too.
+        doubt = ("" if p < HEADLINE_P else "; the difference could still be chance" if p < 0.05
+                 else "; the difference is within chance")
         return ("Median '{}' is {:,.0f} where the rating is {:.1f} or higher, against "
                 "{:,.0f} where it is below {:.1f} (n={:,}/{:,}, Mann-Whitney p{}){}.".format(
                     rev_col, med_high, high_thr, med_low, low_thr, len(high), len(low), p_eq(p),
-                    "" if holds else "; the difference is within chance"), holds)
+                    doubt), holds)
     except Exception:
         logger.warning("rating-revenue evidence failed", exc_info=True)
         return "", False
@@ -136,8 +140,7 @@ def _rating_revenue_evidence(df: pd.DataFrame, rating_col, rev_col,
 def _category_revenue_share(df: pd.DataFrame, cat_col, rev_col, category) -> str:
     """How much of total revenue the underperforming category represents."""
     if not cat_col or not rev_col or rev_col not in df.columns:
-        return ("Revenue impact depends on category mix — include a revenue "
-                "column to quantify it.")
+        return ""
     try:
         rev = pd.to_numeric(df[rev_col], errors="coerce")
         total = float(rev.sum())
@@ -155,36 +158,22 @@ def _insights_ecommerce(df: pd.DataFrame, stats: Dict, corrs: List) -> Dict:
     findings, risks, opps, actions = [], [], [], []
     insights = []
 
-    rating_col = next((c for c in df.columns if "rating" in c.lower()
-                       and "count" not in c.lower()), None)
-    price_col  = next((c for c in df.columns
-                       if any(k in c.lower() for k in ["discounted_price","selling_price","price"])
-                       and c in stats), None)
-    _actual_col = next((c for c in df.columns
-                       if "actual_price" in c.lower() or "mrp" in c.lower()), None)
-    # Discount RATE column (percentage) — must NOT match "discounted_price"
-    # (a price column). Prefer explicit percentage/pct/rate naming; exclude
-    # any column that also contains price/amount/mrp (those are money values,
-    # not a discount rate, even if "discount" appears in the name).
-    disc_col = next((c for c in df.columns
-                     if "discount" in c.lower() and c in stats
-                     and not any(x in c.lower() for x in
-                                ["price", "amount", "mrp", "value", "cost"])),
-                    None)
-    cat_col    = next((c for c in df.select_dtypes(include=["object", "string"]).columns
-                       if "category" in c.lower() and df[c].nunique()<=30), None)
-    rev_col    = next((c for c in df.columns
-                       if any(k in c.lower() for k in ["revenue","sales","amount"]) and c in stats), None)
+    rating_col = pick(df, "rating", "review score", "stars", kind="number",
+                      but=("count", "number", "num", "no", "total"))
+    price_col  = pick(df, "discounted price", "selling price", "sale price", "unit price",
+                      "price", kind="number", where=lambda c: c in stats)
+    disc_col, discount = discount_rate(df)
+    cat_col    = pick(df, "category", "product line", "product type", kind="group")
+    rev_col    = revenue_column(df)
 
     # ── Rating Analysis (scale-aware: works on 1-5, 1-10, 0-100) ──────
     if rating_col and rating_col in stats:
         st     = stats[rating_col]
         mean_r = st.get("mean", 0)
-        out_ct = st.get("outliers", 0)
         q1     = st.get("q1", 0)
         # Infer the theoretical rating scale rather than assuming /5, so a 1-10
         # or 0-100 rating column isn't mis-judged against 3.0/4.0 cut-offs.
-        lo, hi = infer_scale_bounds(st.get("min", 0), st.get("max", 5))
+        lo, hi = scale_bounds(df[rating_col])
         rng    = hi - lo
         poor   = lo + 0.50 * rng   # ≈ 3.0 on 1-5 — mediocre / bottom-box
         weak   = lo + 0.625 * rng  # ≈ 3.5 on 1-5 — emergency mean threshold
@@ -238,11 +227,6 @@ def _insights_ecommerce(df: pd.DataFrame, stats: Dict, corrs: List) -> Dict:
                 severity="positive", category="rating"
             ))
 
-        if out_ct > 0:
-            pct = st.get("outlier_pct",0)
-            findings.append(
-                "{:,} ratings ({:.1f}%) are far from the rest.".format(out_ct, pct))
-
     # ── Category Performance (significance-tested, scale-aware) ──────
     if cat_col and rating_col and rating_col in df.columns and rating_col in stats:
         cat_perf = df.groupby(cat_col)[rating_col].agg(["mean", "count"]).sort_values("mean")
@@ -250,8 +234,7 @@ def _insights_ecommerce(df: pd.DataFrame, stats: Dict, corrs: List) -> Dict:
         if len(cat_perf) >= 2:
             # Gap threshold relative to the rating SCALE, not a fixed 0.3 (which
             # assumes /5). 0.075 of the range ≈ 0.3 points on a 1-5 scale.
-            _lo, _hi = infer_scale_bounds(stats[rating_col].get("min", 0),
-                                          stats[rating_col].get("max", 5))
+            _lo, _hi = scale_bounds(df[rating_col])
             gap_min = 0.075 * (_hi - _lo)
             worst_c = cat_perf.index[0]
             best_c  = cat_perf.index[-1]
@@ -267,7 +250,7 @@ def _insights_ecommerce(df: pd.DataFrame, stats: Dict, corrs: List) -> Dict:
                           for _, g in df.groupby(cat_col) if len(g) >= 5]
                 if len(groups) >= 2:
                     h, p = _sc.kruskal(*groups)
-                    significant = bool(p < 0.05)
+                    significant = bool(p < HEADLINE_P)
                     sig_txt = "Kruskal-Wallis H={:.1f}, p{}".format(h, p_eq(p))
             except Exception:
                 logger.warning("category significance test failed", exc_info=True)
@@ -312,10 +295,9 @@ def _insights_ecommerce(df: pd.DataFrame, stats: Dict, corrs: List) -> Dict:
                     skew, st["median"], st["mean"]))
 
     # ── Discount Analysis ──────────────────────────────────
-    if disc_col and disc_col in stats:
-        st       = stats[disc_col]
-        avg_disc = st.get("mean",0)
-        max_disc = st.get("max",0)
+    if disc_col:
+        avg_disc = float(discount.mean()) * 100
+        max_disc = float(discount.max()) * 100
         if avg_disc > 40:
             insights.append(build_insight(
                 title="Average discount is {:.0f}%".format(avg_disc),
@@ -337,8 +319,8 @@ def _insights_ecommerce(df: pd.DataFrame, stats: Dict, corrs: List) -> Dict:
     # ── Price-Rating Correlation ───────────────────────────
     for corr in corrs:
         cols = [corr["col_a"], corr["col_b"]]
-        has_rating = any("rating" in c.lower() for c in cols)
-        has_price  = any("price" in c.lower() for c in cols)
+        has_rating = rating_col in cols
+        has_price  = any(named(c, "price") for c in cols)
         if has_rating and has_price and abs(corr["r"]) >= 0.3 and corr.get("significant"):
             if corr["r"] < 0:
                 findings.append(

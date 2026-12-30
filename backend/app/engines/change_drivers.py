@@ -102,18 +102,17 @@ class ChangeExplanation:
 
 def _groupings(data: pd.DataFrame, skip=()) -> List[str]:
     from app.engines.domains.base import is_id_column
-    from app.engines.scorecard import _words
+    from app.services.columns import named
     from app.services.dtypes import text_columns
     out = []
     for c in text_columns(data):
         if c in skip:
             continue
         n = data[c].nunique(dropna=True)
-        named = any(w in ("region", "segment", "category", "channel", "market", "country",
-                          "division", "territory", "state", "city", "store", "product",
-                          "brand", "department", "type", "class", "source")
-                    for w in _words(c))
-        if 2 <= n <= (60 if named else 25) and not is_id_column(c, data[c]):
+        likely = named(c, "region", "segment", "category", "channel", "market", "country",
+                       "division", "territory", "state", "city", "store", "product",
+                       "brand", "department", "type", "class", "source")
+        if 2 <= n <= (60 if likely else 25) and not is_id_column(c, data[c]):
             out.append(c)
     return out
 
@@ -203,8 +202,8 @@ def explain_change(df: pd.DataFrame) -> Optional[ChangeExplanation]:
 
 def explain_change_or_reason(df: pd.DataFrame):
     """(explanation, None) or (None, the reason there is none, in words)."""
-    from app.engines.scorecard import _ORDER, _key_column, _periods, build_scorecard
-    from app.engines.transactions import order_column
+    from app.engines.scorecard import _periods, build_scorecard
+    from app.services.columns import order_column
     sc = build_scorecard(df)
     if not sc.revenue_col:
         return None, ("No change to explain: there is no money measure, such as sales or "
@@ -215,7 +214,7 @@ def explain_change_or_reason(df: pd.DataFrame):
     data = df.copy()
     data[measure] = pd.to_numeric(data[measure], errors="coerce")
     data = data[data[measure].notna()]
-    order = order_column(df) or _key_column(df, _ORDER)
+    order = order_column(df)
     headline, described = None, None
     periods = _periods(data[sc.date_col]) if sc.period else None
     if periods:

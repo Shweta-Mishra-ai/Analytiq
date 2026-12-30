@@ -39,9 +39,10 @@ from reportlab.platypus import (
 )
 from reportlab.pdfgen import canvas as CV
 from app.engines.report_blueprints import blueprint_for
+from app.services.columns import event_date
 from app.services.dtypes import is_text_dtype, text_columns
 
-from app.i18n import date_text, month_year, tr
+from app.i18n import date_text, month_year, tr, with_stops, without_stops
 from app.engines.pdf_fonts import (FONT_BOLD, FONT_ITALIC, FONT_REG, draw_mixed,
                                     mixed_width, script_markup)
 logger = logging.getLogger(__name__)
@@ -1135,7 +1136,8 @@ def _has_reference_ranges(domain, df) -> bool:
                                                  lookup_benchmark)
     if df is None or str(domain or "").lower() not in DOMAIN_BENCHMARKS:
         return False
-    return any(lookup_benchmark(str(domain).lower(), str(c), published_only=True) is not None
+    return any(lookup_benchmark(str(domain).lower(), str(c), published_only=True,
+                                series=df[c]) is not None
                for c in df.columns)
 
 
@@ -1179,7 +1181,7 @@ def _benchmark_section(story, s, T, domain, CW, df=None):
 
     rows = []
     for c in df.columns:
-        bm = lookup_benchmark(domain, str(c), published_only=True)
+        bm = lookup_benchmark(domain, str(c), published_only=True, series=df[c])
         if bm is None:
             continue
         value = _num_mean(df[c])
@@ -1525,10 +1527,12 @@ def _split_caption(caption: str):
     """(first sentence, rest) of a caption; the first sentence states the
     exhibit's finding and becomes its title."""
     # chr(0x964) is the Devanagari full stop that ends a Hindi sentence.
-    m = _re.match(r"(.+?[.!?" + chr(0x964) + r"])(\s+|$)(.*)", caption or "", _re.S)
+    # Nor does it end at "Pvt." in a customer's name: the title was "Revenue
+    # by customer: highest in ABC Pvt."
+    m = _re.match(r"(.+?[.!?" + chr(0x964) + r"])(\s+|$)(.*)", without_stops(caption or ""), _re.S)
     if not m:
         return caption or "", ""
-    return m.group(1).strip(), m.group(3).strip()
+    return with_stops(m.group(1).strip()), with_stops(m.group(3).strip())
 
 
 def _charts_section(story, s, T, chart_data, CW, source: str = ""):
@@ -1822,7 +1826,8 @@ def _cited_sources(domain, df, attrition) -> list:
     if df is not None and _has_reference_ranges(domain, df):
         from app.engines.industry_benchmarks import lookup_benchmark
         for c in df.columns:
-            bm = lookup_benchmark(str(domain).lower(), str(c), published_only=True)
+            bm = lookup_benchmark(str(domain).lower(), str(c), published_only=True,
+                                  series=df[c])
             if bm is not None and bm.source not in seen:
                 seen.add(bm.source)
                 lines.append("{} — the published range shown for '{}'.".format(bm.source, c))
@@ -1843,10 +1848,9 @@ def _source_line(df: pd.DataFrame, config: dict) -> str:
     as one translated sentence."""
     name = (config.get("source_file") or "").strip() or tr("the supplied dataset")
     n = "{:,}".format(len(df))
-    dates = df.select_dtypes(include="datetime")
-    if not dates.empty:
-        col = dates.notna().sum().idxmax()
-        lo, hi = dates[col].min(), dates[col].max()
+    col = event_date(df, at_least=1)
+    if col is not None:
+        lo, hi = df[col].min(), df[col].max()
         if pd.notna(lo) and pd.notna(hi):
             return tr("Source: {file}; {n} records, {start} to {end}", file=name, n=n,
                       start=lo.strftime("%b %Y"), end=hi.strftime("%b %Y"))
@@ -1904,10 +1908,10 @@ def build_pdf(
         {"label": "Columns", "value": str(df.shape[1])},
         {"label": "Cells filled", "value": "{:.1f}%".format(complete)},
     ]
-    dates = df.select_dtypes(include="datetime")
-    if not dates.empty:
-        col = dates.notna().sum().idxmax()
-        lo, hi = dates[col].min(), dates[col].max()
+    # The date things happened on: a file's dates of birth are no period.
+    col = event_date(df, at_least=1)
+    if col is not None:
+        lo, hi = df[col].min(), df[col].max()
         if pd.notna(lo) and pd.notna(hi):
             kpis_cover.append({"label": "Period covered",
                                "value": "{} – {}".format(month_year(lo), month_year(hi))

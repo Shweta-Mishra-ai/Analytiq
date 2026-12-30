@@ -25,37 +25,30 @@ import logging
 
 logger = logging.getLogger(__name__)
 
-# Metric families where a higher value is unambiguously better.
+# Metric families where a higher value is unambiguously better. All of these
+# are whole words of a name: by their first letters "latest_score" was "late"
+# and "returning_customers" were "returns", so lower was called better.
 _HIGHER_BETTER = (
     "satisfaction", "engagement", "retention", "nps", "csat", "rating",
-    "score", "revenue", "sales", "profit", "margin", "conversion",
+    "score", "revenue", "sales", "profit", "profitability", "margin", "conversion",
     "productivity", "quality", "performance", "attendance", "uptime",
     "fulfilment", "fulfillment", "throughput", "win", "renewal",
 )
 # Metric families where a lower value is unambiguously better.
 _LOWER_BETTER = (
-    "attrition", "churn", "turnover", "cost", "expense", "defect",
-    "error", "complaint", "absence", "absenteeism", "wait", "delay",
-    "downtime", "risk", "late", "backlog", "rework", "cancellation",
-    "refund", "return", "escalation", "overtime",
+    "attrition", "churn", "churned", "cost", "expense", "expenditure", "defect", "defective",
+    "error", "complaint", "absence", "absent", "absentee", "absenteeism", "wait", "waiting",
+    "delay", "delayed", "downtime", "risk", "late", "lateness", "backlog", "rework",
+    "cancellation", "cancelled", "canceled", "refund", "refunded", "return", "returned",
+    "escalation", "overtime", "failure", "accident", "injury", "reject", "rejection", "scrap",
 )
-# Ambiguous / identifier-ish — never benchmark these (direction unknowable).
-_SKIP = (
-    "id", "index", "number", "code", "zip", "phone", "year", "age",
-    "salary", "income", "price", "wage", "pay", "count", "qty", "quantity",
-    "amount", "balance", "tenure", "hour", "day", "month", "date",
-)
-
-
-def _matches(words: List[str], keywords) -> bool:
-    """Whole-word match for short keywords, word-prefix for longer ones —
-    so "absences" matches "absence" but "paid" does not match "id", nor
-    "window" "win", "holiday" "day" or "translate" "late"."""
-    for k in keywords:
-        for w in words:
-            if w == k or (len(k) >= 4 and w.startswith(k)):
-                return True
-    return False
+# Good although a word above says otherwise: "return on ad spend".
+_GAINS = ("return on", "roi", "roas", "roe", "roa", "saving", "saved")
+# Not a result of anything, whatever else the name says: "sales_target".
+_NO_RESULT = ("id", "index", "code", "zip", "phone", "date", "target", "quota", "goal", "budget",
+              "budgeted", "plan", "planned", "forecast")
+_YIELDS = {"daily", "monthly", "annual", "yearly", "portfolio", "fund", "stock", "equity",
+           "asset", "market"}
 
 
 def metric_direction(col_name: str, series=None) -> int:
@@ -67,24 +60,32 @@ def metric_direction(col_name: str, series=None) -> int:
     confirmed = role_of(col_name, series)
     if confirmed:
         return int(confirmed.get("direction") or 0) if confirmed.get("role") == "measure" else 0
-    import re
-    spaced = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", str(col_name))
-    words = [w for w in re.split(r"[^a-z0-9]+", spaced.lower()) if w]
-    lower = _matches(words, _LOWER_BETTER)
-    higher = _matches(words, _HIGHER_BETTER)
-    if _matches(words, _SKIP):
-        # An explicit good/bad word still wins over a generic skip word
-        # (e.g. 'cost_score' -> lower better; 'overtime' -> lower better).
-        if lower:
-            return -1
-        if higher:
-            return 1
+    from app.services.columns import named, words
+    if named(col_name, *_NO_RESULT):
         return 0
-    if lower:
-        return -1
-    if higher:
+    if named(col_name, *_GAINS):
         return 1
-    return 0
+    if named(col_name, "turnover"):
+        return _turnover_direction(set(words(col_name)), series)
+    if named(col_name, "return") and set(words(col_name)) & _YIELDS:
+        return 0                        # an investment's, or goods sent back
+    if named(col_name, *_LOWER_BETTER):
+        return -1
+    # A higher price is good for one side of the counter only.
+    if named(col_name, "price"):
+        return 0
+    return 1 if named(col_name, *_HIGHER_BETTER) else 0
+
+
+def _turnover_direction(name: set, series) -> int:
+    """"Annual Turnover" is what a business sells; staff turnover is people
+    leaving. Both were "lower is better"."""
+    if name & {"inventory", "stock", "asset", "receivable", "receivables"}:
+        return 1
+    people = {"employee", "employees", "staff", "labour", "labor", "voluntary", "involuntary",
+              "workforce", "rep", "team", "rate", "risk"}
+    yes_no = series is not None and series.nunique() <= 2
+    return -1 if name & people or yes_no else 1
 
 
 @dataclass

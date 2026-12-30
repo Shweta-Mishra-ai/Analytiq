@@ -38,6 +38,8 @@ import pandas as pd  # noqa: E402
 from app.engines.domains.base import (  # noqa: E402
     group_columns, is_calendar_number, is_id_column, labels_as_text)
 from app.i18n import column_name, month_year, tr  # noqa: E402
+from app.services.columns import (  # noqa: E402
+    PERSONAL, event_date, is_rate, money_column, named, words)
 from app.services.dtypes import MONTH_END, text_columns  # noqa: E402
 
 logger = logging.getLogger(__name__)
@@ -65,18 +67,13 @@ _ADDITIVE = {"revenue", "sales", "amount", "cost", "costs", "expense", "expenses
              "fees", "tax", "sold", "gmv", "turnover", "bookings", "hours"}
 _MONEY = {"revenue", "sales", "amount", "cost", "expense", "spend", "profit",
           "income", "budget", "gmv", "turnover", "bookings", "salary", "price"}
-# Dates that mark when something began, not when an event happened: a
-# trend over them plots a cohort artefact (tenure falls with hire date).
-_NOT_EVENT_DATE = {"hire", "hired", "birth", "dob", "born", "join", "joined",
-                   "joining", "start", "started", "founded", "opened", "since"}
 _GROUP_WORDS = {"region", "department", "dept", "category", "segment", "channel",
                 "team", "product", "type", "plan", "tier", "store", "branch",
                 "country", "city", "division", "unit", "group", "source"}
 
 
 def _words(col) -> set:
-    spaced = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", str(col))
-    return {w for w in re.split(r"[^a-z0-9]+", spaced.lower()) if w}
+    return set(words(col))
 
 
 def _label(col) -> str:
@@ -93,30 +90,13 @@ def _label(col) -> str:
     return s[:1].upper() + s[1:]
 
 
-# A figure per something, or already worked out from others: averaging it can
-# make sense, adding it up cannot.
-_RATES = {"per", "avg", "average", "mean", "median", "rate", "ratio", "pct", "percent",
-          "percentage", "share", "margin", "growth", "index", "score", "rating",
-          "price", "max", "min"}
-
-
-_EARNED_BY = {"monthly", "annual", "yearly", "household", "family", "personal", "applicant",
-              "coapplicant", "customer", "employee"}
-
-
-def is_rate(col) -> bool:
-    words = _words(col)
-    return bool(words & _RATES) or {"unit", "cost"} <= words
-
-
 def is_additive(col) -> bool:
     """Whether a total of this measure means something. "Total unit cost by
     region" and "total revenue per user" are not figures anyone can use."""
-    words = _words(col)
     # What one person or household earns is compared, not added up.
-    if "income" in words and words & _EARNED_BY:
+    if named(col, "income") and named(col, *PERSONAL):
         return False
-    return bool(words & _ADDITIVE) and not is_rate(col)
+    return bool(_words(col) & _ADDITIVE) and not is_rate(col)
 
 
 def fmt(x: float, money: bool = False) -> str:
@@ -341,12 +321,7 @@ def _group_column(df: pd.DataFrame, exclude=()) -> Optional[str]:
 
 
 def _event_date(df: pd.DataFrame) -> Optional[str]:
-    for c in df.select_dtypes(include="datetime").columns:
-        if _words(c) & _NOT_EVENT_DATE:
-            continue
-        if df[c].notna().sum() >= 20:
-            return c
-    return None
+    return event_date(df)
 
 
 def _outcome(df: pd.DataFrame) -> Optional[Tuple[str, pd.Series, str]]:
@@ -354,17 +329,17 @@ def _outcome(df: pd.DataFrame) -> Optional[Tuple[str, pd.Series, str]]:
     column only when none is named like one: "OverTime" stands before
     "Attrition" in a staff file, and was charted as its outcome."""
     from app.engines.predictive import _BINARY_TARGET_NAMES, _EVENT_WORDS, _to_binary
-    named, other = [], []
+    by_name, other = [], []
     for c in df.columns:
         s = df[c].dropna()
         if s.nunique() != 2 or len(s) < 30:
             continue
         values = {str(v).lower().strip() for v in s.unique()}
-        if any(k in str(c).lower() for k in _BINARY_TARGET_NAMES + ("returned", "converted")):
-            named.append(c)
+        if named(c, *_BINARY_TARGET_NAMES, "returned", "converted"):
+            by_name.append(c)
         elif values & (_EVENT_WORDS - {"1", "1.0", "y", "t"}):
             other.append(c)
-    for c in named + other:
+    for c in by_name + other:
         coded = _to_binary(df[c])
         if coded is None:
             continue
@@ -808,12 +783,7 @@ def build_report_charts(df: pd.DataFrame, theme_name: str = "", domain: str = "g
     # The key messages are about revenue when there is a revenue column:
     # ranked by spread alone, profit led every exhibit of a sales file whose
     # first message was "Revenue fell 7.8%".
-    try:
-        from app.engines.scorecard import revenue_column
-        rev = revenue_column(df)
-    except Exception:
-        logger.warning("revenue column lookup failed", exc_info=True)
-        rev = None
+    rev = money_column(df)[0]
     if rev in measures:
         measures = [rev] + [m for m in measures if m != rev]
     outcome = _outcome(df)

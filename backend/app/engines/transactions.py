@@ -27,94 +27,33 @@ report it.
 from __future__ import annotations
 
 import logging
-import re
 from typing import Optional, Tuple
 
 import pandas as pd
+
+from app.services.columns import RATES, money_column, order_column, pick
 
 logger = logging.getLogger(__name__)
 
 DERIVED_REVENUE = "Revenue"
 
-_ORDER_WORDS = ("order", "invoice", "transaction", "receipt", "basket", "bill")
-_ID_WORDS = ("id", "no", "num", "number", "code", "key", "ref", "reference")
-# Words that make an order-ish name something else: "order date",
-# "invoice amount", "order quantity", "order status".
-_NOT_ORDER = ("date", "time", "day", "month", "year", "amount", "total", "value",
-              "price", "qty", "quantity", "status", "type", "count", "line", "item")
-_QTY_WORDS = ("quantity", "qty", "units", "unit_count")
-_PRICE_WORDS = ("price", "unitprice", "rate")
-_REVENUE_WORDS = ("revenue", "sales", "turnover", "gmv", "amount", "total",
-                  "spend", "value", "income", "billing")
-
-
-def _words(name) -> list:
-    spaced = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", str(name))
-    return [w for w in re.split(r"[^a-z0-9]+", spaced.lower()) if w]
-
-
-def order_column(df: pd.DataFrame, exclude=()) -> Optional[str]:
-    """The order / invoice identifier: a name built on an order word
-    ("Invoice", "Order ID", "InvoiceNo", "transaction_number") whose
-    values repeat — one order spans several lines — but not on every row."""
-    n = len(df)
-    if n == 0:
-        return None
-    for c in df.columns:
-        if c in exclude:
-            continue
-        ws = _words(c)
-        if not ws or not any(w.startswith(k) for w in ws for k in _ORDER_WORDS):
-            continue
-        if any(w in _NOT_ORDER for w in ws):
-            continue
-        if pd.api.types.is_datetime64_any_dtype(df[c]) or pd.api.types.is_float_dtype(df[c]):
-            continue
-        uniq = df[c].nunique(dropna=True)
-        if 1 < uniq <= n:
-            return c
-    return None
-
-
-def _numeric_named(df: pd.DataFrame, words, exclude_words=()) -> Optional[str]:
-    for c in df.columns:
-        if not pd.api.types.is_numeric_dtype(df[c]) or pd.api.types.is_bool_dtype(df[c]):
-            continue
-        ws = _words(c)
-        joined = "".join(ws)
-        if any(w in words or w.startswith(words) for w in ws) or joined in words:
-            if not any(w in exclude_words for w in ws):
-                return c
-    return None
-
 
 def quantity_column(df: pd.DataFrame) -> Optional[str]:
-    return _numeric_named(df, ("quantity", "qty", "units"))
+    """The units on a line: "Quantity", "Units Sold". Not units per pack, a
+    unit price, or what is left on the shelf."""
+    return (pick(df, "quantity", kind="number", but=RATES + ("price", "cost", "stock", "discount"))
+            or pick(df, "units", kind="number", but=RATES + (
+                "price", "cost", "stock", "id", "no", "number", "code")))
 
 
 def unit_price_column(df: pd.DataFrame) -> Optional[str]:
     """A per-unit price: "Price", "UnitPrice", "unit_price". Not "Total
-    Price" or "Price Paid Total", which are line amounts."""
-    return _numeric_named(df, ("price", "unitprice"),
-                          exclude_words=("total", "amount", "sum", "line", "paid"))
-
-
-def revenue_column(df: pd.DataFrame) -> Optional[str]:
-    """An existing line or order amount, if the file has one."""
-    from app.engines.domains.base import is_id_column
-    for c in df.columns:
-        if not pd.api.types.is_numeric_dtype(df[c]) or pd.api.types.is_bool_dtype(df[c]):
-            continue
-        ws = _words(c)
-        if not any(w.startswith(k) for w in ws for k in _REVENUE_WORDS):
-            continue
-        if any(w in ("pct", "percent", "rate", "ratio", "share", "count", "growth",
-                     "margin", "score", "id", "qty", "quantity", "units") for w in ws):
-            continue
-        if is_id_column(c, df[c]):
-            continue
-        return c
-    return None
+    Price" or "Price Paid Total", which are line amounts, nor the price
+    before a discount when the one after it is there too."""
+    but = ("total", "amount", "sum", "line", "paid", "cost", "index", "change", "percent",
+           "range", "band", "category", "competitor", "original", "old", "list", "mrp")
+    return pick(df, "unit price", "selling price", "sale price", "discounted price", "price",
+                kind="number", but=but)
 
 
 def derive_line_revenue(df: pd.DataFrame) -> Tuple[pd.DataFrame, Optional[str]]:
@@ -122,7 +61,7 @@ def derive_line_revenue(df: pd.DataFrame) -> Tuple[pd.DataFrame, Optional[str]]:
     a quantity and a unit price but no amount of its own, and the note that
     says so; otherwise `df` unchanged and None. The note goes wherever the
     figures are shown, because a reader must know revenue was computed."""
-    if DERIVED_REVENUE in df.columns or revenue_column(df) is not None:
+    if DERIVED_REVENUE in df.columns or money_column(df)[0] is not None:
         return df, None
     qty, price = quantity_column(df), unit_price_column(df)
     if qty is None or price is None:

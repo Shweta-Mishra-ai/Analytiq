@@ -12,30 +12,69 @@ import pandas as pd
 from scipy import stats as scipy_stats
 
 from app.engines.domains.base import (Insight, AttritionAnalysis, build_insight,
-                               col_stats, correlations, infer_scale_bounds,
-                               is_id_column)
-from app.services.dtypes import is_categorical_like, is_text_dtype
+                               col_stats, correlations, is_id_column, scale_bounds)
+from app.services.columns import RATES, named, pick, words
+from app.services.dtypes import is_categorical_like
 from app.services.stat_guards import (
     MIN_STRENGTH, chi2_association, significant_findings, value_gap)
 
 logger = logging.getLogger(__name__)
 
-from app.services.stat_guards import p_eq  # noqa: E402
+from app.services.stat_guards import HEADLINE_P, p_eq  # noqa: E402
 
-# Back-compat alias — scale inference now lives in base.py (shared with the
-# ecommerce rating engine so both handle 1-5 / 1-10 / 0-100 scales identically).
-_infer_scale_bounds = infer_scale_bounds
+_GONE = ("yes", "y", "1", "1.0", "true", "left", "resigned", "terminated", "attrited", "quit",
+         "exited", "churned")
+_LEFT = {"left", "resigned", "churned", "terminated", "termd", "quit", "leaver", "exited",
+         "employee", "has", "is", "company", "the", "flag"}
+
+
+def attrition_column(df: pd.DataFrame) -> Optional[str]:
+    """The yes/no column saying who left. An attrition rate per team is a
+    figure, not a record of people."""
+    for c in df.columns:
+        ws = set(words(c))
+        if not (named(c, "attrition") or ws & (_LEFT - {"employee", "has", "is", "company",
+                                                        "the", "flag"}) and ws <= _LEFT):
+            continue
+        values = df[c].dropna().astype(str).str.lower().str.strip()
+        if values.nunique() <= 2:
+            return c
+    return None
 
 
 def _find_left_mask(df: pd.DataFrame):
     """Boolean 'employee left' mask, or None if no attrition column exists."""
-    attr_col = next((c for c in df.columns
-                     if "attrition" in c.lower()
-                     or c.lower() in ["left", "churned", "resigned"]), None)
+    attr_col = attrition_column(df)
     if attr_col is None:
         return None
-    return df[attr_col].astype(str).str.lower().str.strip().isin(
-        ["yes", "1", "1.0", "true", "left"])
+    return df[attr_col].astype(str).str.lower().str.strip().isin(_GONE)
+
+
+def satisfaction_column(df: pd.DataFrame) -> Optional[str]:
+    """The satisfaction score: with the job first, where a survey also asks
+    about the office and the colleagues."""
+    return pick(df, "job satisfaction", "employee satisfaction", "overall satisfaction",
+                "satisfaction", "engagement", "happiness", "morale", "sentiment", "wellbeing",
+                "esat", "nps", kind="number", but=("customer", "client"))
+
+
+def department_column(df: pd.DataFrame) -> Optional[str]:
+    return pick(df, "department", "division", "business unit", kind="group")
+
+
+_NOT_PAY = RATES + ("hike", "increase", "increment", "raise", "hour", "hourly", "daily", "day",
+                    "frequency", "payment", "method", "cycle", "grade", "band", "level",
+                    "household", "bonus", "stock")
+
+
+def pay_column(df: pd.DataFrame) -> Optional[str]:
+    """What the person earns a year, a month or a week, as a number."""
+    return pick(df, "salary", "ctc", "compensation", "annual income", "monthly income",
+                "pay", "wage", "income", kind="number", but=_NOT_PAY)
+
+
+def _times_a_year(pay_col) -> int:
+    return 12 if named(pay_col, "monthly", "month") else 52 if named(pay_col, "weekly") else 1
 
 
 def _segment_attrition_evidence(df: pd.DataFrame, segment_mask, segment_label: str) -> str:
@@ -150,9 +189,9 @@ def compute_flight_risk(df: pd.DataFrame, left_mask=None):
 
     n_total = len(df)
     n_left = int(left_mask.sum())
-    sat_col = next((c for c in df.columns if "satisfaction" in c.lower()), None)
+    sat_col = satisfaction_column(df)
     n_flight = 0
-    if sat_col and sat_col in df.columns:
+    if sat_col:
         sv = df.loc[~left_mask, sat_col].dropna()
         thresh = float(sv.quantile(0.25)) if len(sv) > 0 else 0.4
         n_flight = int((sv < thresh).sum())
@@ -195,14 +234,11 @@ def _driver_test(values: pd.Series, left: pd.Series, col: str) -> list:
 
 
 def _run_attrition(df: pd.DataFrame) -> Optional[AttritionAnalysis]:
-    attr_col = next((c for c in df.columns
-                     if "attrition" in c.lower()
-                     or c.lower() in ["left","churned","resigned"]), None)
+    attr_col = attrition_column(df)
     if attr_col is None:
         return None
 
-    left_mask = df[attr_col].astype(str).str.lower().str.strip().isin(
-        ["yes","1","1.0","true","left"])
+    left_mask = _find_left_mask(df)
     n_left  = int(left_mask.sum())
     n_total = len(df)
     if n_left == 0:
@@ -229,10 +265,8 @@ def _run_attrition(df: pd.DataFrame) -> Optional[AttritionAnalysis]:
                          reverse=True)
 
     # Segment breakdown
-    dept_col = next((c for c in df.columns
-                     if "department" in c.lower() or "dept" in c.lower()), None)
-    sal_col  = next((c for c in df.columns
-                     if "salary" in c.lower() and is_text_dtype(df[c])), None)
+    dept_col = department_column(df)
+    sal_col  = pick(df, "salary", "pay grade", "pay band", kind="group")
 
     dept_attrition = {}
     if dept_col:
@@ -256,20 +290,21 @@ def _run_attrition(df: pd.DataFrame) -> Optional[AttritionAnalysis]:
     # With a numeric salary column the range is computed, not left to the
     # reader: the card showed this whole sentence where a figure belonged.
     cost_low = cost_high = None
-    pay_col = next((c for c in df.columns
-                    if any(k in c.lower() for k in ("salary", "pay", "compensation",
-                                                    "wage", "ctc"))
-                    and pd.api.types.is_numeric_dtype(df[c])
-                    and not pd.api.types.is_bool_dtype(df[c])), None)
+    pay_col = pay_column(df)
     if pay_col and n_left:
         leaver_pay = pd.to_numeric(df.loc[left_mask, pay_col], errors="coerce").dropna()
         if len(leaver_pay) >= 5 and leaver_pay.median() > 0:
             med = float(leaver_pay.median())
-            cost_low, cost_high = 0.5 * med * n_left, 2.0 * med * n_left
+            # A monthly salary was taken for a year's, and the cost came out
+            # at a twelfth of what the estimate gives.
+            year = med * _times_a_year(pay_col)
+            cost_low, cost_high = 0.5 * year * n_left, 2.0 * year * n_left
             from app.engines.chart_exporter import fmt
             cost_str = ("At Gallup's estimate of one-half to two times annual salary, "
-                        "replacing the {:,} leavers (median '{}' {}) costs about {} to {}"
-                        .format(n_left, pay_col, fmt(med), fmt(cost_low), fmt(cost_high)))
+                        "replacing the {:,} leavers (median '{}' {}{}) costs about {} to {}"
+                        .format(n_left, pay_col, fmt(med),
+                                ", {} a year".format(fmt(year)) if year != med else "",
+                                fmt(cost_low), fmt(cost_high)))
 
     dept_gap = group_exit_gap(df[dept_col], left_mask) if dept_col else None
 
@@ -336,68 +371,23 @@ def _insights_hr(df: pd.DataFrame, stats: Dict,
     findings, risks, opps, actions = [], [], [], []
     insights = []
 
-    # FIX-050: 50+ HR column synonym patterns — handles any HR dataset structure
-    def _hr_col(*keywords, cat_ok=False, max_unique=None):
-        """Find first column matching any keyword. Respects type and cardinality."""
-        for col in df.columns:
-            col_l = col.lower().strip()
-            if any(kw in col_l for kw in keywords):
-                if max_unique and df[col].nunique() > max_unique:
-                    continue
-                if not cat_ok and is_text_dtype(df[col]):
-                    continue
-                return col
-        return None
-
-    # Satisfaction — 0-1 scale OR 1-5 scale OR 1-10 scale
-    sat_col = _hr_col(
-        "satisfaction", "engagement", "survey", "happiness",
-        "morale", "sentiment", "wellbeing", "nps", "esat"
-    )
-
-    # Performance evaluation
-    eval_col = _hr_col(
-        "evaluat", "performance", "appraisal", "rating", "score",
-        "review", "perfscore", "perfrating", "performancerating"
-    )
-
-    # Working hours
-    hrs_col = _hr_col(
-        "hour", "monthly_hours", "avg_hour", "workhour",
-        "overtime", "workedhour", "timeworked"
-    )
-
-    # Department
-    dept_col = _hr_col(
-        "department", "dept", "division", "team", "group",
-        "business_unit", "bu", "function", "unit",
-        cat_ok=True, max_unique=30
-    )
-
-    # Projects
-    proj_col = _hr_col(
-        "project", "numberproject", "num_project", "activeproject"
-    )
-
-    # FIX-051: Satisfaction scale normalizer
-    def _normalize_sat(col):
-        """Normalize satisfaction to 0-1 scale for consistent benchmarking."""
-        if col is None:
-            return None, None
-        s = pd.to_numeric(df[col], errors="coerce").dropna()
-        if len(s) == 0:
-            return col, 1.0
-        max_val = s.max()
-        if max_val <= 1.0:
-            return col, 1.0      # Already 0-1
-        elif max_val <= 5.0:
-            return col, 5.0      # 1-5 scale
-        elif max_val <= 10.0:
-            return col, 10.0     # 1-10 scale
-        else:
-            return col, 100.0    # Percentage scale
-
-    sat_col, sat_scale = _normalize_sat(sat_col)
+    sat_col = satisfaction_column(df)
+    eval_col = pick(df, "performance rating", "performance score", "performance", "evaluation",
+                    "appraisal", "review score", "rating", "score", kind="number",
+                    where=lambda c: not named(c, "satisfaction", "engagement", "time", "hour",
+                                              "credit", "number", "days", "last review"))
+    # Hours a month, which is what the card compares with: a column of weekly
+    # or yearly hours is not that.
+    hrs_col = pick(df, "monthly hours", "hours", kind="number",
+                   but=("week", "weekly", "year", "yearly", "annual", "day", "daily", "training",
+                        "overtime", "absence", "extra"),
+                   where=lambda c: named(c, "monthly", "month")
+                   or 120 <= float(df[c].median()) <= 320)
+    dept_col = (department_column(df) or pick(df, "team", "function", "unit", kind="group"))
+    # How many projects a person has, not a project's budget.
+    proj_col = pick(df, "project", kind="number", where=lambda c: set(words(c)) <= {
+        "project", "projects", "number", "num", "no", "of", "count", "active", "assigned",
+        "special", "current", "total"})
 
     # ── Attrition ──────────────────────────────────────────
     if attrition:
@@ -439,11 +429,10 @@ def _insights_hr(df: pd.DataFrame, stats: Dict,
         # turns up by chance, and was printed as "the department with the
         # highest attrition".
         left_mask = _find_left_mask(df)
-        dept_c = next((c for c in df.columns
-                       if "department" in c.lower() or "dept" in c.lower()), None)
+        dept_c = department_column(df)
         dept_gap = (group_exit_gap(df[dept_c], left_mask)
                     if dept_c is not None and left_mask is not None else None)
-        if dept_gap and dept_gap["p"] < 0.05:
+        if dept_gap and dept_gap["p"] < HEADLINE_P:
             worst_d, best_d = dept_gap["worst"], dept_gap["best"]
             worst_r = float(dept_gap["rates"].iloc[0])
             best_r = float(dept_gap["rates"].iloc[-1])
@@ -471,10 +460,8 @@ def _insights_hr(df: pd.DataFrame, stats: Dict,
             risks.append("'{}' attrition {:.0f}%, against {:.0f}% in '{}' (p{}).".format(
                 worst_d, worst_r, best_r, best_d, p_eq(dept_gap["p"])))
 
-        pay_c = next((c for c in df.columns
-                      if any(k in c.lower() for k in ("salary", "pay", "compensation", "wage"))
-                      and not any(k in c.lower() for k in ("percent", "pct", "hike",
-                                                           "rate", "ratio", "date"))), None)
+        pay_c = pay_column(df) or pick(df, "salary", "pay grade", "pay band", "compensation",
+                                       kind="group")
         bands = None
         if pay_c is not None and left_mask is not None:
             if pd.api.types.is_numeric_dtype(df[pay_c]) and df[pay_c].nunique() > 8:
@@ -486,7 +473,7 @@ def _insights_hr(df: pd.DataFrame, stats: Dict,
             elif df[pay_c].nunique() <= 8:
                 bands = df[pay_c]
         pay_gap = group_exit_gap(bands, left_mask) if bands is not None else None
-        if pay_gap and pay_gap["p"] < 0.05:
+        if pay_gap and pay_gap["p"] < HEADLINE_P:
             worst_b, best_b = pay_gap["worst"], pay_gap["best"]
             worst_r = float(pay_gap["rates"].iloc[0])
             best_r = float(pay_gap["rates"].iloc[-1])
@@ -518,12 +505,10 @@ def _insights_hr(df: pd.DataFrame, stats: Dict,
     if sat_col and sat_col in stats:
         st     = stats[sat_col]
         mean_s = st.get("mean", 0)
-        obs_min = st.get("min", 0)
-        obs_max = st.get("max", 1)
         # Infer the THEORETICAL scale bounds, not the observed ones. If everyone
         # scores 4-5 on a 1-5 Likert, the floor is still 1 — using observed min
         # (4) would wrongly report genuine high satisfaction as ~57%.
-        min_s, max_s = _infer_scale_bounds(obs_min, obs_max)
+        min_s, max_s = scale_bounds(df[sat_col])
         rng    = max_s - min_s
         # Scale-aware normalisation: express the mean as % of the scale RANGE,
         # so it reads correctly whether the data is a 0-1, 1-5, 1-10 or 0-100
@@ -539,7 +524,7 @@ def _insights_hr(df: pd.DataFrame, stats: Dict,
         low_pct    = round(low_n / len(df) * 100, 1) if len(df) else 0.0
 
         exits = _segment_exit_rates(df, df[sat_col] < low_thresh)
-        drives_exits = bool(exits and exits[0] > exits[1] and exits[2] < 0.05)
+        drives_exits = bool(exits and exits[0] > exits[1] and exits[2] < HEADLINE_P)
         if exits is None:
             exit_impact = ("This data has no record of who left, so the effect of low "
                            "satisfaction on exits cannot be measured here.")
@@ -548,13 +533,25 @@ def _insights_hr(df: pd.DataFrame, stats: Dict,
                            "for everyone else (p{}) — the measured cost of low "
                            "satisfaction in this data.".format(
                                exits[0], exits[1], p_eq(exits[2])))
-        else:
+        elif exits[2] >= 0.05:
             exit_impact = ("Employees in the bottom band leave at about the same rate as "
                            "everyone else ({:.1f}% vs {:.1f}%), so low satisfaction is not "
                            "what separates leavers here.".format(exits[0], exits[1]))
+        elif exits[2] < HEADLINE_P:
+            exit_impact = ("Employees in the bottom band leave less often than everyone else "
+                           "({:.1f}% vs {:.1f}%), so low satisfaction is not what separates "
+                           "leavers here.".format(exits[0], exits[1]))
+        else:                                   # 0.01 to 0.05, or too few to test
+            exit_impact = ("Employees in the bottom band leave at {:.1f}% against {:.1f}% "
+                           "for everyone else, a gap that could still be chance.".format(
+                               exits[0], exits[1]))
         if pct < 55:
             insights.append(build_insight(
-                title="Satisfaction averages {:.0f}% of scale — {:,} employees in the bottom band".format(pct, low_n),
+                # What it costs comes first where the file shows it.
+                title=("Of the least satisfied employees {:.0f}% left, against {:.0f}% of the "
+                       "rest".format(exits[0], exits[1]) if drives_exits else
+                       "Satisfaction averages {:.0f}% of scale — {:,} employees in the bottom "
+                       "band".format(pct, low_n)),
                 problem="The average score sits at {:.0f}% of the scale, and {:,} employees "
                         "({:.0f}%) are in its bottom band.".format(pct, low_n, low_pct),
                 # The dataset records the score, not why it is low. Naming
@@ -562,8 +559,8 @@ def _insights_hr(df: pd.DataFrame, stats: Dict,
                 # asserting something this data cannot show — the exact kind
                 # of unfounded claim that gets a report dismissed.
                 cause="This dataset records the score, not its drivers.",
-                evidence="Mean {:.2f} on a {:.0f}–{:.0f} scale; the bottom band is "
-                         "below {:.2f}.".format(mean_s, min_s, max_s, low_thresh),
+                evidence="'{}': mean {:.2f} on a {:.0f}–{:.0f} scale; the bottom band is "
+                         "below {:.2f}.".format(sat_col, mean_s, min_s, max_s, low_thresh),
                 action="Find out what lies behind the low scores from survey comments "
                        "and exit interviews, and break the scores down by department "
                        "to see where they are lowest.",
@@ -579,8 +576,8 @@ def _insights_hr(df: pd.DataFrame, stats: Dict,
                 problem="The average score sits at {:.0f}% of the scale; {:,} employees "
                         "({:.0f}%) are in its bottom band.".format(pct, low_n, low_pct),
                 cause="This dataset records the score, not its drivers.",
-                evidence="Mean {:.2f} on a {:.0f}–{:.0f} scale; the bottom band is "
-                         "below {:.2f}.".format(mean_s, min_s, max_s, low_thresh),
+                evidence="'{}': mean {:.2f} on a {:.0f}–{:.0f} scale; the bottom band is "
+                         "below {:.2f}.".format(sat_col, mean_s, min_s, max_s, low_thresh),
                 action="Break the scores down by department to see where they are lowest.",
                 impact=exit_impact,
                 severity="warning" if drives_exits else "info", category="satisfaction"
@@ -590,8 +587,9 @@ def _insights_hr(df: pd.DataFrame, stats: Dict,
                 title="Satisfaction averages {:.0f}% of the scale".format(pct),
                 problem="The average score sits at {:.0f}% of the scale.".format(pct),
                 cause="",
-                evidence="Mean {:.2f} on a {:.0f}–{:.0f} scale; {:,} employees ({:.0f}%) "
-                         "are in the bottom band.".format(mean_s, min_s, max_s, low_n, low_pct),
+                evidence="'{}': mean {:.2f} on a {:.0f}–{:.0f} scale; {:,} employees ({:.0f}%) "
+                         "are in the bottom band.".format(sat_col, mean_s, min_s, max_s, low_n,
+                                                          low_pct),
                 action="Keep measuring it on the same scale so a fall shows early.",
                 impact=exit_impact,
                 severity="positive", category="satisfaction"
@@ -608,7 +606,7 @@ def _insights_hr(df: pd.DataFrame, stats: Dict,
         high_n   = int(long_mask.sum())
         if mean_hrs > 220:
             exits = _segment_exit_rates(df, long_mask)
-            leaves_more = bool(exits and exits[0] > exits[1] and exits[2] < 0.05)
+            leaves_more = bool(exits and exits[0] > exits[1] and exits[2] < HEADLINE_P)
             insights.append(build_insight(
                 title="Employees average {:.0f} hours a month; {:,} work more than 260".format(
                     mean_hrs, high_n),
@@ -677,7 +675,6 @@ def _insights_hr(df: pd.DataFrame, stats: Dict,
     # The fixed list recommended a promotion profile and a manager breakdown
     # for files with no promotion or manager column, and "quarterly surveys,
     # tracked monthly" to everyone.
-    _cols = " ".join(c.lower() for c in df.columns)
     if attrition is not None and attrition.rate > 15:
         actions.append("Interview recent leavers to learn why they left; this data "
                        "records that they left, not why.")
@@ -690,10 +687,12 @@ def _insights_hr(df: pd.DataFrame, stats: Dict,
     if sat_col is not None and attrition is not None:
         actions.append("Track exit rates by satisfaction band at each survey, so a "
                        "change in who leaves shows early.")
-    if "promot" in _cols and attrition is not None:
+    if attrition is not None and pick(df, "promotion", "promoted"):
         actions.append("Test whether time since last promotion separates leavers from "
                        "stayers before treating it as a retention lever.")
-    if any(k in _cols for k in ("manager", "supervisor")) and sat_col is not None:
+    # A column saying who the manager is, not the years spent with them.
+    if sat_col is not None and pick(df, "manager", "supervisor", where=lambda c: set(
+            words(c)) <= {"manager", "supervisor", "id", "name", "line", "reporting", "direct"}):
         actions.append("Break satisfaction down by manager to find where scores are "
                        "lowest.")
 

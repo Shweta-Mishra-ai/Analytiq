@@ -1087,8 +1087,10 @@ def predict_what_if(
 
         return result
 
-    except Exception as e:
-        return {"error": str(e)}
+    except Exception:
+        logger.warning("what-if prediction failed", exc_info=True)
+        return {"error": "No prediction could be made from these values. Check that each one "
+                         "is of the kind the column holds."}
 
 
 # ══════════════════════════════════════════════════════════

@@ -27,7 +27,6 @@ Method (the same rules a careful analyst applies):
 from __future__ import annotations
 
 import logging
-import re
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional
 
@@ -35,40 +34,13 @@ import numpy as np
 import pandas as pd
 from scipy import stats as sps
 
-from app.engines.domains.base import build_insight, is_id_column
+from app.engines.domains.base import build_insight
+from app.services.columns import RATES, event_date, pick, words
 
 logger = logging.getLogger(__name__)
 
 MIN_CLICKS = 100          # below this a conversion rate is an anecdote
 MIN_SPEND_SHARE = 0.02    # a channel under 2% of spend is not ranked
-
-
-def _words(name) -> List[str]:
-    spaced = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", str(name))
-    return [w for w in re.split(r"[^a-z0-9]+", spaced.lower()) if w]
-
-
-def _num(df: pd.DataFrame, keys, exclude=()) -> Optional[str]:
-    for c in df.columns:
-        if not pd.api.types.is_numeric_dtype(df[c]) or pd.api.types.is_bool_dtype(df[c]):
-            continue
-        ws = _words(c)
-        if any(w.startswith(k) for w in ws for k in keys) and not any(
-                w.startswith(x) for w in ws for x in exclude):
-            if not is_id_column(c, df[c]):
-                return c
-    return None
-
-
-def _cat(df: pd.DataFrame, keys, max_levels=60) -> Optional[str]:
-    from app.services.dtypes import text_columns
-    for c in text_columns(df):
-        ws = _words(c)
-        if any(w.startswith(k) for w in ws for k in keys):
-            k = df[c].nunique(dropna=True)
-            if 2 <= k <= max_levels:
-                return c
-    return None
 
 
 @dataclass
@@ -89,25 +61,36 @@ class MarketingColumns:
 
 
 def detect_columns(df: pd.DataFrame) -> MarketingColumns:
-    rate = ("rate", "ctr", "cpc", "cpm", "cpa", "roas", "roi", "pct", "percent", "per", "avg",
-            "average", "cost per")
+    rate = RATES + ("ctr", "cpc", "cpm", "cpa", "cpl", "roas", "roi", "unit")
+    money = ("value", "revenue", "amount", "cost", "spend", "price")
+
+    def number(*phrases, but=()):
+        return pick(df, *phrases, kind="number", but=rate + but)
+
     cols = MarketingColumns(
-        spend=_num(df, ("spend", "cost", "budget", "amount spent"), exclude=rate + ("unit",)),
-        impressions=_num(df, ("impression", "impr", "views", "reach"), exclude=rate),
-        clicks=_num(df, ("click",), exclude=rate),
-        conversions=_num(df, ("conversion", "conv", "lead", "signup", "sign", "purchase",
-                              "acquisition", "install", "sale"),
-                         exclude=rate + ("value", "revenue", "amount")),
-        revenue=_num(df, ("revenue", "conversion value", "value", "sales amount", "income"),
-                     exclude=rate + ("spend", "cost")),
-        channel=_cat(df, ("channel", "source", "medium", "platform", "network")),
-        campaign=_cat(df, ("campaign", "ad group", "adgroup", "adset", "ad"), max_levels=500),
+        spend=number("spend", "spent", "cost", "budget", but=("revenue", "value")),
+        impressions=number("impression", "impr", "view", "reach", but=money),
+        clicks=number("click", but=money),
+        conversions=number("conversion", "converted", "conv", "lead", "signup", "sign up",
+                           "purchase", "acquisition", "install", "order", but=money),
+        revenue=number("revenue", "conversion value", "purchase value", "order value",
+                       "sales value", "sales amount", but=("spend", "cost"))
+        or pick(df, "value", kind="number", where=lambda c: words(c) == ("value",)),
+        channel=pick(df, "channel", "source", "medium", "platform", "network", kind="group"),
+        campaign=pick(df, "campaign name", "campaign", "ad group", "adgroup", "adset", "ad set",
+                      "ad name", "ad", kind="text", where=lambda c: 2 <= df[c].nunique() <= 500),
+        date=event_date(df),
     )
-    if cols.conversions == cols.revenue:
-        cols.revenue = None
-    dates = df.select_dtypes(include="datetime")
-    if not dates.empty:
-        cols.date = dates.notna().sum().idxmax()
+    # "Sales" beside clicks is a number of sales when it stays below the
+    # clicks, and money otherwise.
+    sales = number("sales", "sale", but=money)
+    if sales and not (cols.conversions and cols.revenue):
+        few = cols.clicks and float(df[sales].sum()) <= float(df[cols.clicks].sum()) \
+            and (df[sales].dropna() % 1 == 0).all()
+        if few and not cols.conversions:
+            cols.conversions = sales
+        elif not few and not cols.revenue:
+            cols.revenue = sales
     return cols
 
 

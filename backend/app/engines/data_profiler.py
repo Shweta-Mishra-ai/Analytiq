@@ -151,29 +151,19 @@ def _infer_column_type(s: pd.Series) -> str:
             return "binary"
         # Numeric ID detection — strict rules
         if unique / max(n, 1) > 0.95 and n > 50:
-            col_lower = str(s.name).lower() if s.name else ""
-            # Explicit ID keywords
-            id_keywords = ["_id", "id_", "userid", "orderid", "custid",
-                           "empid", "itemid", "skuid", "uuid", "key"]
-            is_id_name = any(kw in col_lower for kw in id_keywords)
-            # Numeric values should NOT be flagged as ID unless name says so
-            # Prices, ratings, amounts are NOT IDs even if all unique
-            non_id_keywords = ["price", "amount", "cost", "rate", "count",
-                                "score", "salary", "revenue", "sales", "qty",
-                                "quantity", "hours", "age", "percent", "pct",
-                                "evaluation", "satisfaction", "project"]
-            is_value_col = any(kw in col_lower for kw in non_id_keywords)
-            if is_id_name and not is_value_col:
+            # The rule every page shares. Parts of names decided here:
+            # "monkey_count" held "key", "paid_amount" "id_".
+            from app.engines.domains.base import is_id_column
+            if is_id_column(s.name, s):
                 return "id"
         return "numeric"
 
     # Object/string columns
     if unique / max(n, 1) > 0.85 and n > 50:
-        col_lower = str(s.name).lower() if s.name else ""
         # URL/link columns are always ID-like
-        url_keywords = ["url", "link", "href", "img", "image", "photo",
-                        "thumbnail", "src", "path", "uri"]
-        if any(kw in col_lower for kw in url_keywords):
+        from app.services.columns import named
+        if named(s.name, "url", "link", "href", "img", "image", "photo", "thumbnail", "src",
+                 "path", "uri"):
             return "id"
         sample  = s.dropna().astype(str).head(30)
         avg_len = float(sample.str.len().mean())

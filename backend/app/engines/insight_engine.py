@@ -5,7 +5,6 @@ from typing import List, Dict
 logger = logging.getLogger(__name__)
 
 
-from app.services.dtypes import text_columns
 
 
 def _totals_differ(df: pd.DataFrame, cat: str, num: str) -> bool:
@@ -30,11 +29,12 @@ def _totals_differ(df: pd.DataFrame, cat: str, num: str) -> bool:
 
 def generate_insights(df: pd.DataFrame) -> List[Dict]:
     insights  = []
-    from app.engines.domains.base import is_id_column, labels_as_text, measure_columns
+    from app.engines.domains.base import group_columns, labels_as_text, measure_columns
+    from app.services.columns import event_date
     df = labels_as_text(df)
     num_cols  = measure_columns(df)
-    cat_cols  = [c for c in text_columns(df) if not is_id_column(c, df[c])]
-    date_cols = df.select_dtypes(include="datetime").columns.tolist()
+    # Groups with something to compare: a share "across 1,200 narrations" is none.
+    cat_cols  = group_columns(df)
 
     # The size of the file is not an insight; it was the first card of every
     # list ("Dataset has 1,300 rows and 5 columns"). The upload page and the
@@ -46,7 +46,7 @@ def generate_insights(df: pd.DataFrame) -> List[Dict]:
     # got a headline like "'salary' has increased over time" about nothing
     # but row order. The trend is now measured along a date column, sorted,
     # and skipped when there is none.
-    time_col = date_cols[0] if date_cols else None
+    time_col = event_date(df)
     for col in num_cols[:3]:
         s = df[col].dropna()
         if len(s) < 2:

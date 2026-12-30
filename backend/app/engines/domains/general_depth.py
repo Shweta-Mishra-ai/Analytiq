@@ -35,15 +35,12 @@ from scipy import stats as scipy_stats
 from app.engines.domains.base import (
     build_insight, group_columns, is_id_column, measure_columns)
 from app.services.dtypes import text_columns
-from app.services.stat_guards import MIN_N
+from app.services.stat_guards import HEADLINE_P, MIN_N, TREND_P, fit_trend
 
 logger = logging.getLogger(__name__)
 
 from app.services.stat_guards import p_eq  # noqa: E402
 
-# A trend explaining less than this of the variance is a line through
-# scatter, however significant the slope.
-MIN_TREND_R2 = 0.10
 # Unusual months. Each month is compared with the six before it, scaled by
 # the series' own month-to-month noise (robust: MAD of the changes). The
 # cut-off is Bonferroni over the months tested, never below 4, with a 30%
@@ -58,6 +55,11 @@ UNUSUAL_MIN_ROWS = 30
 # Below this a segment's rate is an anecdote; a client's analyst will say
 # so before anyone acts on it.
 MIN_SEGMENT_N = 30
+
+
+def _signed(x: float) -> str:
+    from app.engines.chart_exporter import fmt
+    return ("+" if x > 0 else "-") + fmt(abs(x))
 
 
 def _measures(df: pd.DataFrame) -> List[str]:
@@ -78,14 +80,8 @@ def _time_column(df: pd.DataFrame):
 
 def trend_over_time(df: pd.DataFrame, insights: List, findings: List,
                     risks: List, opps: List) -> None:
-    """Is the main measure moving, and is the movement real?
-
-    Reported with R² alongside the direction, because the two answer
-    different questions: the slope says which way, R² says whether the
-    line describes the data at all. A significant slope through a cloud
-    with an R² of 0.02 is a true statement about a trend nobody could
-    act on.
-    """
+    """Is the average of the main measure moving, and is the movement real?
+    See `stat_guards.fit_trend`."""
     from app.engines.chart_exporter import _measures as _ranked_measures
     time_col = _time_column(df)
     measures = _ranked_measures(df)
@@ -93,72 +89,74 @@ def trend_over_time(df: pd.DataFrame, insights: List, findings: List,
         return
     try:
         target = measures[0]
-        work = df[[time_col, target]].dropna().sort_values(time_col)
-        if len(work) < MIN_N:
+        from app.engines.benchmarking import metric_direction
+        from app.engines.chart_exporter import fmt_pair
+        t = fit_trend(df[time_col], df[target])
+        if t is None:
+            return
+        if not t.moved:
+            if t.p < TREND_P and t.pct is not None:
+                findings.append(
+                    "'{}' is steady over the period: its average changed by {:+.1f}% between "
+                    "the first and the last {} {}s.".format(target, t.pct, t.ends, t.unit))
+            elif t.p < 0.05:
+                findings.append(
+                    "'{}' leans {} over the period, but not clearly enough to call it a trend "
+                    "(R²={:.2f}, p{}, n={} {}s).".format(
+                        target, "up" if t.last > t.first else "down", t.r2, p_eq(t.p),
+                        t.periods, t.unit))
+            else:
+                findings.append(
+                    "'{}' shows no trend over the period beyond ordinary variation "
+                    "(R²={:.2f}, p{}, n={} {}s).".format(
+                        target, t.r2, p_eq(t.p), t.periods, t.unit))
             return
 
-        x = (work[time_col] - work[time_col].min()).dt.total_seconds().to_numpy()
-        y = work[target].astype(float).to_numpy()
-        if x.std() == 0 or y.std() == 0:
-            return
-
-        fit = scipy_stats.linregress(x, y)
-        r2 = float(fit.rvalue ** 2)
-        if fit.pvalue >= 0.05 or r2 < MIN_TREND_R2:
-            findings.append(
-                "'{}' shows no trend over the period beyond ordinary variation "
-                "(R²={:.2f}, p{}, n={:,}).".format(
-                    target, r2, p_eq(fit.pvalue), len(work)))
-            return
-
-        span_days = max((work[time_col].max() - work[time_col].min()).days, 1)
-        per_day = float(fit.slope) * 86400
-        change = per_day * span_days
-        start_level = float(y[:max(len(y) // 10, 1)].mean())
-        pct = (change / start_level * 100) if start_level else 0.0
-        direction = "rising" if change > 0 else "falling"
-
+        up = t.last > t.first
+        direction = "rising" if up else "falling"
+        lo, hi = fmt_pair(t.first, t.last)
         findings.append(
-            "'{}' is {} over the {:,}-day period covered: {:+,.1f} in total "
-            "({:+.1f}% against the opening level), R²={:.2f}, p{}, "
-            "n={:,}.".format(target, direction, span_days, change, pct, r2,
-                             p_eq(fit.pvalue), len(work)))
-
-        if abs(pct) >= 10:
-            severity = ("high" if change < 0 and abs(pct) >= 20
-                        else "warning" if change < 0 else "positive")
-            insights.append(build_insight(
-                title="'{}' {} {:.0f}% across the period".format(
-                    target, direction, abs(pct)),
-                problem="'{}' moved {:+,.1f} over {:,} days, {:+.1f}% against "
-                        "where it started.".format(
-                            target, change, span_days, pct),
-                cause="What is driving the movement is not identifiable from "
-                      "this data — a trend line establishes that the level "
-                      "changed, not why. Splitting the same series by segment "
-                      "is the next step.",
-                evidence="Least-squares fit over {:,} observations: R²={:.2f} "
-                         "(the line explains {:.0f}% of the variation), "
-                         "p{}, slope {:+,.4g} per day.".format(
-                             len(work), r2, r2 * 100, p_eq(fit.pvalue), per_day),
-                action="1. Split '{}' by your main segment column and refit  "
-                       "2. Check whether the change is a step or a drift  "
-                       "3. Compare against the same period last year if you "
-                       "have it".format(target),
-                impact="Continuing at the fitted rate, the same period again "
-                       "would move '{}' by about {:+,.1f} — a straight-line "
-                       "projection, not a forecast.".format(target, change),
-                severity=severity, category="trend",
-            ))
-        if change > 0 and pct >= 10:
+            "'{}' is {}: it averaged {} in the first {} {u}s and {} in the last {} {u}s "
+            "(R²={:.2f}, p{}, n={} {u}s).".format(target, direction, lo, t.ends, hi, t.ends,
+                                                  t.r2, p_eq(t.p), t.periods, u=t.unit))
+        # Whether more of it is good news depends on what it is: costs and
+        # complaints that rise are no opportunity.
+        # With no way to tell, a fall is raised and a rise is only stated.
+        better = metric_direction(target, df[target])
+        bad = (better > 0) != up if better else not up
+        far = t.pct is None or abs(t.pct) >= 20
+        change = "{:.0f}% across the period".format(abs(t.pct)) if t.pct is not None \
+            else "from {} to {} across the period".format(lo, hi)
+        insights.append(build_insight(
+            title="'{}' {} {}".format(target, direction, change),
+            problem="'{}' averaged {} in the first {} {u}s and {} in the last {} {u}s.".format(
+                target, lo, t.ends, hi, t.ends, u=t.unit),
+            cause="What is driving the movement is not identifiable from "
+                  "this data — a trend line establishes that the level "
+                  "changed, not why. Splitting the same series by segment "
+                  "is the next step." + (
+                      "" if t.unit == "month" and t.periods >= 24 else
+                      " The dates cover less than two years, so it may be a season rather "
+                      "than a trend."),
+            evidence="A straight line through the averages of {} {}s explains {:.0f}% of how "
+                     "they differ (R²={:.2f}, p{}).".format(
+                         t.periods, t.unit, t.r2 * 100, t.r2, p_eq(t.p)),
+            action="1. Split '{}' by your main segment column and refit  "
+                   "2. Check whether the change is a step or a drift  "
+                   "3. Compare against the same period last year if you "
+                   "have it".format(target),
+            impact="The same change once more would move '{}' by about {} — a straight-line "
+                   "projection, not a forecast.".format(target, _signed(t.last - t.first)),
+            severity=("high" if far and better else "warning") if bad
+                     else "positive" if better else "info",
+            category="trend",
+        ))
+        if better > 0 and up and t.pct is not None:
             opps.append(
                 "'{}' has risen {:.0f}% over the period; identifying what "
-                "changed is worth more than the figure itself.".format(
-                    target, pct))
-        elif change < 0 and pct <= -10:
-            risks.append(
-                "'{}' has fallen {:.0f}% over the {:,} days covered "
-                "(R²={:.2f}).".format(target, abs(pct), span_days, r2))
+                "changed is worth more than the figure itself.".format(target, t.pct))
+        elif bad:
+            risks.append("'{}' is {} {}.".format(target, direction, change))
     except Exception:
         logger.warning("trend analysis failed", exc_info=True)
 
@@ -227,7 +225,8 @@ def outlier_concentration(df: pd.DataFrame, insights: List, findings: List,
             _odds, p = scipy_stats.fisher_exact(table)
         except ValueError:
             return
-        if p >= 0.05:
+        # The highest of several groups was picked before it was tested.
+        if p * len(by_seg) >= HEADLINE_P:
             return
 
         findings.append(

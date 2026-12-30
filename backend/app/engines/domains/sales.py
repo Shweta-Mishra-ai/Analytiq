@@ -6,17 +6,20 @@ from __future__ import annotations
 import logging
 from typing import Dict, List
 
-import numpy as np
 import pandas as pd
 
-from app.engines.domains.base import Insight, build_insight, col_stats
-from app.engines.domains.sales_performance import run_sales_performance
-from app.engines.industry_benchmarks import lookup_benchmark, format_benchmark_context
+from app.engines.domains.base import build_insight
+from app.engines.domains.pipeline import deal_dates, detect_columns, run_pipeline
+from app.engines.domains.sales_performance import find_rep_col, run_sales_performance
+from app.engines.industry_benchmarks import lookup_benchmark
+from app.services.columns import (RATES, customer_column, order_column, pick, profit_column,
+                                  revenue_column, words)
+from app.services.stat_guards import gap_pct as pct_gap
 
 logger = logging.getLogger(__name__)
 
 
-from app.services.stat_guards import p_eq  # noqa: E402
+from app.services.stat_guards import HEADLINE_P, p_eq  # noqa: E402
 
 def _sales_cycle_insights(df: pd.DataFrame, insights: List, findings: List,
                           risks: List, opps: List) -> None:
@@ -25,16 +28,7 @@ def _sales_cycle_insights(df: pd.DataFrame, insights: List, findings: List,
     This is the single most commonly-requested sales KPI that wasn't
     computed anywhere in the app before.
     """
-    start_kw = ("created", "opened", "open_date", "start_date", "opportunity_date")
-    end_kw   = ("closed", "close_date", "won_date", "end_date", "close date")
-
-    date_cols = df.select_dtypes(include="datetime").columns.tolist()
-    if len(date_cols) < 2:
-        return
-
-    start_col = next((c for c in date_cols if any(k in c.lower() for k in start_kw)), None)
-    end_col   = next((c for c in date_cols
-                      if any(k in c.lower() for k in end_kw) and c != start_col), None)
+    start_col, end_col = deal_dates(df)
     if not start_col or not end_col:
         return
 
@@ -102,84 +96,95 @@ def _fmt_money(x: float) -> str:
     return fmt(float(x))
 
 
+_REGION = {"region", "territory", "zone", "area", "state", "country", "sales", "customer", "ship",
+           "shipping", "billing", "store", "name", "province", "district", "order", "code"}
+
+
+def _sizes(df: pd.DataFrame, rev_col: str):
+    """(what one sale is, what each came to). The lines of an order are one
+    transaction. A file with a row per customer is about customers, and a
+    row for a shop's day is neither: both were called transactions."""
+    amounts = pd.to_numeric(df[rev_col], errors="coerce")
+    order, who = order_column(df), customer_column(df)
+    if order:
+        return "transaction", amounts.groupby(df[order]).sum()
+    if who and df[who].nunique() >= 0.98 * df[who].notna().sum():
+        return "customer", amounts.dropna()
+    return "record", amounts.dropna()
+
+
 def _insights_sales(df: pd.DataFrame, stats: Dict, corrs: List) -> Dict:
     findings, risks, opps, actions = [], [], [], []
     insights = []
     revenue_concentrated = False
 
-    rev_col    = next((c for c in df.columns
-                       if any(k in c.lower() for k in ["revenue","sales","amount","total"])
-                       and c in stats), None)
-    profit_col = next((c for c in df.columns
-                       if any(k in c.lower() for k in ["profit","margin","net"])
-                       and c in stats), None)
-    target_col = next((c for c in df.columns
-                       if any(k in c.lower() for k in ["target","quota","goal"])
-                       and c in stats), None)
-    region_col = next((c for c in df.select_dtypes(include=["object", "string"]).columns
-                       if any(k in c.lower() for k in ["region","territory","zone","area"])
-                       and df[c].nunique()<=25), None)
-    product_col= next((c for c in df.select_dtypes(include=["object", "string"]).columns
-                       if any(k in c.lower() for k in ["product","category","segment"])
-                       # "Forecast Category" and "Stage" describe the deal's
-                       # status, not what was sold.
-                       and not any(k in c.lower() for k in ["forecast", "stage", "status"])
-                       and df[c].nunique()<=30), None)
-    rep_col    = next((c for c in df.select_dtypes(include=["object", "string"]).columns
-                       if any(k in c.lower() for k in ["rep","salesperson","agent","owner",
-                                                       "employee","seller","account manager"])
-                       and 2 <= df[c].nunique() <= 200), None)
+    rev_col    = revenue_column(df)
+    profit_col = profit_column(df) or pick(df, "margin", kind="number")
+    target_col = pick(df, "target", "quota", "goal", kind="number", but=RATES)
+    # "StateHoliday" is no region: every word of the name has to be about one.
+    region_col = pick(df, "region", "territory", "zone", "area", "state", "country",
+                      kind="group", where=lambda c: set(words(c)) <= _REGION)
+    # "Forecast Category" and "Stage" describe the deal's status, and a
+    # customer segment who bought: neither is what was sold.
+    product_col = pick(df, "product category", "category", "product line", "item type",
+                       "product", "brand", "segment", kind="group",
+                       but=("forecast", "stage", "status", "customer"))
+    rep_col    = find_rep_col(df)
+    # Each line with an order number is part of a transaction.
+    line = "transaction" if order_column(df) else "record"
 
     # An opportunity export's amounts include open and lost deals, so they
     # are not revenue; the pipeline engine reports won value instead.
-    from app.engines.domains.pipeline import detect_columns as _pipeline_cols
-    is_pipeline = _pipeline_cols(df).usable
+    pipeline = detect_columns(df)
+    is_pipeline = pipeline.usable
 
     # ── Revenue Analysis ───────────────────────────────────
     if rev_col and rev_col in stats and not is_pipeline:
-        st   = stats[rev_col]
-        skew = st.get("skew",0)
-        mean = st.get("mean",0)
-        med  = st.get("median",0)
+        unit, sizes = _sizes(df, rev_col)
+        skew, mean, med = float(sizes.skew()), float(sizes.mean()), float(sizes.median())
 
         # Concentration is measured, not read off the skew: a skewed column
         # can still have revenue spread over many transactions. This said
         # "few large deals ... (Pareto effect)" at skew 1.3 for data whose
         # top fifth of transactions held well under half the revenue.
-        pos = pd.to_numeric(df[rev_col], errors="coerce").dropna()
-        pos = pos[pos > 0].sort_values(ascending=False)
+        pos = sizes[sizes > 0].sort_values(ascending=False)
         top_n = max(1, int(round(len(pos) * 0.2)))
         top_share = float(pos.iloc[:top_n].sum() / pos.sum() * 100) if pos.sum() > 0 else 0.0
         concentrated = top_share >= 60
         revenue_concentrated = concentrated
 
         insights.append(build_insight(
-            title="Revenue per transaction: median {}, mean {}".format(
-                _fmt_money(med), _fmt_money(mean)),
-            problem=("Half of all transactions are below {}; the mean, {}, is pulled "
-                     "up by the largest. ".format(_fmt_money(med), _fmt_money(mean))
+            title="Revenue per {}: median {}, mean {}".format(
+                unit, _fmt_money(med), _fmt_money(mean)),
+            problem=("Half of all {}s are below {}; the mean, {}, is pulled "
+                     "up by the largest. ".format(unit, _fmt_money(med), _fmt_money(mean))
                      if skew > 1 else
-                     "Mean and median are close, so transaction sizes are fairly even. ")
-                    + ("Revenue is concentrated in the largest transactions."
+                     "Mean and median are close, so {} sizes are fairly even. ".format(unit))
+                    + ("Revenue is concentrated in the largest {}s.".format(unit)
                        if concentrated else
                        "Revenue is not concentrated in a few of them."),
-            cause="The top 20% of transactions bring {:.0f}% of revenue{}.".format(
-                top_share, ", most of it" if concentrated else ""),
-            evidence="Skewness {:.1f}; a quarter of transactions are above {}.".format(
-                skew, _fmt_money(st["q3"])),
-            action=("Find which customers or products the largest transactions belong "
-                    "to, and how exposed revenue is if they stop." if concentrated else
-                    "Report the median ({}) beside the mean.".format(_fmt_money(med))),
-            impact=("Losing a handful of large transactions would move total revenue "
-                    "materially." if concentrated else ""),
+            cause="The top 20% of {}s bring {:.0f}% of revenue{}.".format(
+                unit, top_share, ", most of it" if concentrated else ""),
+            evidence="Skewness {:.1f}; a quarter of {}s are above {}.".format(
+                skew, unit, _fmt_money(float(sizes.quantile(0.75)))),
+            action=("Report the median ({}) beside the mean.".format(_fmt_money(med))
+                    if not concentrated else {
+                "transaction": "Find which customers or products the largest transactions "
+                               "belong to, and how exposed revenue is if they stop.",
+                "customer": "Look at what the largest customers buy, and how exposed revenue "
+                            "is if they leave.",
+                "record": "Look at what the largest records have in common."}[unit]),
+            impact=("Losing a handful of large {}s would move total revenue "
+                    "materially.".format(unit) if concentrated and unit != "record" else ""),
             severity="warning" if concentrated else "info",
             category="revenue"
         ))
 
         if concentrated:
             findings.append(
-                "Revenue is concentrated: the top 20% of transactions bring {:.0f}% of "
-                "it (median {:.0f} vs mean {:.0f}).".format(top_share, med, mean))
+                "Revenue is concentrated: the top 20% of {}s bring {:.0f}% of "
+                "it (median {} vs mean {}).".format(unit, top_share, _fmt_money(med),
+                                                    _fmt_money(mean)))
 
     # ── Target/Quota Analysis ──────────────────────────────
     # An opportunity export (a stage column) is handled by the pipeline
@@ -205,7 +210,7 @@ def _insights_sales(df: pd.DataFrame, stats: Dict, corrs: List) -> Dict:
             insights.append(build_insight(
                 title="Target Gap: {:.0f}% Achievement — {:.0f}pp Below Target".format(
                     achievement, 100-achievement),
-                problem="Average {:.0f}% quota achievement — team missing targets significantly".format(achievement),
+                problem="Total revenue is {:.0f}% of the total target.".format(achievement),
                 cause="Possible drivers to investigate (not yet confirmed): targets set "
                       "too high, pipeline quality, or sales-process gaps.",
                 evidence="Total revenue over total target across {:,} rows: {:.0f}% "
@@ -223,12 +228,14 @@ def _insights_sales(df: pd.DataFrame, stats: Dict, corrs: List) -> Dict:
         elif achievement >= 100:
             insights.append(build_insight(
                 title="Targets Exceeded: {:.0f}% Achievement".format(achievement),
-                problem="N/A — exceeding targets",
-                cause="Strong sales execution and/or conservative target setting",
-                evidence="Avg revenue={:.0f} vs avg target={:.0f}".format(rev_mean, target_mean),
-                action="1. Review if targets were set too conservatively  "
-                       "2. Capture learnings from over-performers and scale",
-                impact="Consistent over-achievement suggests capacity for higher targets",
+                problem="Total revenue is {:.0f}% of the total target.".format(achievement),
+                cause="The data does not show why: strong selling and low targets look the "
+                      "same here.",
+                evidence="Total revenue over total target across {:,} rows: {:.0f}% "
+                         "(average row: revenue {:.0f}, target {:.0f}).".format(
+                             int(both.sum()), achievement, rev_mean, target_mean),
+                action="Compare the targets with earlier years before raising them.",
+                impact="",
                 severity="positive", category="target"
             ))
             opps.append("{:.0f}% target achievement — review upside potential for next period".format(achievement))
@@ -243,7 +250,7 @@ def _insights_sales(df: pd.DataFrame, stats: Dict, corrs: List) -> Dict:
             top_share = reg_perf.loc[top_r, "sum"] / reg_perf["sum"].sum() * 100
             top_med   = reg_perf.loc[top_r, "median"]
             bot_med   = reg_perf.loc[bottom_r, "median"]
-            gap_pct   = (top_med - bot_med) / max(abs(bot_med), 1) * 100
+            gap_pct   = pct_gap(top_med, bot_med)
             overall_med = float(df[rev_col].median())
 
             # Is the regional difference real, or sampling noise? Kruskal-Wallis
@@ -257,7 +264,7 @@ def _insights_sales(df: pd.DataFrame, stats: Dict, corrs: List) -> Dict:
                           for _, g in df.groupby(region_col) if len(g) >= 5]
                 if len(groups) >= 2:
                     h, p = _sc.kruskal(*groups)
-                    significant = bool(p < 0.05)
+                    significant = bool(p < HEADLINE_P)
                     sig_txt = "Kruskal-Wallis H={:.1f}, p{}".format(h, p_eq(p))
             except Exception:
                 logger.warning("regional significance test failed", exc_info=True)
@@ -267,33 +274,37 @@ def _insights_sales(df: pd.DataFrame, stats: Dict, corrs: List) -> Dict:
             bot_n = int(reg_perf.loc[bottom_r, "count"])
             opp_value = max(0.0, (overall_med - bot_med)) * bot_n
 
-            if significant and gap_pct >= 10:
+            if significant and gap_pct is not None and gap_pct >= 10:
                 insights.append(build_insight(
-                    title="Regional Gap: '{}' median {:.0f} vs '{}' {:.0f} ({:.0f}% spread)".format(
-                        top_r, top_med, bottom_r, bot_med, gap_pct),
+                    title="Regional Gap: '{}' median {} vs '{}' {} ({:.0f}% spread)".format(
+                        top_r, _fmt_money(top_med), bottom_r, _fmt_money(bot_med), gap_pct),
                     problem="'{}' trails the top region '{}' by {:.0f}% on median revenue "
                             "per record.".format(bottom_r, top_r, gap_pct),
                     cause="A gap this size is statistically unlikely to be chance ({}). "
                           "Likely drivers to confirm: market maturity, team capability, "
                           "competition, or resource allocation — not yet proven.".format(sig_txt),
-                    evidence="'{}' median={:.0f} vs '{}' median={:.0f}. {}. Top region holds "
+                    evidence="'{}' median={} vs '{}' median={}. {}. Top region holds "
                              "{:.0f}% of total revenue.".format(
-                                 top_r, top_med, bottom_r, bot_med, sig_txt, top_share),
+                                 top_r, _fmt_money(top_med), bottom_r, _fmt_money(bot_med),
+                                 sig_txt, top_share),
                     action="1. Profile what separates '{}' from '{}' (mix, deal size, cycle)  "
                            "2. Check the gap persists after controlling for account size  "
                            "3. Pilot the stronger region's playbook in '{}'".format(
                                top_r, bottom_r, bottom_r),
                     impact="Lifting '{}' ({:,} records) to the overall median is worth about "
                            "{:,.0f} in revenue — the measured upper bound of this gap.".format(
-                               bottom_r, bot_n, opp_value),
+                               bottom_r, bot_n, opp_value) if opp_value > 0 else "",
                     severity="warning" if gap_pct < 50 else "critical",
                     category="regional"
                 ))
-                opps.append("Lift '{}' to the overall median revenue: ~{:,.0f} upside "
-                            "({:,} records).".format(bottom_r, opp_value, bot_n))
+                if opp_value > 0:
+                    opps.append("Lift '{}' to the overall median revenue: ~{:,.0f} upside "
+                                "({:,} records).".format(bottom_r, opp_value, bot_n))
+            # One of two regions always holds half or more.
             findings.append(
                 "Top region '{}' contributes {:.0f}% of total revenue — concentration "
-                "risk worth monitoring.".format(top_r, top_share) if top_share > 50 else
+                "risk worth monitoring.".format(top_r, top_share)
+                if top_share > max(50, 150 / len(reg_perf)) else
                 "Revenue reasonably distributed across {} regions.".format(len(reg_perf)))
 
     # ── Product/Category Performance ──────────────────────
@@ -304,9 +315,9 @@ def _insights_sales(df: pd.DataFrame, stats: Dict, corrs: List) -> Dict:
             total_rev = prod_perf["sum"].sum()
             top_prod  = prod_perf.index[0]
             top_share = prod_perf.loc[top_prod,"sum"]/total_rev*100
-            _top2_share= prod_perf.iloc[:2]["sum"].sum()/total_rev*100
 
-            if top_share > 40:
+            # One of two categories always holds half, one of three a third.
+            if top_share > max(40, 150 / len(prod_perf)):
                 risks.append(
                     "'{}' product/category accounts for {:.0f}% of total revenue — "
                     "losing it would remove that share; diversification reduces the "
@@ -320,35 +331,41 @@ def _insights_sales(df: pd.DataFrame, stats: Dict, corrs: List) -> Dict:
             if len(prod_perf) >= 5:
                 bottom_n = 3
                 bottom_share = prod_perf.iloc[-bottom_n:]["sum"].sum() / total_rev * 100
-                opps.append(
-                    "Bottom {} products/categories contribute only {:.0f}% of revenue — "
-                    "review whether they justify their resource/shelf allocation".format(
-                        bottom_n, bottom_share))
+                # Of five equal categories the last three bring 60%, which
+                # was printed as "only 60%".
+                if bottom_share <= min(10, 50 * bottom_n / len(prod_perf)):
+                    opps.append(
+                        "Bottom {} products/categories contribute only {:.0f}% of revenue — "
+                        "review whether they justify their resource/shelf allocation".format(
+                            bottom_n, bottom_share))
 
     # ── Profit Margin ──────────────────────────────────────
     if profit_col and profit_col in stats:
-        st         = stats[profit_col]
-        mean_profit= st.get("mean",0)
-        neg_n      = int((df[profit_col].dropna()<0).sum()) if profit_col in df.columns else 0
-        neg_pct    = round(neg_n/len(df)*100,1)
+        gains      = pd.to_numeric(df[profit_col], errors="coerce").dropna()
+        neg_n      = int((gains < 0).sum())
+        neg_pct    = round(neg_n / max(len(gains), 1) * 100, 1)
 
         if neg_n > 0:
+            in_money = profit_column(df) == profit_col
             insights.append(build_insight(
-                title="{:,} loss-making transactions ({:.0f}%)".format(neg_n, neg_pct),
-                problem="{:,} transactions ({:.0f}%) generating negative profit/margin".format(neg_n, neg_pct),
+                title="{:,} loss-making {}s ({:.0f}%)".format(neg_n, line, neg_pct),
+                problem="{:,} of {:,} {}s ({:.0f}%) have a negative '{}'.".format(
+                    neg_n, len(gains), line, neg_pct, profit_col),
                 cause="Not identifiable from this data. Common causes are below-cost "
                       "pricing, discounts, returns or how costs are allocated.",
-                evidence="{:,} negative profit transactions. Mean margin={:.2f}. "
-                         "Loss transactions erode overall profitability.".format(neg_n, mean_profit),
-                action="1. List the loss-making transactions and look for what they share  "
-                       "2. Check pricing, discounts and returns for those lines",
-                impact="Losses on {:.0f}% of transactions reduce overall margin by the "
-                       "amount they lose.".format(neg_pct),
+                evidence=("Together they lose {}; the others earn {}.".format(
+                              _fmt_money(-gains[gains < 0].sum()),
+                              _fmt_money(gains[gains > 0].sum())) if in_money else
+                          "The lowest is {}, the median {}.".format(
+                              _fmt_money(gains.min()), _fmt_money(gains.median()))),
+                action="1. List the loss-making {}s and look for what they share  "
+                       "2. Check pricing, discounts and returns for those lines".format(line),
+                impact="",
                 severity="critical" if neg_pct>10 else "warning",
                 category="profitability"
             ))
-            risks.append("{:,} loss-making transactions ({:.0f}%) — eroding overall profitability".format(
-                neg_n, neg_pct))
+            risks.append("{:,} loss-making {}s ({:.0f}%) — eroding overall profitability".format(
+                neg_n, line, neg_pct))
 
     # ── Rep / Salesperson Performance (was detected but never analysed) ──
     if rep_col and rev_col and rev_col in df.columns:
@@ -368,13 +385,14 @@ def _insights_sales(df: pd.DataFrame, stats: Dict, corrs: List) -> Dict:
                 rep_p = float(kruskal(*groups).pvalue)
             except ValueError:
                 rep_p = None
-        if len(rep_perf) >= 4 and rep_p is not None and rep_p < 0.05:
+        if (len(rep_perf) >= 4 and rep_p is not None and rep_p < HEADLINE_P
+                and rep_perf["median"].min() > 0):
             n_reps    = len(rep_perf)
             top_q     = rep_perf.head(max(1, n_reps // 4))
             bot_q     = rep_perf.tail(max(1, n_reps // 4))
             top_med   = float(top_q["median"].median())
             bot_med   = float(bot_q["median"].median())
-            spread    = top_med / max(abs(bot_med), 1)
+            spread    = top_med / bot_med if bot_med > 0 else float("inf")
             # Revenue concentration among reps (Pareto): share from the top 20%.
             sorted_sum = rep_perf["sum"].sort_values(ascending=False)
             top20_n    = max(1, int(round(n_reps * 0.2)))
@@ -421,7 +439,6 @@ def _insights_sales(df: pd.DataFrame, stats: Dict, corrs: List) -> Dict:
 
     # ── Outcome-level analysis: rep win rates, cycle by outcome ─
     run_sales_performance(df, insights, findings, risks, opps)
-    from app.engines.domains.pipeline import run_pipeline
     run_pipeline(df, insights, findings, risks, opps)
 
     # Only actions this data can support: these were a fixed list, so a
@@ -431,12 +448,9 @@ def _insights_sales(df: pd.DataFrame, stats: Dict, corrs: List) -> Dict:
     if target_col:
         actions.append("Review revenue against '{}' every week{}".format(
             target_col, " — per " + " and per ".join("'{}'".format(c) for c in per) if per else ""))
-    stage_col = next((c for c in df.columns
-                      if any(k in c.lower() for k in ("stage", "pipeline", "deal_status",
-                                                      "opportunity"))), None)
-    if stage_col:
+    if is_pipeline and pipeline.stage:
         actions.append("Identify the open deals in '{}' most at risk and agree an "
-                       "intervention for each".format(stage_col))
+                       "intervention for each".format(pipeline.stage))
     if any(getattr(i, "category", "") == "rep_performance" for i in insights):
         actions.append("Replicate the top performers' approach — find out what they do "
                        "differently before coaching others")

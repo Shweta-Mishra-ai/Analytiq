@@ -34,6 +34,7 @@ from typing import List
 import pandas as pd
 
 from app.engines.domains.base import is_id_column
+from app.services.columns import named, order_column
 from app.services.dtypes import is_text_dtype, text_columns
 from app.services.duplicates import MINOR_SHARE, repeated_rows
 from app.services.wording import agree, count
@@ -111,11 +112,14 @@ def _looks_like_phone(sample: pd.Series) -> bool:
     formatted = candidates.str.contains(r"[+\s()-]", regex=True, na=False)
     plausible = matches & digits.between(8, 15) & formatted
     return float(plausible.mean()) > 0.5
-_PII_NAME_HINTS = ("email", "e_mail", "mail", "phone", "mobile", "contact",
-                   "address", "postcode", "zip", "passport", "aadhaar",
-                   "aadhar", "ssn", "national_id", "nino", "pan_number",
-                   "dob", "date_of_birth", "first_name", "last_name",
-                   "full_name", "customer_name", "employee_name")
+_PII_NAMES = ("passport", "aadhaar", "aadhar", "ssn", "national id",
+              "nino", "pan number", "dob", "birth date", "birthday", "date of birth",
+              "first name", "last name", "surname", "full name", "customer name",
+              "employee name", "client name", "patient name")
+# Also what a service or an answer is called: "PhoneService: Yes / No" and
+# "contact: cellular" name nobody.
+_PII_IF_VARIED = ("email", "e mail", "mail", "phone", "mobile", "contact", "address", "postcode",
+                  "zip", "zipcode", "pincode")
 
 
 def find_personal_data(df: pd.DataFrame) -> List[str]:
@@ -130,9 +134,12 @@ def find_personal_data(df: pd.DataFrame) -> List[str]:
     """
     found: List[str] = []
     for col in df.columns:
-        name = re.sub(r"[^a-z0-9]+", "_", str(col).lower())
-        if any(h in name for h in _PII_NAME_HINTS):
+        if named(col, *_PII_NAMES) and df[col].notna().any():
             found.append(str(col))
+            continue
+        if named(col, *_PII_IF_VARIED):
+            if df[col].nunique() > min(10, df[col].notna().sum() / 2):
+                found.append(str(col))
             continue
         if not is_text_dtype(df[col]):
             continue
@@ -169,15 +176,16 @@ def _date_share(s: pd.Series) -> float:
     # "date stored as text" finding.
     if sample.str.fullmatch(r"\d+").mean() > 0.5:
         return 0.0
+    # Read as the upload reads them: a time of day or the name of a month is
+    # not a date, and was reported as one that blocks the analysis.
+    from app.engines.data_loader import _parse_dates
     try:
-        parsed = pd.to_datetime(sample, errors="coerce", format="mixed")
+        return float(_parse_dates(sample).notna().mean())
     except (ValueError, TypeError):
         return 0.0
-    return float(parsed.notna().mean())
 
 
 def _check_types(df: pd.DataFrame, issues: List[ReadinessIssue]) -> None:
-    from app.engines.transactions import order_column
     # An invoice number is text on purpose: "C489449" marks a cancellation,
     # and converting the column to numbers would erase that. It is an
     # identifier, not a measure stored as text.

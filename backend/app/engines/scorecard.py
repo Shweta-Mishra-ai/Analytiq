@@ -17,54 +17,17 @@ inference, so it is reported as such.
 from __future__ import annotations
 
 import logging
-import re
 from dataclasses import dataclass, field
 from typing import List, Optional
 
 import numpy as np
 import pandas as pd
 
+from app.services.columns import (
+    customer_column, discount_rate, event_date, money_column, named, order_column, pick,
+    profit_column)
+
 logger = logging.getLogger(__name__)
-
-_REVENUE = ("revenue", "sales", "turnover", "gmv", "amount", "income", "billing")
-_PROFIT = ("profit", "earnings", "ebit", "ebitda", "contribution")
-_QTY = ("quantity", "qty", "units", "volume")
-_DISCOUNT = ("discount",)
-_CUSTOMER = ("customer", "client", "account", "buyer", "member")
-_ORDER = ("order", "invoice", "transaction", "receipt", "booking")
-_NOT_MONEY = ("pct", "percent", "rate", "ratio", "share", "count", "qty", "quantity",
-              "units", "score", "rank", "id", "growth", "margin")
-
-
-def _words(name: str) -> List[str]:
-    spaced = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", str(name))
-    return [w for w in re.split(r"[^a-z0-9]+", spaced.lower()) if w]
-
-
-def _has(name: str, keys) -> bool:
-    ws = _words(name)
-    return any(w.startswith(k) or w == k for w in ws for k in keys)
-
-
-def _measure(df: pd.DataFrame, keys, exclude=()) -> Optional[str]:
-    from app.engines.domains.base import is_id_column
-    for c in df.columns:
-        if not pd.api.types.is_numeric_dtype(df[c]) or pd.api.types.is_bool_dtype(df[c]):
-            continue
-        if _has(c, keys) and not _has(c, exclude) and not is_id_column(c, df[c]):
-            if df[c].notna().sum() >= 10:
-                return c
-    return None
-
-
-def _key_column(df: pd.DataFrame, keys) -> Optional[str]:
-    """An identifier column (customer, order) used for counting."""
-    from app.services.dtypes import is_text_dtype
-    for c in df.columns:
-        if _has(c, keys) and (_has(c, ("id", "code", "no", "number", "key", "ref"))
-                              or is_text_dtype(df[c])):
-            return c
-    return None
 
 
 @dataclass
@@ -214,42 +177,13 @@ def _periods(dates: pd.Series, bounds=None):
 
 # ── scorecard ────────────────────────────────────────────────────────────
 
-_REVENUE_NAME_WORDS = {"revenue", "sales", "sale", "income", "turnover", "gmv", "billing",
-                       "billed", "receipts"}
-_SPEND_CONTEXT = {"budget", "vendor", "vendors", "supplier", "suppliers", "payee", "expense",
-                  "expenses", "expenditure", "spend", "spent", "cost", "costs", "ledger",
-                  "gl", "invoice"}
-_SALE_CONTEXT = {"customer", "customers", "client", "order", "orders", "product", "products",
-                 "sku", "quantity", "qty", "units", "price", "discount"}
-
-
-def _is_spending(df: pd.DataFrame, money_col: str) -> bool:
-    """Money going out rather than coming in: an 'amount' beside a budget,
-    vendor or expense account, with nothing that says sale. An expense file
-    was reported as "Revenue grew 9.2%"."""
-    from app.engines.data_loader import _name_words
-    if _name_words(money_col) & _REVENUE_NAME_WORDS:
-        return False
-    words = set()
-    for c in df.columns:
-        words |= _name_words(c)
-    return bool(words & _SPEND_CONTEXT) and not (words & _SALE_CONTEXT)
-
-
-def revenue_column(df: pd.DataFrame) -> Optional[str]:
-    """The column the scorecard reports as revenue (or deal value, or
-    spend), or None. The report's exhibits lead with it too, so the charts
-    show the measure the key messages are about."""
-    return _measure(df, _REVENUE, exclude=_NOT_MONEY + _PROFIT + ("cost", "price"))
-
-
 def build_scorecard(df: pd.DataFrame, bounds=None) -> Scorecard:
     """The scorecard of `df`. `bounds` (from period_bounds on the whole
     dataset) fixes the comparison periods for a filtered view."""
     sc = Scorecard()
-    rev = revenue_column(df)
+    rev, sc.revenue_label = money_column(df)
     if rev is None:
-        return sc
+        return Scorecard()
     sc.revenue_col = rev
     try:
         from app.engines.domains.pipeline import detect_columns
@@ -258,19 +192,16 @@ def build_scorecard(df: pd.DataFrame, bounds=None) -> Scorecard:
             sc.revenue_label = "Deal value"
     except Exception:
         logger.debug("pipeline check for the scorecard failed", exc_info=True)
-    if sc.revenue_label == "Revenue" and _is_spending(df, rev):
-        sc.revenue_label = "Spend"
     label = sc.revenue_label
-    profit = _measure(df, _PROFIT, exclude=("pct", "percent", "rate", "ratio", "margin"))
+    profit = profit_column(df) if label == "Revenue" else None
     sc.profit_col = profit
-    qty = _measure(df, _QTY, exclude=("price",))
-    disc = _measure(df, _DISCOUNT, exclude=("amount", "value", "price", "cost"))
-    customer = _key_column(df, _CUSTOMER)
-    from app.engines.transactions import cancellation_mask, order_column
-    order = order_column(df, exclude=(customer,)) or _key_column(df, _ORDER)
-    dates = df.select_dtypes(include="datetime")
-    if not dates.empty:
-        sc.date_col = dates.notna().sum().idxmax()
+    qty = pick(df, "quantity", "unit", "volume", kind="number",
+               but=("price", "cost", "per", "average", "rate", "percent", "stock"))
+    disc, rates = discount_rate(df)
+    customer = customer_column(df)
+    from app.engines.transactions import cancellation_mask
+    order = order_column(df, exclude=(customer,))
+    sc.date_col = event_date(df)
 
     data = df.copy()
     data[rev] = pd.to_numeric(data[rev], errors="coerce")
@@ -307,8 +238,8 @@ def build_scorecard(df: pd.DataFrame, bounds=None) -> Scorecard:
         if qty:
             out["Units"] = ("count", float(part[qty].sum()))
         if disc:
-            rate = _as_rate(part[disc])
-            if rate is not None and rate.notna().any():
+            rate = rates.loc[part.index]
+            if rate.notna().any():
                 # The plain average over orders, as AVERAGE() gives it. It was
                 # weighted by sales after the discount, which shrinks the
                 # weight of exactly the deeply discounted orders: 6.8% shown
@@ -352,7 +283,7 @@ def _says_more(column: str, label: str) -> bool:
     """Whether a column's name is not just the measure's own label: 'Sales'
     for revenue needs saying; 'Profit' for profit does not."""
     def key(x):
-        return re.sub(r"[^a-z]", "", x.lower())
+        return "".join(ch for ch in x.lower() if ch.isalpha())
     return key(column) != key(label)
 
 
@@ -382,19 +313,6 @@ def _definitions(sc, rev, profit, order, customer, qty, disc, cancels: bool,
     if periods and sc.date_col:
         out.append(("Periods", "Periods are taken from '{}'.".format(sc.date_col)))
     return out
-
-
-def _as_rate(s: pd.Series) -> Optional[pd.Series]:
-    """A discount column as a fraction (0.2 for 20%), or None if it is not
-    a rate (an amount in money would read as a 2,000% discount)."""
-    v = pd.to_numeric(s, errors="coerce")
-    if v.dropna().empty or v.min() < 0:
-        return None
-    if v.max() <= 1:
-        return v
-    if v.max() <= 100:
-        return v / 100
-    return None
 
 
 def _messages(sc, data, rev, profit, disc, customer, periods):
@@ -500,7 +418,7 @@ def _messages(sc, data, rev, profit, disc, customer, periods):
 
     # 2. Discounting and margin.
     if disc and profit:
-        msg = _discount_message(data, rev, profit, disc)
+        msg = _discount_message(data, rev, profit)
         if msg:
             sc.messages.append(msg)
 
@@ -539,13 +457,10 @@ def _messages(sc, data, rev, profit, disc, customer, periods):
 
 
 def _span_text(data) -> str:
-    dates = data.select_dtypes(include="datetime")
-    if dates.empty:
+    col = event_date(data, at_least=1)
+    if col is None:
         return ""
-    col = dates.notna().sum().idxmax()
-    lo, hi = dates[col].min(), dates[col].max()
-    if pd.isna(lo) or pd.isna(hi):
-        return ""
+    lo, hi = data[col].min(), data[col].max()
     from app.i18n import month_year
     return "{} to {}".format(month_year(lo), month_year(hi))
 
@@ -739,23 +654,22 @@ def _main_category(data) -> Optional[str]:
     best = None
     for c in text_columns(data):
         n = data[c].nunique()
-        words = _words(c)
-        named = any(w in ("region", "segment", "category", "channel", "market",
-                          "country", "division", "territory", "state") for w in words)
+        likely = named(c, "region", "segment", "category", "channel", "market", "country",
+                       "division", "territory", "state")
         # A named grouping may have many members (43 countries); the
         # largest rise and fall are still readable. An unnamed text column
         # with that many values is more likely a description.
-        if 2 <= n <= (60 if named else 12) and not is_id_column(c, data[c]):
-            score = 2 if named else 1
+        if 2 <= n <= (60 if likely else 12) and not is_id_column(c, data[c]):
+            score = 2 if likely else 1
             if best is None or score > best[0]:
                 best = (score, c)
     return best[1] if best else None
 
 
-def _discount_message(data, rev, profit, disc) -> Optional[Message]:
+def _discount_message(data, rev, profit) -> Optional[Message]:
     from scipy import stats as sc_stats
     from app.engines.chart_exporter import fmt
-    rate = _as_rate(data[disc])
+    rate = discount_rate(data)[1]
     if rate is None:
         return None
     sub = pd.DataFrame({"rate": rate, "rev": data[rev], "profit": data[profit]}).dropna()
@@ -806,8 +720,9 @@ def _discount_message(data, rev, profit, disc) -> Optional[Message]:
         # two from being read against each other. A margin that rounds to
         # zero prints as 0.0%, not -0.0%.
         detail=("Across all the records, they carry {:.0f}% of revenue ({} of {}). "
-                "Margin falls band by band: {}. "
-                "This is an association across orders; it does not show what volume the "
+                + ("Margin falls band by band: {}. " if g["margin"].is_monotonic_decreasing
+                   else "Margin by band: {}. ")
+                + "This is an association across orders; it does not show what volume the "
                 "discounts won.").format(
                     share, fmt(band_all), fmt(total_all),
                     " · ".join("{}: {:.1f}%".format(b, round(m * 100, 1) + 0.0)
@@ -842,13 +757,20 @@ def _segment_margin_message(data, rev, profit) -> Optional[Message]:
         if len(g) < 2:
             continue
         g["margin"] = g["profit"] / g["rev"]
-        rm = sub[profit] / sub[rev]
-        groups = [rm[sub[c] == k].values for k in g.index]
+        rm = (sub[profit] / sub[rev]).dropna()
+        groups = [v.values for k, v in rm.groupby(sub[c]) if k in g.index]
         try:
             p = float(sc_stats.kruskal(*groups).pvalue)
         except ValueError:
             continue
-        tested.append((c, g, p))
+        # The figure quoted is profit over revenue, which one large order can
+        # move; the rows' own margins are what the test above compares. Both
+        # have to differ.
+        part = sub[sub[c].isin(g.index) & sub[profit].notna()]
+        beyond = part[profit] - part[profit].sum() / part[rev].sum() * part[rev]
+        by = beyond.groupby(part[c])
+        z = float((by.sum() ** 2 / (by.count() * by.var())).sum())
+        tested.append((c, g, max(p, float(sc_stats.chi2.sf(z, len(g) - 1)))))
     if not tested:
         return None
     best = None

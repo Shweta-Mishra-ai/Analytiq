@@ -12,6 +12,8 @@ import numpy as np
 import pandas as pd
 from scipy import stats as scipy_stats
 
+from app.services.columns import words
+
 logger = logging.getLogger(__name__)
 
 
@@ -82,8 +84,8 @@ def _is_label_number(tokens: set, series) -> bool:
     if (series is None or not _pd.api.types.is_numeric_dtype(series)
             or _pd.api.types.is_bool_dtype(series)):
         return False
-    words = tokens - {"", "no", "num", "number"}
-    if len(words) != 1 or not words <= _LABEL_NAMES:
+    named_for = tokens - {"no", "num", "number"}
+    if len(named_for) != 1 or not named_for <= _LABEL_NAMES:
         return False
     s = series.dropna()
     return bool(len(s)) and bool((s == s.round()).all())
@@ -130,9 +132,7 @@ def is_id_column(col: str, series=None) -> bool:
     confirmed = role_of(col, series)
     if confirmed:
         return confirmed.get("role") == "identifier"
-    import re as _re
-    name = _re.sub(r'(?<=[a-z0-9])(?=[A-Z])', ' ', str(col)).lower()
-    tokens = set(_re.split(r'[^a-z0-9]+', name))
+    tokens = set(words(col))
     if (tokens & _STRONG_ID_TOKENS or _is_label_number(tokens, series)
             or (tokens & _WEAK_ID_TOKENS and _values_look_like_ids(tokens, series))):
         # "region_code" with four values is the main way to group the file.
@@ -142,7 +142,7 @@ def is_id_column(col: str, series=None) -> bool:
     # An order or invoice number named only for what it numbers ("Invoice",
     # "Order", "Receipt") is still an identifier when its values are text.
     # Not "Invoice Amount" or "Order Total": a measure word makes it one.
-    if (len(tokens - {""}) == 1 and tokens & {"invoice", "order", "receipt",
+    if (len(tokens) == 1 and tokens & {"invoice", "order", "receipt",
                                               "transaction", "booking"}
             and series is not None):
         from app.services.dtypes import is_text_dtype
@@ -169,7 +169,7 @@ def is_id_column(col: str, series=None) -> bool:
 _CALENDAR = {"year": (1900, 2100), "yr": (1900, 2100), "month": (1, 12), "quarter": (1, 4),
              "qtr": (1, 4), "week": (1, 53), "weekday": (0, 7), "dow": (0, 7), "day": (0, 31),
              "hour": (0, 23), "hr": (0, 23)}
-_CALENDAR_WITH = {"", "no", "num", "number", "of", "the", "in", "order", "sale", "sales",
+_CALENDAR_WITH = {"no", "num", "number", "of", "the", "in", "order", "sale", "sales", "sold",
                   "invoice", "transaction", "booking", "purchase", "fiscal", "calendar",
                   "report", "start", "end"} | set(_CALENDAR)
 
@@ -177,15 +177,12 @@ _CALENDAR_WITH = {"", "no", "num", "number", "of", "the", "in", "order", "sale",
 def is_calendar_number(col, series) -> bool:
     """A year, month, weekday or hour written as a number, few enough to
     compare by. "Average month 6.4" is not a figure; the busiest month is."""
-    import re as _re
-
     import pandas as _pd
     from app.services.column_roles import role_of
     if (not _pd.api.types.is_numeric_dtype(series) or _pd.api.types.is_bool_dtype(series)
             or role_of(col, series)):
         return False
-    name = _re.sub(r'(?<=[a-z0-9])(?=[A-Z])', ' ', str(col)).lower()
-    tokens = set(_re.split(r'[^a-z0-9]+', name))
+    tokens = set(words(col))
     parts = tokens & set(_CALENDAR)
     if not parts or not tokens <= _CALENDAR_WITH:
         return False
@@ -379,6 +376,24 @@ def infer_scale_bounds(obs_min: float, obs_max: float):
     else:
         lo, hi = 0.0, obs_max
     return min(lo, obs_min), max(hi, obs_max)
+
+
+def scale_bounds(s: pd.Series):
+    """The (lowest, highest) score of the scale these answers were given on.
+
+    Many staff surveys score 1 to 4. When a tenth or more of the answers sit
+    on 4 and none of a hundred or more goes above it, the scale ends there:
+    read as 1 to 5, a perfectly ordinary file was told that satisfaction is
+    critical."""
+    v = pd.to_numeric(s, errors="coerce").dropna().astype(float)
+    if v.empty:
+        return 0.0, 1.0
+    top = float(v.max())
+    lo, hi = infer_scale_bounds(float(v.min()), top)
+    if (len(v) >= 100 and top in (3.0, 4.0, 6.0) and (v % 1 == 0).all()
+            and (v == top).mean() >= 0.10):
+        hi = top
+    return lo, hi
 
 
 def col_stats(s: pd.Series) -> Dict:

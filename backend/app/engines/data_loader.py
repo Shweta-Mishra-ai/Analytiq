@@ -420,9 +420,8 @@ def _name_words(col) -> set:
     Keyword checks used to be substring tests, so "id" matched paid_date,
     valid_until and holiday, and those columns were never converted at all.
     """
-    import re
-    spaced = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", str(col))
-    return {w for w in re.split(r"[^a-z0-9]+", spaced.lower()) if w}
+    from app.services.columns import words
+    return set(words(col))
 
 
 _SKIP_WORDS = {"id", "ids", "uuid", "guid", "name", "code", "sku", "url", "link",
@@ -594,14 +593,34 @@ def _parse_dates(s: pd.Series) -> pd.Series:
     return _parse_uniform(s)
 
 
+# "Jan-23" and "Mar'24": a month and a year, as Excel writes them.
+_MONTH_YEAR = re.compile(
+    r"^\s*(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?[\s\-/'’]*(\d{2})\s*$", re.I)
+_TIME_ONLY = r"\s*\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?\s*(?:[ap]\.?m\.?)?\s*"
+
+
 def _parse_uniform(s: pd.Series) -> pd.Series:
     """Dates written one way throughout: day-first or month-first, whichever
-    reads more of them (see _parse_dates)."""
+    reads more of them (see _parse_dates).
+
+    A value without a year is no date. pandas fills in what is missing: "Jan"
+    became January of the year 1, "Jan-23" the 23rd of January of the year 1,
+    and a time of day, "13:08", today's date."""
     import warnings
+    text = s.astype("string")
+    s = s.mask(text.str.fullmatch(_TIME_ONLY, case=False).fillna(False).astype(bool))
+    short = text.str.extract(_MONTH_YEAR)
+    if len(short) and short[0].notna().sum() >= 0.95 * max(int(s.notna().sum()), 1) \
+            and short[1].nunique() < 20:                 # not the days of a month
+        return pd.to_datetime(short[0].str[:3].str.title() + short[1], format="%b%y",
+                              errors="coerce")
     with warnings.catch_warnings():
         # Trying both orders on purpose: pandas warns that ISO dates ignore
         # dayfirst, and that it fell back to per-value parsing.
         warnings.simplefilter("ignore", UserWarning)
         month_first = pd.to_datetime(s, errors="coerce")
         day_first = pd.to_datetime(s, errors="coerce", dayfirst=True)
-    return day_first if day_first.notna().sum() > month_first.notna().sum() else month_first
+    found = day_first if day_first.notna().sum() > month_first.notna().sum() else month_first
+    if pd.api.types.is_datetime64_any_dtype(found):
+        found = found.where(found.dt.year >= 1000)
+    return found

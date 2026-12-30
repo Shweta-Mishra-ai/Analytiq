@@ -44,6 +44,10 @@ _PROTECTED: contextvars.ContextVar[frozenset] = contextvars.ContextVar(
 # reports print them in ("tenure_years", "Tenure years", "tenure years").
 _COLUMNS: contextvars.ContextVar[Dict[str, str]] = contextvars.ContextVar(
     "report_columns", default={})
+# The data's own words that end in a full stop ("ABC Pvt. Ltd.", "Deposit
+# Amt."): no sentence ends there.
+_STOPS: contextvars.ContextVar[Optional[re.Pattern]] = contextvars.ContextVar(
+    "report_stops", default=None)
 # What `tr` produced for the report being built: text printed through two
 # layers (a builder's own `tr`, then the paragraph hook) is translated once.
 _DONE: contextvars.ContextVar[Optional[set]] = contextvars.ContextVar("report_done",
@@ -73,17 +77,52 @@ def use_language(lang: Optional[str], protected: Iterable[str] = (),
     also one of the data's `values` is left alone, so a value is never
     translated by accident."""
     lang = lang if lang in LANGUAGES else DEFAULT
+    protected = [p for p in protected if isinstance(p, str) and p]
+    t0 = _STOPS.set(_words_with_a_stop(protected))
     t1 = _LANG.set(lang)
-    t2 = _PROTECTED.set(frozenset(_norm(p) for p in protected if isinstance(p, str) and p))
+    t2 = _PROTECTED.set(frozenset(_norm(without_stops(p)) for p in protected))
     t3 = _DONE.set(set())
     t4 = _COLUMNS.set(_column_map(lang, columns, values))
     try:
         yield
     finally:
+        _STOPS.reset(t0)
         _LANG.reset(t1)
         _PROTECTED.reset(t2)
         _DONE.reset(t3)
         _COLUMNS.reset(t4)
+
+
+_LOOKS_LIKE_A_STOP = "\u2024"            # stands for the full stop while text is taken apart
+
+
+def _words_with_a_stop(names: Iterable[str]) -> Optional[re.Pattern]:
+    """The abbreviations among the data's names and values. Only short
+    words with a capital or in a short name: in a column of comments
+    "Good product." ends a sentence like any other."""
+    found = set()
+    for name in names:
+        if "." in name and len(name) <= 80:
+            for w in name.split():
+                w = w.lstrip("'\"([")
+                if w[-1:] == "." and 2 <= len(w) <= 7 and w[0].isalpha() and (
+                        w[0].isupper() or len(name) <= 25):
+                    found.add(re.escape(w[:-1]))
+    if not found:
+        return None
+    return re.compile(r"(?<!\w)(" + "|".join(sorted(found, key=len, reverse=True)[:2000])
+                      + r")\.(?=\s+\S)")
+
+
+def without_stops(text: str) -> str:
+    """The text with the full stops of the data's abbreviations taken out of
+    the way, to be split into sentences; `with_stops` puts them back."""
+    rx = _STOPS.get()
+    return rx.sub(lambda m: m.group(1) + _LOOKS_LIKE_A_STOP, text) if rx and "." in text else text
+
+
+def with_stops(text: str) -> str:
+    return text.replace(_LOOKS_LIKE_A_STOP, ".")
 
 
 def data_context(df, *extra: str) -> dict:
@@ -106,7 +145,7 @@ def _column_map(lang: str, columns: Iterable[str], values: Iterable[str]) -> Dic
     cat = catalog(lang)
     if not cat.column_words and not cat.column_names:
         return {}
-    values = {_norm(v) for v in values}
+    values = {_norm(without_stops(v)) for v in values}
     out: Dict[str, str] = {}
     for name in columns:
         name = str(name)
@@ -126,7 +165,7 @@ def _column_map(lang: str, columns: Iterable[str], values: Iterable[str]) -> Dic
         label = name.replace("_", " ").strip()
         for variant in {name, label, label.lower(), label[:1].upper() + label[1:],
                         whole, whole[:1].upper() + whole[1:]}:
-            v = _norm(variant)
+            v = _norm(without_stops(variant))
             if v and v not in values:
                 out[v] = target
     return out
@@ -135,7 +174,7 @@ def _column_map(lang: str, columns: Iterable[str], values: Iterable[str]) -> Dic
 def column_name(name: str) -> str:
     """A column name as the report prints it: translated when the column
     dictionary knows every word of it, otherwise unchanged."""
-    return _COLUMNS.get().get(_norm(str(name)), str(name))
+    return _COLUMNS.get().get(_norm(without_stops(str(name))), str(name))
 
 
 def protected_from(df, *extra: str, max_values: int = 200_000) -> List[str]:
@@ -280,7 +319,8 @@ def tr(text, **values) -> str:
     done = _DONE.get()
     if not values and done is not None and _norm(text) in done:
         return text
-    out = _tr(text, values, cat)
+    out = with_stops(_tr(text, {k: without_stops(str(v)) for k, v in values.items()}, cat)
+                     if values else _tr(without_stops(text), values, cat))
     if out != text:
         _check_value(out, text)
     if done is not None and len(done) < 20000:
@@ -547,7 +587,7 @@ def month_year(d) -> str:
 
 
 def _miss(text: str):
-    n = _norm(text)
+    n = _norm(with_stops(text))
     if n in _MISSES or len(_MISSES) < _MISS_CAP:
         _MISSES[n] = _MISSES.get(n, 0) + 1
 

@@ -163,70 +163,21 @@ def detect_rfm_columns(df: pd.DataFrame) -> Optional[RFMColumns]:
     Returns None if a customer_id or date column cannot be found —
     RFM analysis is not possible without both.
     """
-    import re as _re
+    from app.engines.domains.customer_analytics import find_date_col
+    from app.engines.transactions import quantity_column, unit_price_column
+    from app.services.columns import customer_column, money_column, order_column
 
-    def _norm(name) -> str:
-        # "Customer ID", "customer-id" and "customer_id" are one name; raw
-        # lowercase matching found only the last.
-        return _re.sub(r"[^a-z0-9]", "", str(name).lower())
-
-    def _find(keywords: List[str], must_be_dtype=None) -> Optional[str]:
-        for c in df.columns:
-            cl = _norm(c)
-            if any(_norm(k) in cl for k in keywords):
-                if must_be_dtype == "datetime" and not pd.api.types.is_datetime64_any_dtype(df[c]):
-                    # Try to parse it — failure here is expected and common
-                    # (column matched a date keyword but isn't actually a
-                    # parseable date, e.g. a "date_created_by" text column)
-                    try:
-                        pd.to_datetime(df[c], errors="raise")
-                    except Exception:
-                        logger.debug("Column '%s' matched date keyword but failed to parse as datetime", c)
-                        continue
-                return c
-        return None
-
-    customer_id = _find(["customerid", "customer_id", "custid", "cust_id",
-                         "clientid", "client_id", "userid", "user_id"])
-    if customer_id is None:
-        # A column simply named for the customer ("Customer", "Client") whose
-        # values repeat across rows: the buyer, not a one-row identifier.
-        for c in df.columns:
-            words = set(_re.split(r"[^a-z0-9]+", str(c).lower()))
-            if (words & {"customer", "client", "user", "member", "buyer", "account"}
-                    and 1 < df[c].nunique() < len(df) * 0.9):
-                customer_id = c
-                break
-    if customer_id is None:
-        # Fall back to any low-cardinality ID-like categorical column
-        for c in df.columns:
-            words = set(_re.split(r"[^a-z0-9]+", _re.sub(
-                r"(?<=[a-z0-9])(?=[A-Z])", " ", str(c)).lower()))
-            if "id" in words and df[c].nunique() < len(df) * 0.9 and df[c].nunique() > 1:
-                customer_id = c
-                break
-    if customer_id is None:
-        return None
-
-    date_col = _find(["orderdate", "order_date", "transactiondate", "transaction_date",
-                      "purchasedate", "purchase_date", "date", "invoicedate", "invoice_date"],
-                     must_be_dtype="datetime")
+    # Only a column that says which customer. Any column with "id" in its
+    # name used to do, and products were scored as if they were customers.
+    customer_id = customer_column(df)
+    date_col = find_date_col(df) if customer_id is not None else None
     if date_col is None:
         return None
-
-    monetary_col = _find(["totalprice", "total_price", "amount", "revenue", "sales",
-                          "totalamount", "total_amount", "value", "spend"])
-    quantity_col = _find(["quantity", "qty", "units"])
-    price_col = None
-    if monetary_col is None:
-        # 'Price' alone (per-unit) wasn't in the monetary keyword list above
-        # on purpose — summing raw per-unit prices across multiple line
-        # items isn't real spend if quantities vary. Only used as a
-        # monetary source in combination with quantity_col (price*qty),
-        # never on its own.
-        price_col = _find(["unitprice", "unit_price", "price"])
-
-    from app.engines.transactions import order_column
+    monetary_col = money_column(df)[0]
+    quantity_col = quantity_column(df)
+    # A unit price is what one item cost, not what was spent: it is used
+    # only with the quantity (price × quantity), never on its own.
+    price_col = unit_price_column(df) if monetary_col is None else None
     return RFMColumns(customer_id=customer_id, date_col=date_col,
                       monetary_col=monetary_col, quantity_col=quantity_col,
                       price_col=price_col,

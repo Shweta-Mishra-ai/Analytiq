@@ -362,7 +362,7 @@ def industry_benchmarks(ds_id: str, owner: str = Depends(current_owner)):
     domain, _confidence = detect_domain(df)
     out = []
     for col in df.columns:
-        bm = lookup_benchmark(domain, col)
+        bm = lookup_benchmark(domain, col, series=df[col])
         if bm is not None:
             out.append({"column": col, "benchmark": to_jsonable(bm),
                         "context": format_benchmark_context(bm)})

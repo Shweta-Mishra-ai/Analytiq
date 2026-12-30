@@ -124,7 +124,6 @@ class TimeSeriesResult:
     adf_p:           Optional[float] = None
     is_stationary:   Optional[bool]  = None
     trend:           Optional[str]   = None   # "upward", "downward", "flat"
-    trend_slope:     Optional[float] = None
     seasonality:     Optional[str]   = None
     interpretation:  str = ""
 
@@ -608,8 +607,9 @@ def analyze_vif(df: pd.DataFrame) -> List[MulticollinearityResult]:
 def analyze_time_series(
     df: pd.DataFrame, date_col: str, value_col: str,
 ) -> TimeSeriesResult:
-    """ADF stationarity test + trend detection."""
-    from statsmodels.tsa.stattools import adfuller
+    """Whether the measure moves over time, by the test the report uses, and
+    the ADF stationarity test of its monthly averages."""
+    from app.services.stat_guards import MIN_PERIODS, fit_trend
 
     result = TimeSeriesResult(column=value_col, date_col=date_col)
 
@@ -618,45 +618,39 @@ def analyze_time_series(
                 .resample(MONTH_END).mean()
                 .dropna())
 
-        if len(ts) < 10:
-            result.interpretation = ("Only {} months of data — at least 10 are needed to "
-                                     "see a trend.".format(len(ts)))
+        if len(ts) >= MIN_PERIODS and ts.nunique() > 1:
+            from statsmodels.tsa.stattools import adfuller
+            adf_out        = adfuller(ts.values, autolag="AIC")
+            result.adf_stat = round(float(adf_out[0]), 4)
+            result.adf_p    = round(float(adf_out[1]), 6)
+            result.is_stationary = result.adf_p < 0.05
+
+        t = fit_trend(df[date_col], df[value_col])
+        if t is None:
+            result.interpretation = ("The dates cover too few days, or too few records, to "
+                                     "see a trend.")
             return result
-
-        # ADF test
-        adf_out        = adfuller(ts.values, autolag="AIC")
-        result.adf_stat = round(float(adf_out[0]), 4)
-        result.adf_p    = round(float(adf_out[1]), 6)
-        result.is_stationary = result.adf_p < 0.05
-
-        # Trend — linear regression on time index
-        x = np.arange(len(ts))
-        slope, intercept, r_val, p_val, _ = scipy_stats.linregress(x, ts.values)
-        result.trend_slope = round(float(slope), 6)
-        if abs(r_val) < 0.2 or p_val > 0.05:
-            result.trend = "No significant trend"
-        elif slope > 0:
-            result.trend = "Upward trend"
-        else:
-            result.trend = "Downward trend"
+        result.trend = ("No significant trend" if not t.moved else
+                        "Upward trend" if t.last > t.first else "Downward trend")
 
         # One plain statement. "Downward trend | Stationary — mean and
         # variance are stable over time" contradicted itself: the
         # stationarity test is about the wiggles around a trend.
-        months = len(ts)
-        if result.trend == "No significant trend":
-            result.interpretation = ("Over {} months the monthly average moves up and "
-                                     "down with no lasting trend.".format(months))
+        every = {"month": "monthly", "week": "weekly", "day": "daily"}[t.unit]
+        if not t.moved:
+            result.interpretation = ("Over {} {}s the {} average moves up and down with no "
+                                     "lasting trend.".format(t.periods, t.unit, every))
         else:
-            from app.engines.chart_exporter import fmt
-            fitted = intercept + slope * np.array([0, months - 1])
+            from app.engines.chart_exporter import fmt_pair
+            first, last = fmt_pair(t.first, t.last)
             result.interpretation = (
-                "Over {} months the monthly average trends {}, from about {} to {} on the "
-                "fitted line.".format(months, "up" if slope > 0 else "down",
-                                      fmt(float(fitted[0])), fmt(float(fitted[1]))))
+                "Over {} {u}s the {} average trends {}: {} in the first {} {u}s, {} in the last "
+                "{} {u}s.".format(t.periods, every, "up" if t.last > t.first else "down",
+                                  first, t.ends, last, t.ends, u=t.unit))
 
-    except Exception as e:
-        result.interpretation = "Time series analysis failed: {}".format(str(e))
+    except Exception:
+        logger.warning("trend of '%s' could not be worked out", value_col, exc_info=True)
+        result.interpretation = "The trend of this measure could not be worked out."
 
     return result
 
@@ -804,14 +798,11 @@ def run_eda(df: pd.DataFrame) -> EDAReport:
 
     # 5. Time series
     if dt_cols and num_cols:
-        for dt_col in dt_cols[:1]:
-            for num_col in num_cols[:2]:
-                try:
-                    res = analyze_time_series(df, dt_col, num_col)
-                    report.time_series.append(res)
-                except Exception:
-                    logger.warning("run_eda: suppressed exception", exc_info=True)
-                    continue
+        # The date things happened on: a trend over dates of birth is none.
+        from app.services.columns import event_date
+        when = event_date(df)
+        for num_col in num_cols[:2] if when else []:
+            report.time_series.append(analyze_time_series(df, when, num_col))
 
     # 6. Key findings
     report.key_findings = _generate_key_findings(report)

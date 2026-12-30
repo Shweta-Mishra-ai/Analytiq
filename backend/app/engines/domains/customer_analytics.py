@@ -23,59 +23,41 @@ import numpy as np
 import pandas as pd
 
 from app.engines.domains.base import build_insight
+from app.services.columns import (all_words, customer_column, event_date, money_column, named,
+                                  order_column)
 from app.services.dtypes import is_text_dtype
 from app.services.wording import count
 
 logger = logging.getLogger(__name__)
 
-from app.services.stat_guards import p_eq  # noqa: E402
+from app.services.stat_guards import HEADLINE_P, p_eq  # noqa: E402
 
 # Below this a "rate" is an anecdote about a handful of people.
 MIN_COHORT_CUSTOMERS = 25
 MIN_CUSTOMERS = 50
 
-_CUSTOMER_KW = ("customer_id", "customerid", "customer_key", "customer",
-                "buyer_id", "user_id", "client_id", "account_id", "member_id")
-_DATE_KW = ("order_date", "date", "created", "purchase", "timestamp",
-            "invoice_date", "transaction_date")
-_VALUE_KW = ("revenue", "amount", "sales", "total", "price", "value",
-             "spend", "net_sales")
-
-
-def _norm(col: str) -> str:
-    return str(col).lower().replace(" ", "_").replace("-", "_")
-
 
 def find_customer_col(df: pd.DataFrame) -> Optional[str]:
     """The column identifying who bought, if there is one.
 
-    Matching is by name only. One row per value is not disqualifying — an
-    already-aggregated customer table looks exactly like that, and
-    concentration analysis is perfectly valid on it. What that grain does
-    invalidate is retention, which is guarded at its own call site.
+    One row per value is not disqualifying — an already-aggregated customer
+    table looks exactly like that, and concentration analysis is perfectly
+    valid on it. What that grain does invalidate is retention, which is
+    guarded at its own call site.
     """
-    for c in df.columns:
-        if not any(k in _norm(c) for k in _CUSTOMER_KW):
-            continue
-        if len(df[c].dropna()) < MIN_CUSTOMERS:
-            continue
-        return c
-    return None
+    return customer_column(df, at_least=MIN_CUSTOMERS)
 
 
 def find_date_col(df: pd.DataFrame) -> Optional[str]:
+    """The date of the purchases, also where it is still text."""
+    found = event_date(df, at_least=1)
+    if found is not None:
+        return found
+    from app.engines.data_loader import _parse_dates
     for c in df.columns:
-        if not any(k in _norm(c) for k in _DATE_KW):
-            continue
-        if pd.api.types.is_datetime64_any_dtype(df[c]):
+        if (is_text_dtype(df[c]) and named(c, "date", "created", "timestamp", "datetime")
+                and _parse_dates(df[c]).notna().mean() > 0.9):
             return c
-        if is_text_dtype(df[c]):
-            try:
-                parsed = pd.to_datetime(df[c], errors="coerce", format="mixed")
-            except (ValueError, TypeError):
-                continue
-            if parsed.notna().mean() > 0.9:
-                return c
     return None
 
 
@@ -84,18 +66,7 @@ def find_value_col(df: pd.DataFrame) -> Optional[str]:
     customer it gave "revenue" of 3.0M on a book that sold 19.3M. With a
     quantity and a unit price and no amount, the upload adds a Revenue
     column (engines/transactions.py), which this finds."""
-    from app.engines.transactions import revenue_column
-    found = revenue_column(df)
-    if found is not None:
-        return found
-    for c in df.columns:
-        if "price" in _norm(c):
-            continue
-        if (any(k in _norm(c) for k in _VALUE_KW)
-                and pd.api.types.is_numeric_dtype(df[c])
-                and not any(x in _norm(c) for x in ("_id", "count", "qty", "quantity"))):
-            return c
-    return None
+    return money_column(df)[0]
 
 
 def _as_datetime(s: pd.Series) -> pd.Series:
@@ -291,9 +262,9 @@ def cohort_retention(df: pd.DataFrame, insights: List, findings: List,
         # at 10% (3 of 30 customers) were reported as a HIGH-severity
         # decline. The trend must now also hold across every cohort,
         # weighted by its size (Cochran-Armitage), or across the paired
-        # year-ago cohorts, at p < 0.05.
+        # year-ago cohorts, beyond chance.
         if (abs(drift) >= 5 and len(rates) >= 3 and trend_p is not None
-                and trend_p < 0.05):
+                and trend_p < HEADLINE_P):
             direction = "declined" if drift < 0 else "improved"
             sev = ("high" if drift <= -10 else "warning" if drift < 0 else "positive")
             detail = "; ".join(
@@ -373,7 +344,7 @@ def rfm_segments(df: pd.DataFrame, insights: List, findings: List,
     if not (cust and date and value):
         return
     try:
-        from app.engines.transactions import cancellation_mask, order_column
+        from app.engines.transactions import cancellation_mask
         order = order_column(df, exclude=(cust,))
         cols = [cust, date, value] + ([order] if order else [])
         work = df[cols].copy()
@@ -571,18 +542,36 @@ def run_customer_analytics(df: pd.DataFrame, insights: List, findings: List,
 #  CUSTOMER CHURN
 # ══════════════════════════════════════════════════════════
 
-_CHURN_WORDS = {"churn", "churned", "exited", "cancelled", "canceled", "lapsed",
-                "attrited", "left", "lost", "unsubscribed"}
+_CHURN_WORDS = ("churn", "churned", "churner", "exited", "attrited", "unsubscribed")
+# Said of a flight, an order or a deal as well as of a customer.
+_ALSO_CHURN = ("cancelled", "canceled", "lapsed", "left", "lost", "attrition")
+_SUBSCRIBERS = {"subscription", "subscriber", "plan", "contract", "tenure", "membership",
+                "renewal", "churn"}
+_EVENTS = {"booking", "reservation", "flight", "order", "trip", "ride", "appointment", "arrival",
+           "departure", "delivery"}
 _YES = {"yes", "1", "1.0", "true", "y", "churned", "exited", "left", "cancelled",
-        "canceled", "lost"}
+        "canceled", "lost", "attrited", "attrited customer"}
+
+
+def _about_customers(df: pd.DataFrame) -> bool:
+    """Whether each row is a customer, not an order, a flight or a booking:
+    a hotel's cancelled bookings were reported as customers who left."""
+    said = all_words(df)
+    if order_column(df) is not None or said & _EVENTS:
+        return False
+    who = customer_column(df, at_least=10)
+    if who is not None:
+        return df[who].nunique() >= 0.9 * df[who].notna().sum()
+    return bool(said & _SUBSCRIBERS)
 
 
 def find_churn_col(df: pd.DataFrame) -> Optional[str]:
     """A yes/no column saying whether a customer left: 'Churn', 'churned',
-    'Exited', 'is_cancelled'. Only two values, and one of them reads as yes."""
-    from app.engines.data_loader import _name_words
+    'Exited', 'is_cancelled'. Only two values, and one of them reads as yes.
+    A cancelled flight or order is not a customer who left."""
     for col in df.columns:
-        if not (_name_words(col) & _CHURN_WORDS):
+        if not (named(col, *_CHURN_WORDS)
+                or named(col, *_ALSO_CHURN) and _about_customers(df)):
             continue
         vals = df[col].dropna().astype(str).str.strip().str.lower()
         if vals.nunique() == 2 and vals.isin(_YES).any() and not vals.isin(_YES).all():
@@ -632,7 +621,7 @@ def customer_churn(df: pd.DataFrame, insights: List, findings: List,
                     "tested).").format(lead["direction"], lead["factor"], lead["left_mean"],
                                        lead["stay_mean"], qtxt)
         findings.insert(1, line)
-        evidence = "; ".join(
+        evidence = " · ".join(
             ("'{}': {}".format(d["factor"], d["detail"])) for d in a.top_drivers[:4])
         value_col = find_value_col(df)
         impact = "{:,} customers left in this data.".format(a.n_left)

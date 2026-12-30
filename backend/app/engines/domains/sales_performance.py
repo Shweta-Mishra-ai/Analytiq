@@ -31,6 +31,7 @@ import pandas as pd
 from scipy import stats as scipy_stats
 
 from app.engines.domains.base import build_insight, is_id_column
+from app.services.columns import named, pick
 from app.services.dtypes import is_text_dtype
 from app.services.stat_guards import bh_adjust
 
@@ -48,14 +49,9 @@ _WON_TOKENS = {"won", "win", "closed won", "closed-won", "closedwon",
                "success", "successful", "converted", "yes", "true", "1"}
 _LOST_TOKENS = {"lost", "loss", "closed lost", "closed-lost", "closedlost",
                 "failed", "fail", "not converted", "no", "false", "0"}
-_OUTCOME_KW = ("outcome", "status", "stage", "result", "won", "win",
-               "deal_status", "opportunity_status", "converted", "closed")
-_REP_KW = ("rep", "salesperson", "sales_person", "agent", "owner", "seller",
-           "account_manager", "account manager", "employee", "consultant")
-
-
-def _norm(col: str) -> str:
-    return str(col).lower().replace(" ", "_").replace("-", "_")
+_OUTCOMES = ("outcome", "status", "stage", "result", "won", "win", "converted", "closed")
+_REPS = ("sales rep", "rep", "salesperson", "sales person", "sales agent", "agent", "seller",
+         "account manager", "account executive", "owner", "consultant", "employee")
 
 
 def find_outcome_col(df: pd.DataFrame) -> Optional[Tuple[str, pd.Series]]:
@@ -66,7 +62,7 @@ def find_outcome_col(df: pd.DataFrame) -> Optional[Tuple[str, pd.Series]]:
     is really a snapshot of timing.
     """
     for c in df.columns:
-        if not any(k in _norm(c) for k in _OUTCOME_KW):
+        if not named(c, *_OUTCOMES):
             continue
         s = df[c]
         if pd.api.types.is_bool_dtype(s):
@@ -90,16 +86,9 @@ def find_outcome_col(df: pd.DataFrame) -> Optional[Tuple[str, pd.Series]]:
 
 
 def find_rep_col(df: pd.DataFrame) -> Optional[str]:
-    for c in df.columns:
-        if not any(k in _norm(c) for k in _REP_KW):
-            continue
-        if is_id_column(c, df[c]):
-            continue
-        if not (is_text_dtype(df[c]) or isinstance(df[c].dtype, pd.CategoricalDtype)):
-            continue
-        if MIN_REPS <= df[c].nunique() <= 200:
-            return c
-    return None
+    """Who made the sale. The team or the experience of a rep is not."""
+    return pick(df, *_REPS, kind="text", but=("team", "type", "level", "region", "status"),
+                where=lambda c: not is_id_column(c, df[c]) and MIN_REPS <= df[c].nunique() <= 200)
 
 
 # ══════════════════════════════════════════════════════════
@@ -312,15 +301,8 @@ def cycle_by_outcome(df: pd.DataFrame, insights: List, findings: List,
 
 def _derive_cycle_days(df: pd.DataFrame) -> Optional[pd.Series]:
     """Days between an opening and a closing date column, if both exist."""
-    start_kw = ("created", "opened", "open_date", "start_date", "opportunity_date")
-    end_kw = ("closed", "close_date", "won_date", "end_date")
-    date_cols = [c for c in df.columns
-                 if pd.api.types.is_datetime64_any_dtype(df[c])]
-    if len(date_cols) < 2:
-        return None
-    start = next((c for c in date_cols if any(k in _norm(c) for k in start_kw)), None)
-    end = next((c for c in date_cols
-                if any(k in _norm(c) for k in end_kw) and c != start), None)
+    from app.engines.domains.pipeline import deal_dates
+    start, end = deal_dates(df)
     if not start or not end:
         return None
     days = (df[end] - df[start]).dt.days

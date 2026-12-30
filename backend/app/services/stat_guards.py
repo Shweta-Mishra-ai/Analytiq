@@ -12,6 +12,7 @@ that doesn't survive basic scrutiny:
 from __future__ import annotations
 import logging
 
+from dataclasses import dataclass
 from typing import List, Optional, Tuple
 
 import numpy as np
@@ -169,6 +170,87 @@ def gap_pct(a: float, b: float) -> Optional[float]:
     if a == b:
         return 0.0
     return abs(a - b) / abs(b) * 100 if a * b > 0 else None
+
+
+@dataclass
+class Trend:
+    """How a measure's average moves over the periods of a file."""
+    unit: str                # "month", "week" or "day"
+    periods: int             # how many of them hold records
+    ends: int                # how many of them "first" and "last" cover
+    first: float             # the average record in the first and last ones
+    last: float
+    pct: Optional[float]     # None where a percentage would mean nothing
+    p: float
+    r2: float
+    moved: bool              # more than chance, and far enough to matter
+
+
+# One comparison that becomes a card of its own. At the usual 0.05, one file of
+# random numbers in twenty was given a critical finding ("Of the least satisfied
+# employees 19% left, against 14% of the rest"), and each file is asked several
+# such questions.
+HEADLINE_P = 0.01
+
+MIN_PERIODS = 10          # fewer points than this do not show a direction
+TREND_P = HEADLINE_P
+MIN_MOVE_PCT = 10         # a smaller change is "steady", however certain
+MIN_MOVE_SD = 0.5         # the same floor where a percentage means nothing
+
+
+def fit_trend(dates, values) -> Optional[Trend]:
+    """Is the average of `values` moving over time? None when the dates cover
+    too few periods to tell.
+
+    The line goes through the averages of the months (of the weeks or days in
+    a shorter file), not through the single records. Those vary so much that a
+    line through them explains next to nothing: amounts that rose by 70% were
+    reported as "no trend beyond ordinary variation (R²=0.07, p<0.001)". It
+    also keeps thousands of records of the same few months from making a small
+    wobble between months look certain.
+
+    The line only decides whether there is a direction. How far it went is
+    told by the first and the last quarter of the periods: a line through a
+    sudden jump of 70% ends 120% above where it began."""
+    import pandas as pd
+    from scipy import stats as scipy_stats
+    v = pd.to_numeric(pd.Series(values), errors="coerce").astype("float64")
+    d = pd.Series(dates)
+    known = v.notna() & np.isfinite(v) & d.notna()
+    v, d = v[known], d[known]
+    if len(v) < MIN_N:
+        return None
+    if getattr(d.dt, "tz", None) is not None:
+        d = d.dt.tz_localize(None)
+    for unit, freq in (("month", "M"), ("week", "W"), ("day", "D")):
+        g = v.groupby(d.dt.to_period(freq)).agg(["mean", "size", "sum"])
+        if len(g) >= MIN_PERIODS:
+            break
+    else:
+        return None
+    x = np.asarray([p.ordinal for p in g.index], dtype=float)
+    y = g["mean"].to_numpy()
+    # A month cut off after two days counts for as little as it holds.
+    w = np.minimum(g["size"].to_numpy(dtype=float), float(g["size"].median()))
+    mx, my = np.average(x, weights=w), np.average(y, weights=w)
+    sxx = float((w * (x - mx) ** 2).sum())
+    syy = float((w * (y - my) ** 2).sum())
+    slope = float((w * (x - mx) * (y - my)).sum()) / sxx
+    left = max(syy - slope ** 2 * sxx, 0.0)
+    if syy <= 1e-12 * max(my * my, 1e-12) * float(w.sum()):
+        p, r2 = 1.0, 0.0                     # the same average in every period
+    else:
+        r2 = 1 - left / syy
+        se = (left / (len(g) - 2) / sxx) ** 0.5
+        p = 0.0 if se == 0 else float(2 * scipy_stats.t.sf(abs(slope) / se, len(g) - 2))
+    ends = max(3, len(g) // 4)
+    first = float(g["sum"].iloc[:ends].sum() / g["size"].iloc[:ends].sum())
+    last = float(g["sum"].iloc[-ends:].sum() / g["size"].iloc[-ends:].sum())
+    pct = (last - first) / first * 100 if first > 0 and (v >= 0).all() else None
+    far = abs(pct) >= MIN_MOVE_PCT if pct is not None \
+        else abs(last - first) >= MIN_MOVE_SD * float(v.std())
+    return Trend(unit, len(g), ends, first, last, pct, p, float(r2),
+                 bool(p < TREND_P and far and (last > first) == (slope > 0)))
 
 
 def value_gap(here: np.ndarray, rest: np.ndarray) -> Optional[Tuple[float, Optional[dict]]]:

@@ -31,6 +31,8 @@ from app.engines.domains.sales     import _insights_sales
 from app.engines.domains.finance   import _insights_finance
 from app.engines.domains.marketing import _insights_marketing
 from app.engines.domains.general   import _insights_general
+from app.services.columns import (PERSONAL, cost_column, money_column, named, order_column,
+                                  words)
 
 logger = logging.getLogger(__name__)
 
@@ -42,67 +44,90 @@ __all__ = ["detect_domain", "generate_story", "StoryReport",
 #  DOMAIN DETECTION
 # ══════════════════════════════════════════════════════════
 
-DOMAIN_KEYWORDS = {
-    "ecommerce": ["price", "discount", "rating", "product", "category",
-                  "order", "revenue", "sales", "sku", "review", "seller",
-                  "cart", "inventory", "stock", "asin", "marketplace"],
-    "hr":        ["employee", "salary", "department", "attrition", "satisfaction",
-                  "tenure", "performance", "hire", "job", "left", "manager",
-                  "bonus", "promotion", "headcount", "workforce"],
-    "sales":     ["revenue", "sales", "profit", "margin", "target", "quota",
-                  "pipeline", "deal", "customer", "region", "territory",
-                  "forecast", "conversion", "lead", "opportunity", "closed"],
-    "finance":   ["profit", "loss", "expense", "income", "budget", "cost",
-                  "margin", "cashflow", "asset", "liability", "tax", "invoice"],
-    "marketing": ["campaign", "click", "impression", "conversion", "lead",
-                  "channel", "spend", "roi", "ctr", "cpa", "traffic"],
+# What a file is about, by the words in its column names. One word of the
+# first list says it; the words of the second only add to it, because files
+# of every kind have them. A share of 11 to 16 loose keywords decided this
+# before: "SalePrice" made a list of houses e-commerce, a "region" made an
+# insurance file sales, a "department" made a hospital a workforce, and each
+# was then judged by the wrong business's rules.
+_SAYS = {
+    "hr": ("employee", "staff", "salary", "payroll", "attrition", "hire", "hired",
+           "joining date", "date of joining", "headcount", "workforce", "designation",
+           "overtime", "over time", "appraisal", "ctc", "job role", "job title", "job level",
+           "job satisfaction"),
+    "marketing": ("campaign", "click", "impression", "ctr", "cpc", "cpa", "cpm", "roas",
+                  "ad group", "adgroup", "adset", "ad spend", "utm"),
+    "sales": ("deal", "pipeline", "quota", "opportunity", "territory", "salesperson",
+              "sales person", "sales rep"),
+    "ecommerce": ("product", "sku", "asin", "cart", "basket", "item", "seller", "marketplace",
+                  "inventory", "stock"),
+    "finance": ("expense", "expenditure", "opex", "operating cost", "capex", "ebitda", "budget",
+                "ledger", "asset", "liability", "cash flow", "cashflow", "cost center",
+                "cost centre", "variance"),
 }
-
-
-# Words only a workforce file has. "tenure", "satisfaction", "performance"
-# and "left" describe customers just as well: a customer-churn file
-# (tenure_months, support_tickets, plan, churned) was reported as "1,020 of
-# 3,000 employees left", against an HR attrition planning band.
-_WORKFORCE_WORDS = {"employee", "employees", "emp", "staff", "salary", "salaries",
-                    "department", "dept", "attrition", "hire", "hired", "hiring",
-                    "job", "jobrole", "manager", "bonus", "promotion", "headcount",
-                    "workforce", "payroll", "designation", "overtime", "appraisal",
-                    "ctc", "grade", "joining"}
-_CUSTOMER_CHURN_WORDS = {"churn", "churned", "churning", "subscriber", "subscribers",
-                         "subscription", "customer", "customers", "client",
-                         "clients", "cancelled", "canceled", "cancellation", "plan",
-                         "renewal", "renewed", "account", "accounts", "member"}
-
-
-def _column_words(df: pd.DataFrame) -> set:
-    from app.engines.data_loader import _name_words
-    out = set()
-    for c in df.columns:
-        out |= _name_words(c)
-    return out
-
-
-def _has_keyword(words: set, kw: str) -> bool:
-    """A column-name word is the keyword, starts with it ("employees",
-    "clicks"), or, for longer keywords, contains it ("totalsales",
-    "unitprice"). Short keywords inside other words ("left" in "leftover",
-    "hire" in "shire") no longer count."""
-    return any(w == kw or w.startswith(kw) or (len(kw) >= 5 and kw in w) for w in words)
+_ADDS = {
+    "hr": ("department", "satisfaction", "tenure", "performance", "job", "left", "manager",
+           "promotion", "grade", "bonus"),
+    "marketing": ("channel", "spend", "conversion", "lead", "traffic", "roi", "source"),
+    "sales": ("region", "segment", "profit", "margin", "target", "forecast", "store", "branch",
+              "customer id", "customer name", "order"),
+    "ecommerce": ("price", "quantity", "discount", "rating", "review", "category", "brand",
+                  "order", "shipping"),
+    "finance": ("profit", "margin", "loss", "tax", "invoice", "account", "vendor", "supplier"),
+}
+# People who are not staff: their file is not a workforce one, whatever it
+# says about salaries, tenure or attrition.
+_OTHERS = ("customer", "client", "subscriber", "patient", "student", "applicant", "borrower",
+           "loan", "passenger")
+_STAFF = ("employee", "staff", "payroll", "headcount", "workforce")
+_COMPANY_SIZE = {"employees", "number", "num", "no", "of", "count", "total", "company", "size"}
 
 
 def detect_domain(df: pd.DataFrame) -> Tuple[str, float]:
-    words = _column_words(df)
-    scores = {}
-    for domain, keywords in DOMAIN_KEYWORDS.items():
-        hits = sum(1 for kw in keywords if _has_keyword(words, kw))
-        scores[domain] = hits / len(keywords)
-    workforce = any(_has_keyword(words, w) for w in _WORKFORCE_WORDS if len(w) >= 4) \
-        or bool(words & _WORKFORCE_WORDS)
-    if not workforce:
-        scores["hr"] = 0.0
-    best  = max(scores, key=scores.get)
-    score = scores[best]
-    return (best, round(score, 2)) if score > 0.04 else ("general", 0.0)
+    """(what the file is about, how much says so): one of the kinds of
+    business the report has rules for, or "general"."""
+    # "Employees" in a list of companies is their size.
+    names = [c for c in df.columns if not (
+        "employees" in words(c) and set(words(c)) <= _COMPANY_SIZE)]
+
+    def has(phrase, but=()):
+        return any(named(c, phrase) and not named(c, *but) for c in names)
+
+    def count(phrases, but=()):
+        return sum(has(p, but) for p in phrases)
+
+    money, what = money_column(df)
+    says = {k: count(v, PERSONAL if k == "finance" else ()) for k, v in _SAYS.items()}
+    score = {k: 2 * says[k] + count(_ADDS[k]) for k in _SAYS}
+
+    if not says["hr"] or count(_OTHERS) and not count(_STAFF):
+        score["hr"] = 0
+    if not says["marketing"] or score["marketing"] < 3:
+        score["marketing"] = 0
+
+    # Revenue by name is as good as a word; "Total" beside a product is less.
+    earned = (0 if what != "Revenue" else
+              2 if named(money, "revenue", "turnover", "gmv", "sales", "billing") else 1)
+    if earned and order_column(df) is not None:
+        score["sales"] += 1
+    score["sales"] = score["sales"] + earned if says["sales"] or earned == 2 or (
+        earned and score["sales"] >= 2) else 0
+    if not says["ecommerce"] or score["ecommerce"] < 3:
+        score["ecommerce"] = 0
+
+    cost = cost_column(df)
+    if what == "Spend":
+        # A list of what was bought is about costs, not about selling.
+        says["finance"] += 1
+        score.update(finance=score["finance"] + 2, sales=0, ecommerce=0)
+    elif what == "Revenue" and cost and not count(("price", "quantity")):
+        says["finance"] += 1
+        score["finance"] += 3
+    if not says["finance"]:
+        score["finance"] = 0
+
+    best = max(score, key=score.get)
+    return (best, round(min(score[best] / 8, 1.0), 2)) if score[best] else ("general", 0.0)
 
 
 # ══════════════════════════════════════════════════════════
@@ -172,14 +197,17 @@ def _is_tautological_pair(a: str, b: str) -> bool:
     other (years~years), prices move together (price~mrp). Leading a report
     with 'JobLevel and MonthlyIncome correlate' reads as AI padding.
     """
-    a, b = a.lower(), b.lower()
+    # By whole words: "age" stood in "percentage" and "package", "pay" in
+    # "repayment", and the links of such columns were never reported.
     tenure = ("year", "tenure", "month", "duration", "since", "age", "experience")
     level  = ("level", "grade", "band", "seniority", "rank")
-    pay    = ("income", "salary", "pay", "wage", "compensation", "rate", "ctc")
-    price  = ("price", "mrp", "cost", "amount", "value", "revenue")
+    pay    = ("income", "salary", "pay", "wage", "compensation", "hourly rate", "daily rate",
+              "monthly rate", "ctc")
+    price  = ("price", "mrp", "cost", "amount", "value", "revenue", "turnover", "cogs",
+              "charge", "bill", "fare")
 
     def has(s, kws):
-        return any(k in s for k in kws)
+        return named(s, *kws)
 
     # Both tenure/duration-like
     if has(a, tenure) and has(b, tenure):
@@ -198,25 +226,20 @@ def _is_tautological_pair(a: str, b: str) -> bool:
             (has(b, qty) and has(a, price + ("sales", "total"))):
         return True
     # Both are counts of the same thing
-    if ("count" in a and "count" in b) or ("total" in a and "total" in b):
-        return True
-    return False
+    return (has(a, ("count",)) and has(b, ("count",))
+            or has(a, ("total",)) and has(b, ("total",)))
 
 
 _REVENUE_WORDS = ("revenue", "sales", "turnover", "gmv")
-_DERIVED_WORDS = ("profit", "margin", "cogs", "earning")
+_DERIVED_WORDS = ("profit", "margin", "cogs", "earnings", "gross income", "net income")
 
 
 def _is_accounting_pair(a: str, b: str) -> bool:
     """Profit (or margin) beside the revenue it is computed from. "The
     lowest-revenue orders have 90% less profit" restates profit = revenue
     minus costs; as a driver of either it says nothing."""
-    a, b = a.lower(), b.lower()
-
-    def has(s, kws):
-        return any(k in s for k in kws)
-    return ((has(a, _REVENUE_WORDS) and has(b, _DERIVED_WORDS))
-            or (has(b, _REVENUE_WORDS) and has(a, _DERIVED_WORDS)))
+    return ((named(a, *_REVENUE_WORDS) and named(b, *_DERIVED_WORDS))
+            or (named(b, *_REVENUE_WORDS) and named(a, *_DERIVED_WORDS)))
 
 
 def is_obvious_pair(a, b) -> bool:

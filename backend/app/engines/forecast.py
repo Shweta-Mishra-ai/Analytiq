@@ -377,7 +377,7 @@ def forecast_message(df: pd.DataFrame):
     # 10, and adding their ends does not give an 8-in-10 range for the sum.
     total = sum(p.value for p in f.points)
     start, end = month_year(f.points[0].month), month_year(f.points[-1].month)
-    if f.aggregate == "total" and f.label:
+    if f.aggregate == "total" and f.label and f.label.lower() != str(f.measure).lower():
         # The key message above says "Revenue fell"; a headline about
         # 'Sales' left the reader to work out that it is the same figure.
         title = "Next three months: about {} in {} ('{}'), {} to {}".format(

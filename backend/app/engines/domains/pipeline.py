@@ -33,7 +33,8 @@ from typing import Dict, List, Optional
 import numpy as np
 import pandas as pd
 
-from app.engines.domains.base import build_insight, is_id_column
+from app.engines.domains.base import build_insight
+from app.services.columns import RATES, pick, words
 
 logger = logging.getLogger(__name__)
 
@@ -42,24 +43,28 @@ _WON = re.compile(r"\b(?:closed[\s_-]*)?won\b|\bwin\b|\bbooked\b", re.I)
 _LOST = re.compile(r"\b(?:closed[\s_-]*)?lost\b|\blose\b|\bdisqualified\b|\bdead\b", re.I)
 
 
-def _words(name) -> List[str]:
-    spaced = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", str(name))
-    return [w for w in re.split(r"[^a-z0-9]+", spaced.lower()) if w]
+# What the stages of a deal are called. "Shipped" and "Delivered" are not
+# among them: a shop's orders, which have a status and an amount too, were
+# reported as an open pipeline.
+_STAGES = re.compile(r"\b(?:won|lost|prospect\w*|qualif\w*|proposal|propos\w*|negotiat\w*|"
+                     r"discovery|demo\w*|quot(?:e|ed|ation)|commit\w*|engaging|"
+                     r"needs analysis|value proposition|decision makers?)\b", re.I)
 
 
-def _find(df, keys, kind, exclude=()):
-    from app.services.dtypes import text_columns
-    pool = (df.select_dtypes(include="number").columns if kind == "num"
-            else df.select_dtypes(include="datetime").columns if kind == "date"
-            else text_columns(df))
-    for c in pool:
-        ws = _words(c)
-        joined = " ".join(ws)
-        if any(k in joined for k in keys) and not any(x in joined for x in exclude):
-            if kind == "num" and (pd.api.types.is_bool_dtype(df[c]) or is_id_column(c, df[c])):
-                continue
-            return c
-    return None
+def _deal_stages(stage: pd.Series) -> bool:
+    names = pd.Series(stage.dropna().astype(str).unique())
+    # A "stage" column with too many values is a free-text status.
+    return 2 <= len(names) <= 25 and names.str.contains(_STAGES).mean() >= 0.3
+
+
+def deal_dates(df: pd.DataFrame) -> tuple:
+    """(opened, closed): the two dates of a deal, or None for either."""
+    closed = pick(df, "close date", "closed date", "closing date", "won date", "closed", "close",
+                  "expected close", "end date", kind="date")
+    opened = pick(df, "created", "create date", "creation", "open date", "opened",
+                  "opportunity date", "engage date", "start date", kind="date",
+                  where=lambda c: c != closed)
+    return opened, closed
 
 
 @dataclass
@@ -81,30 +86,27 @@ class PipelineColumns:
 
 
 def detect_columns(df: pd.DataFrame) -> PipelineColumns:
-    c = PipelineColumns(
-        stage=_find(df, ("stage", "status", "deal phase", "pipeline step"), "text",
-                    exclude=("forecast",)),
-        amount=_find(df, ("amount", "deal value", "deal size", "value", "revenue", "acv", "arr",
-                          "tcv", "booking"), "num",
-                     exclude=("probability", "weighted", "quota", "target", "pct", "percent")),
-        close_date=_find(df, ("close", "expected", "closing"), "date"),
-        created=_find(df, ("created", "open date", "opened", "start"), "date"),
-        last_activity=_find(df, ("activity", "last contact", "last touch", "modified", "updated"),
-                            "date"),
-        next_step=_find(df, ("next step", "next action"), "text"),
-        probability=_find(df, ("probability", "win chance", "likelihood", "confidence"), "num"),
-        owner=_find(df, ("owner", "rep", "salesperson", "account manager", "seller", "ae"),
-                    "text"),
-        quota=_find(df, ("quota", "target", "goal"), "num"),
-        forecast=_find(df, ("forecast category", "forecast", "commit"), "text"),
+    opened, closed = deal_dates(df)
+    return PipelineColumns(
+        stage=pick(df, "stage", "deal status", "opportunity status", "status", "deal phase",
+                   "pipeline step", "pipeline", kind="text", but=("forecast",),
+                   where=lambda c: _deal_stages(df[c])),
+        amount=pick(df, "amount", "deal value", "deal size", "value", "acv", "arr", "tcv",
+                    "booking", "revenue", kind="number",
+                    but=RATES + ("probability", "weighted", "quota", "target", "annual",
+                                 "company")),
+        close_date=closed or pick(df, "expected", kind="date"),
+        created=opened or pick(df, "start", kind="date"),
+        last_activity=pick(df, "last activity", "last contact", "last touch", "activity",
+                           "modified", "updated", kind="date"),
+        next_step=pick(df, "next step", "next action", kind="text"),
+        probability=pick(df, "probability", "win chance", "likelihood", "confidence",
+                         kind="number"),
+        owner=pick(df, "owner", "sales rep", "rep", "salesperson", "account manager",
+                   "account executive", "sales agent", "seller", "ae", kind="text"),
+        quota=pick(df, "quota", "target", "goal", kind="number", but=RATES),
+        forecast=pick(df, "forecast category", "forecast", "commit", kind="text"),
     )
-    if c.stage:
-        stages = df[c.stage].dropna().astype(str)
-        # A "stage" column with no recognisable pipeline vocabulary and too
-        # many values is something else (a free-text status).
-        if stages.nunique() > 25:
-            c.stage = None
-    return c
 
 
 def _status(stage: pd.Series) -> pd.Series:
@@ -241,7 +243,7 @@ def _analyse(df, c, insights, findings, risks, opps) -> Optional[dict]:
         share = at_risk["_amt"].sum() / max(open_["_amt"].sum(), 1e-9)
         if len(at_risk):
             top = at_risk.sort_values("_amt", ascending=False).head(3)
-            name_col = next((x for x in df.columns if _words(x)[:1] and _words(x)[0] in
+            name_col = next((x for x in df.columns if words(x)[:1] and words(x)[0] in
                              ("opportunity", "deal", "account", "name", "company")), None)
             names = ", ".join("{} ({})".format(r[name_col] if name_col else "row {}".format(i + 2),
                                                _money(r["_amt"])) for i, r in top.iterrows())

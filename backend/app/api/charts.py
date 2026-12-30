@@ -110,9 +110,9 @@ def kpis(ds_id: str, body: FiltersBody, owner: str = Depends(current_owner)):
     return {"kpis": to_jsonable(cards)}
 
 
-_CARD_ORDER = ("Revenue", "Deal value", "Spend", "Profit", "Profit margin", "Orders", "Records",
-               "Average order value", "Revenue per record", "Deal value per record",
-               "Spend per record",
+_CARD_ORDER = ("Revenue", "Deal value", "Spend", "Amount", "Profit", "Profit margin", "Orders",
+               "Records", "Average order value", "Revenue per record", "Deal value per record",
+               "Spend per record", "Amount per record",
                "Average discount",
                "Customers", "Units")
 _UP_IS_BAD = {"Average discount"}
@@ -133,12 +133,13 @@ def _scorecard_cards(df: pd.DataFrame, whole: pd.DataFrame = None):
     prior period, so the dashboard and the PDF state the same figures. Empty
     when the data has no revenue-like measure."""
     from app.engines.scorecard import build_scorecard, period_bounds
+    from app.services.columns import event_date
     try:
         bounds = None
         if whole is not None:
-            dates = whole.select_dtypes(include="datetime")
-            if not dates.empty:
-                bounds = period_bounds(dates[dates.notna().sum().idxmax()])
+            date = event_date(whole)
+            if date is not None:
+                bounds = period_bounds(whole[date])
         sc = build_scorecard(df, bounds)
     except Exception:
         logger.warning("scorecard for KPI cards failed", exc_info=True)
