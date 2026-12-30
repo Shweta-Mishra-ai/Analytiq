@@ -34,7 +34,7 @@ from scipy import stats as scipy_stats
 
 from app.engines.domains.base import (
     build_insight, group_columns, is_id_column, measure_columns)
-from app.services.columns import covered
+from app.services.columns import covered, summary_of
 from app.services.dtypes import text_columns
 from app.services.stat_guards import HEADLINE_P, MIN_N, TREND_P, fit_trend
 
@@ -52,6 +52,7 @@ from app.services.stat_guards import p_eq  # noqa: E402
 UNUSUAL_WINDOW = 6
 UNUSUAL_MIN_Z = 4.0
 UNUSUAL_MIN_CHANGE = 0.30
+UNUSUAL_MIN_STEP = 2.5
 UNUSUAL_MIN_ROWS = 30
 # Below this a segment's rate is an anecdote; a client's analyst will say
 # so before anyone acts on it.
@@ -80,16 +81,18 @@ def _time_column(df: pd.DataFrame):
 # ══════════════════════════════════════════════════════════
 
 def trend_over_time(df: pd.DataFrame, insights: List, findings: List,
-                    risks: List, opps: List) -> None:
+                    risks: List, opps: List, told=()) -> None:
     """Is the average of the main measure moving, and is the movement real?
-    See `stat_guards.fit_trend`."""
+    See `stat_guards.fit_trend`. `told`: ("", measure) where a card says it."""
     from app.engines.chart_exporter import _measures as _ranked_measures
     time_col = _time_column(df)
     measures = _ranked_measures(df)
-    if not time_col or not measures:
-        return
+    if not time_col or not measures or summary_of(df) is not None:
+        return                        # a sheet of totals: over_time tells every measure
     try:
         target = measures[0]
+        if ("", target) in told:
+            return
         from app.engines.benchmarking import metric_direction
         from app.engines.chart_exporter import fmt_pair
         t = fit_trend(df[time_col], df[target])
@@ -333,6 +336,10 @@ def _unusual(values: np.ndarray, seasonal: bool):
     sig = 1.4826 * float(np.median(np.abs(d - np.median(d)))) / np.sqrt(2)
     if sig <= 0:
         return [], 0, 0.0
+    # Small counts vary by chance alone: one leaver after a usual four is no
+    # event, however steady the months before it were.
+    if (values == np.round(values)).all():
+        sig = max(sig, 1 / np.sqrt(float(np.median(values))))
     tested = len(s) - UNUSUAL_WINDOW
     cut = max(UNUSUAL_MIN_Z, float(norm.isf(0.05 / (2 * tested))))
     # The trailing median is itself estimated from six months.
@@ -341,7 +348,11 @@ def _unusual(values: np.ndarray, seasonal: bool):
     for k in range(UNUSUAL_WINDOW, len(s)):
         dev = float(s[k] - np.median(s[k - UNUSUAL_WINDOW:k]))
         z = dev / scale
-        if abs(z) >= cut and abs(np.expm1(dev)) >= UNUSUAL_MIN_CHANGE:
+        # A season drifts away from the months before it; a break comes in one
+        # step. Of 12-month sheets with a summer, 42 in 100 had an "odd month".
+        step = float(s[k] - s[k - 1] - np.median(d)) * np.sign(dev)
+        if abs(z) >= cut and abs(np.expm1(dev)) >= UNUSUAL_MIN_CHANGE \
+                and step >= UNUSUAL_MIN_STEP * np.sqrt(2) * sig:
             out.append((k + off, dev, z))
     return out, tested, cut
 
@@ -365,8 +376,9 @@ def unusual_months(df: pd.DataFrame, insights: List, findings: List,
     try:
         metric = measures[0]
         monthly, rows = _complete_months(df, metric, time_col)
-        if (len(monthly) < UNUSUAL_WINDOW + 3 or (monthly <= 0).any()
-                or float(rows.median()) < UNUSUAL_MIN_ROWS):
+        # A row of a sheet of totals is a month already, not a sample of it.
+        few = summary_of(df) is None and float(rows.median()) < UNUSUAL_MIN_ROWS
+        if len(monthly) < UNUSUAL_WINDOW + 3 or (monthly <= 0).any() or few:
             return
         seasonal = len(monthly) >= 24
         flagged, tested, cut = _unusual(monthly.to_numpy(), seasonal)
@@ -422,8 +434,8 @@ def unusual_months(df: pd.DataFrame, insights: List, findings: List,
 
 
 def run_general_depth(df: pd.DataFrame, insights: List, findings: List,
-                      risks: List, opps: List) -> None:
-    trend_over_time(df, insights, findings, risks, opps)
+                      risks: List, opps: List, told=()) -> None:
+    trend_over_time(df, insights, findings, risks, opps, told)
     unusual_months(df, insights, findings, risks, opps)
     outlier_concentration(df, insights, findings, risks, opps)
     thin_segments(df, insights, findings, risks, opps)

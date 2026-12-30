@@ -4,17 +4,19 @@ Single responsibility: P&L, margin, budget variance, and cost driver insights.
 """
 from __future__ import annotations
 import logging
-from typing import Dict, List
+from dataclasses import dataclass
+from typing import Dict, List, Optional
 
 import numpy as np
 import pandas as pd
 
 from scipy import stats as scipy_stats
 
-from app.engines.domains.base import build_insight
+from app.engines.domains.base import build_insight, is_calendar_number
 from app.services.columns import (RATES, cost_column, money_column, named, order_column,
-                                  period_name, periods, pick, profit_column)
-from app.services.stat_guards import MIN_N
+                                  period_name, period_word, periods, pick, profit_column,
+                                  row_word, summary_of)
+from app.services.stat_guards import MIN_N, Move, series_move
 from app.services.wording import count
 
 logger = logging.getLogger(__name__)
@@ -108,7 +110,8 @@ def _finance_margin_insights(df, cols, stats, insights, findings, risks, opps) -
                            "the profit entirely — that is the buffer at this margin.",
                     severity="critical", category="finance_margin"
                 ))
-            elif margin < 25:
+            elif margin < 25 and series_move(_margins(df, cols).to_numpy()) is None:
+                # Of a margin that went from 32% to 1%, the average is no margin at all.
                 risks.append((f"Gross margin is {margin:.1f}%: costs could rise about "
                               f"{room:.0f}% before gross profit is gone.") if cogs else
                              f"The margin is {margin:.1f}%: costs could rise about "
@@ -116,6 +119,7 @@ def _finance_margin_insights(df, cols, stats, insights, findings, risks, opps) -
 
     if profit_col:
         try:
+            each = row_word(df)
             total_profit = float(df[profit_col].sum())
             loss_rows    = int((df[profit_col] < 0).sum())
             loss_pct     = loss_rows / len(df) * 100
@@ -123,78 +127,241 @@ def _finance_margin_insights(df, cols, stats, insights, findings, risks, opps) -
             # "Net profit".
             findings.append(
                 f"'{profit_col}' totals {total_profit:,.0f}; "
-                + (f"{loss_rows:,} of {len(df):,} records ({loss_pct:.1f}%) made a loss."
-                   if loss_rows else "no record made a loss."))
+                + (f"{loss_rows:,} of {count(len(df), each)} ({loss_pct:.1f}%) made a loss."
+                   if loss_rows else f"no {each} made a loss."))
             if loss_rows > 0:
                 risks.append(
-                    f"{loss_rows} loss-making records ({loss_pct:.1f}% of total). "
-                    "Investigate which periods/categories are systematically unprofitable."
+                    f"{loss_rows:,} of {count(len(df), each)} made a loss ({loss_pct:.1f}%): "
+                    "find out which periods or categories do so again and again."
                 )
         except Exception:
             logger.warning("Net profit analysis failed", exc_info=True)
 
 
-def _period_trend(series: pd.Series):
-    """(fitted % change first→last period, p, R², n) for a per-period series,
-    or None when there are too few periods to fit a trend."""
-    y = pd.to_numeric(series, errors="coerce").dropna()
-    if len(y) < 6 or float(y.std()) == 0:
+@dataclass
+class _Line:
+    """A column's totals, period by period."""
+    unit: str                    # "month", "quarter"…
+    n: int
+    p: float                     # of a straight line through them
+    r2: float
+    up: bool
+    move: Optional[Move]         # how far they went; None without a direction
+    begins: str                  # what the first and the last period are called
+    ends: str
+
+    @property
+    def rising(self) -> bool:
+        return self.move.last > self.move.first
+
+    @property
+    def pct(self) -> Optional[float]:
+        """How far they went in per cent, down as a minus; 0 without a direction."""
+        if self.move is None:
+            return 0.0
+        return self.move.pct if self.rising or self.move.pct is None else -self.move.pct
+
+    @property
+    def over(self) -> str:
+        return count(self.n, self.unit)
+
+    def said(self) -> str:
+        """"101K on average over the first 3 months, 137K over the last 3"."""
+        from app.engines.chart_exporter import fmt_pair
+        first, last = fmt_pair(self.move.first, self.move.last)
+        k = self.move.ends
+        return ("{} in {}, {} in {}".format(first, self.begins, last, self.ends) if k == 1 else
+                "{} on average over the first {}, {} over the last {}".format(
+                    first, count(k, self.unit), last, k))
+
+    def told(self, what: str) -> str:
+        return "{} per {} is {}: {} ({}R²={:.2f}, p{}, n={}).".format(
+            what, self.unit, "rising" if self.rising else "falling", self.said(),
+            "" if self.pct is None else "{:+.0f}%, ".format(self.pct), self.r2, p_eq(self.p), self.n)
+
+
+def _line(df, col, period) -> Optional[_Line]:
+    """How a column's totals went, or None with too few periods. The straight
+    line only says whether there is a direction; how far they went is told by
+    the first and the last quarter of the periods, as on the exhibits."""
+    totals = pd.to_numeric(df[col].groupby(period).sum().sort_index(), errors="coerce").dropna()
+    y = totals.to_numpy(dtype=float)
+    if len(y) < 6 or float(np.std(y)) == 0:
         return None
-    x = np.arange(len(y), dtype=float)
-    fit = scipy_stats.linregress(x, y.to_numpy(dtype=float))
-    start = fit.intercept
-    end = fit.intercept + fit.slope * (len(y) - 1)
-    if start <= 0:
-        return None
-    return ((end - start) / start * 100, float(fit.pvalue), float(fit.rvalue ** 2), len(y))
+    fit = scipy_stats.linregress(np.arange(len(y)), y)
+    return _Line(period_word(period), len(y), float(fit.pvalue), float(fit.rvalue ** 2),
+                 fit.slope > 0, series_move(y), period_name(totals.index[0]),
+                 period_name(totals.index[-1]))
 
 
 def _finance_revenue_trend(df, cols, stats, insights, findings, risks, opps) -> None:
-    """Period-over-period revenue trend analysis."""
-    rev_col, period = cols["rev"], cols["period"]
-    if not rev_col or period is None:
+    """Where revenue went over the file's periods, and the costs beside it."""
+    rev_col, cost_col, period = cols["rev"], cols["cost"], cols["period"]
+    if period is None:
         return
     try:
         # A first-half against second-half comparison with no test called a
         # 0.7% wobble "revenue declining". The trend is fitted across every
         # period and reported only when it is distinguishable from noise.
-        period_rev = df[rev_col].groupby(period).sum().sort_index()
-        trend = _period_trend(period_rev)
-        if trend is None:
-            return
-        change_pct, p, r2, n = trend
-        if p >= 0.05 or r2 < 0.10:
-            findings.append(
-                f"Revenue per period shows no trend beyond ordinary variation "
-                f"(p{p_eq(p)}, n={n} periods).")
-            return
-        if p >= HEADLINE_P:
-            findings.append(
-                f"Revenue per period leans {'up' if change_pct > 0 else 'down'}, but not "
-                f"clearly enough to call it a trend (p{p_eq(p)}, n={n} periods).")
-            return
-        direction = "rising" if change_pct > 0 else "falling"
-        findings.append(
-            f"Revenue per period is {direction}: the fitted trend moves "
-            f"{change_pct:+.1f}% across {n} periods (R²={r2:.2f}, p{p_eq(p)}).")
-        if change_pct < -10:
-            risks.append(f"Revenue per period is falling: {change_pct:+.1f}% across the "
-                         f"{n} periods covered.")
-            insights.append(build_insight(
-                title=f"Revenue per period falls {abs(change_pct):.0f}% across the data",
-                problem=f"The fitted trend moves {change_pct:+.1f}% from the first period "
-                        f"to the last.",
-                cause="The data shows the fall, not its cause; splitting revenue by "
-                      "category or product shows where it comes from.",
-                evidence=f"Least-squares trend over {n} periods: R²={r2:.2f}, p{p_eq(p)}.",
-                action="Break revenue down by category or product period by period to "
-                       "find which lines account for the fall.",
-                impact="",
-                severity="critical" if change_pct < -20 else "warning",
-                category="finance_trend"
-            ))
+        revenue = _line(df, rev_col, period) if rev_col else None
+        if revenue is not None:
+            if revenue.move is not None:
+                findings.append(revenue.told("Revenue"))
+                if revenue.pct is not None:
+                    _trend_card(revenue, insights, risks)
+            elif revenue.p >= 0.05 or revenue.r2 < 0.10:
+                findings.append(f"Revenue per {revenue.unit} shows no trend beyond ordinary "
+                                f"variation (p{p_eq(revenue.p)}, n={revenue.n}).")
+            elif revenue.p >= HEADLINE_P:
+                findings.append(f"Revenue per {revenue.unit} leans {'up' if revenue.up else 'down'}, "
+                                "but not clearly enough to call it a trend "
+                                f"(p{p_eq(revenue.p)}, n={revenue.n}).")
+        # Comparing the first period with the last read a -46% "cost growth"
+        # off two noisy weeks; the fitted trend uses every period.
+        costs = _line(df, cost_col, period) if cost_col else None
+        cols["told"] = {("", c) for c, line in ((rev_col, revenue), (cost_col, costs)) if line}
+        if costs is not None and costs.move is not None:
+            findings.append(costs.told("Cost"))
+            _cost_card(df, cols, costs, revenue, insights, risks)
     except Exception:
         logger.warning("Revenue trend analysis failed", exc_info=True)
+
+
+# A margin that moves by no more than this share of itself can be planned on.
+STEADY_CV = 0.15
+
+_EACH = {"month": "monthly", "quarter": "quarterly", "year": "yearly", "week": "weekly",
+         "day": "daily", "period": "period"}
+
+
+def _trend_card(revenue: _Line, insights, risks) -> None:
+    up, unit = revenue.rising, revenue.unit
+    title = "Revenue per {} {} {:.0f}% over {}".format(
+        unit, "rose" if up else "fell", abs(revenue.pct), revenue.over)
+    if not up:
+        risks.append(title + ".")
+    season = unit in ("week", "day") or unit == "month" and revenue.n < 24
+    insights.append(build_insight(
+        title=title,
+        problem="It was {}.".format(revenue.said()),
+        cause=("The data shows the rise, not its cause; splitting revenue by category or product "
+               "shows where it comes from." if up else
+               "The data shows the fall, not its cause; splitting revenue by category or product "
+               "shows where it comes from.") + (
+            " Under two years of data cannot tell a trend from a season." if season else ""),
+        evidence="A straight line through the {} {} totals explains {:.0f}% of how they differ "
+                 "(R²={:.2f}, p{}).".format(revenue.n, _EACH[unit], revenue.r2 * 100, revenue.r2,
+                                            p_eq(revenue.p)),
+        action="Break revenue down by category or product period by period to find which lines "
+               "account for the {}.".format("rise" if up else "fall"),
+        impact="", severity="positive" if up else "critical" if revenue.pct < -20 else "warning",
+        category="finance_trend"))
+
+
+def _margins(df, cols) -> pd.Series:
+    """The margin of each period, in per cent; empty without periods."""
+    rev_col, cost_col, period = cols["rev"], cols["cost"], cols["period"]
+    if not (rev_col and cost_col) or period is None:
+        return pd.Series(dtype=float)
+    g = df[[rev_col, cost_col]].groupby(period).sum()
+    g = g[g[rev_col] > 0]
+    margin = (g[rev_col] - g[cost_col]) / g[rev_col] * 100
+    return margin.replace([np.inf, -np.inf], np.nan).dropna()
+
+
+def _room(now: float, last: str) -> str:
+    """What the latest margin leaves for costs to rise."""
+    if now <= 0:
+        return "Costs exceed revenue in {}: the margin there is {:.1f}%.".format(last, now)
+    return "The margin of {} is {:.1f}%: costs could rise about {:.0f}% before it is gone.".format(
+        last, now, now / (100 - now) * 100)
+
+
+def _margin_ends(df, cols, k: int):
+    """The margin of the first k periods together, and of the last k."""
+    g = df[[cols["rev"], cols["cost"]]].groupby(cols["period"]).sum()
+    return tuple((1 - part[cols["cost"]] / part[cols["rev"]]) * 100 if part[cols["rev"]] > 0
+                 else np.nan for part in (g.iloc[:k].sum(), g.iloc[-k:].sum()))
+
+
+def _margin_card(df, cols, margin, insights, risks, opps) -> bool:
+    """A margin that went somewhere, which is neither "stable" nor "swings":
+    one that fell from 31% to 15% was called fit to plan on."""
+    move = series_move(margin.to_numpy())
+    if move is None:
+        return False
+    if cols.get("margin told"):
+        return True
+    unit, k = period_word(cols["period"]), move.ends
+    before, now = _margin_ends(df, cols, k)
+    if not np.isfinite([before, now]).all() or (now > before) != (move.last > move.first):
+        return False
+    first, last = ((period_name(margin.index[0]), period_name(margin.index[-1])) if k == 1 else
+                   ("the first " + count(k, unit), "the last {}".format(k)))
+    up = now > before
+    title = "Margin {} from {:.1f}% to {:.1f}% over {}".format(
+        "rose" if up else "fell", before, now, count(len(margin), unit))
+    (opps if up else risks).append(title + ".")
+    if now < 25:
+        risks.append(_room(now, _whole_name(last, unit)))
+    insights.append(build_insight(
+        title=title,
+        problem="The margin went from {:.1f}% in {} to {:.1f}% in {}.".format(
+            before, first, now, last),
+        cause="A margin moves when revenue and cost do not go the same way: prices, discounts, "
+              "the mix of what is sold, or the cost of it. This data does not say which.",
+        evidence="A straight line through the {} {} figures explains {:.0f}% of how they differ "
+                 "(R²={:.2f}, p{}).".format(len(margin), _EACH[unit], move.r2 * 100, move.r2,
+                                            p_eq(move.p)),
+        action="1. Set the cost lines of {} beside those of {}  2. Check what changed in prices "
+               "and discounts  3. Plan on the latest margin, not on the average".format(first, last),
+        impact="", severity="positive" if up else "critical" if now < 5 else
+        "high" if before - now >= 10 else "warning",
+        category="finance_margin_stability"))
+    return True
+
+
+def _whole_name(last: str, unit: str) -> str:
+    """"the last 4" by itself: "the last 4 months"."""
+    return last + " " + unit + "s" if last.startswith("the last ") else last
+
+
+def _cost_card(df, cols, costs: _Line, revenue: Optional[_Line], insights, risks) -> None:
+    """Costs that outgrow revenue. The report told the reader to "check
+    whether revenue rose with it", which is in the same file."""
+    if not costs.rising or costs.pct is None or costs.pct < 15:
+        return
+    if revenue is None:
+        risks.append("Cost per {} rose {:.0f}% over {}.".format(costs.unit, costs.pct, costs.over))
+        return
+    if revenue.pct is None or costs.pct < revenue.pct + 5:
+        return
+    k = costs.move.ends
+    before, now = _margin_ends(df, cols, k)
+    if not now < before:
+        return
+    cols["margin told"] = True
+    title = "Costs outgrow revenue: {:+.0f}% over {}, {}".format(
+        costs.pct, costs.over,
+        "no clear trend in revenue" if revenue.move is None else
+        "revenue {} {:.0f}%".format("rose" if revenue.pct > 0 else "fell", abs(revenue.pct)))
+    risks.append(title + ".")
+    first, last = ((costs.begins, costs.ends) if k == 1 else
+                   ("the first {}".format(count(k, costs.unit)), "the last {}".format(k)))
+    if now < 25:
+        risks.append(_room(now, _whole_name(last, costs.unit)))
+    insights.append(build_insight(
+        title=title,
+        problem="The margin went from {:.1f}% in {} to {:.1f}% in {}.".format(
+            before, first, now, last),
+        cause="The data shows that costs grew faster than revenue, not which of them: that "
+              "takes the cost lines.",
+        evidence=costs.told("Cost"),
+        action="1. Set the cost lines of {} beside those of {}  2. Find which of them grew "
+               "faster than revenue  3. Decide for each whether it is price, volume or "
+               "waste".format(first, last),
+        impact="", severity="critical" if now < 5 else "high" if before - now >= 10 else "warning",
+        category="finance_margin_stability"))
 
 
 def _finance_cost_concentration(df, cols, stats, insights, findings, risks, opps) -> None:
@@ -243,11 +410,8 @@ def _finance_cost_concentration(df, cols, stats, insights, findings, risks, opps
 
 
 def _finance_revenue_concentration(df, cols, stats, insights, findings, risks, opps) -> None:
-    """Revenue concentration by category and period-over-period cost growth."""
-    rev_col, cat_col, cost_col, period = (
-        cols["rev"], cols["cat"], cols["cost"], cols["period"])
-
-    # Revenue concentration
+    """Revenue concentration by category."""
+    rev_col, cat_col = cols["rev"], cols["cat"]
     if rev_col and cat_col:
         try:
             cat_rev = df.groupby(cat_col)[rev_col].sum().sort_values(ascending=False)
@@ -275,22 +439,6 @@ def _finance_revenue_concentration(df, cols, stats, insights, findings, risks, o
                     ))
         except Exception:
             logger.warning("Revenue concentration analysis failed", exc_info=True)
-
-    # Cost trend. Comparing the first period with the last read a −46%
-    # "cost growth" off two noisy weeks; the fitted trend uses every period.
-    if cost_col and period is not None:
-        try:
-            trend = _period_trend(df[cost_col].groupby(period).sum().sort_index())
-            if trend and trend[1] < HEADLINE_P and abs(trend[0]) > 15:
-                findings.append(
-                    f"Cost per period is {'rising' if trend[0] > 0 else 'falling'}: the "
-                    f"fitted trend moves {trend[0]:+.1f}% across {trend[3]} periods "
-                    f"(p{p_eq(trend[1])}).")
-                if trend[0] > 15:
-                    risks.append(f"Cost per period rises {trend[0]:.0f}% across the data; "
-                                 "check whether revenue rose with it.")
-        except Exception:
-            logger.warning("Cost growth analysis failed", exc_info=True)
 
 
 # ══════════════════════════════════════════════════════════
@@ -321,7 +469,19 @@ def _finance_cost_structure(df, cols, stats, insights, findings, risks, opps) ->
             or pick(df, "quantity", "units sold", kind="number") and pick(df, "price", kind="number")):
         return
     try:
-        pair = df[[rev_col, cost_col]].dropna()
+        from app.services.time_steps import steps_of
+        summary = summary_of(df)
+        steps = steps_of(df) if summary is None else None
+        pair, each, changes = df[[rev_col, cost_col]].astype(float), "record", None
+        if summary is not None:
+            # What a month costs whatever it sells is a question about the
+            # month, not about each region's line of it.
+            each = summary.unit
+            pair = pair.groupby(summary.at).sum(min_count=1).sort_index()
+            changes = pair.diff()[np.diff(pair.index.to_numpy(dtype=float), prepend=np.nan) == 1]
+        elif steps is not None:
+            changes = steps.changes(df, [rev_col, cost_col])
+        pair = pair.dropna()
         pair = pair[(pair[rev_col] > 0) & (pair[cost_col] >= 0)]
         n = len(pair)
         if n < MIN_N:
@@ -332,10 +492,23 @@ def _finance_cost_structure(df, cols, stats, insights, findings, risks, opps) ->
         if x.std() == 0 or y.std() == 0:
             return
 
-        fit = scipy_stats.linregress(x, y)
+        if changes is None:
+            fit, over = scipy_stats.linregress(x, y), ""
+            intercept, doubt = float(fit.intercept), float(fit.intercept_stderr)
+        else:
+            # Revenue and costs that both merely grow lie on a line as well:
+            # of rows that follow each other in time, does the cost change
+            # when the revenue does?
+            changes = changes.dropna()
+            if len(changes) < MIN_N - 1 or not (changes.std() > 0).all():
+                return
+            fit = scipy_stats.linregress(changes[rev_col], changes[cost_col])
+            over = (f", both as they change from one {steps.unit if steps else each} "
+                    "to the next")
+            intercept = float(y.mean() - fit.slope * x.mean())
+            doubt = float(fit.stderr * x.mean())
         r2 = float(fit.rvalue ** 2)
         slope = float(fit.slope)
-        intercept = float(fit.intercept)
 
         # A cost structure needs a line that fits, a variable rate between
         # 0 and 1 (cost rising with revenue but not faster than it), and a
@@ -343,7 +516,7 @@ def _finance_cost_structure(df, cols, stats, insights, findings, risks, opps) ->
         # describe a cost structure and no break-even is derivable.
         # An intercept that could be zero is no fixed cost either.
         if (r2 < 0.50 or fit.pvalue >= 0.05 or not (0 < slope < 1)
-                or intercept <= 2.6 * float(fit.intercept_stderr)):
+                or intercept <= 2.6 * doubt):
             return
 
         contribution_margin = 1.0 - slope
@@ -357,31 +530,31 @@ def _finance_cost_structure(df, cols, stats, insights, findings, risks, opps) ->
             f"Cost structure: {slope * 100:.0f}% of every unit of revenue is "
             f"consumed by variable cost, leaving a {contribution_margin * 100:.0f}% "
             f"contribution margin against {intercept:,.0f} of fixed cost per "
-            f"record (R²={r2:.2f}, n={n})"
+            f"{each} (R²={r2:.2f}, n={n})"
         )
         findings.append(
-            f"Break-even revenue: {breakeven:,.0f} per record — current mean is "
+            f"Break-even revenue: {breakeven:,.0f} per {each} — current mean is "
             f"{mean_rev:,.0f} ({headroom:+.0f}% against break-even)"
         )
 
         if headroom < 15:
             sev = "critical" if headroom < 0 else "high"
             risks.append(
-                f"Mean revenue per record sits {headroom:+.0f}% against an estimated "
+                f"Mean revenue per {each} sits {headroom:+.0f}% against an estimated "
                 f"break-even of {breakeven:,.0f}. At a {contribution_margin * 100:.0f}% "
                 f"contribution margin, a {abs(headroom) + 5:.0f}% revenue fall would "
-                "take the average record below cost."
+                f"take the average {each} below cost."
             )
             insights.append(build_insight(
                 title=f"Break-even at {breakeven:,.0f} vs {mean_rev:,.0f} mean revenue",
-                problem=f"Average revenue per record is {headroom:+.0f}% against the "
+                problem=f"Average revenue per {each} is {headroom:+.0f}% against the "
                         f"break-even implied by the fitted cost structure.",
                 cause=f"{slope * 100:.0f}% of revenue is absorbed by variable cost and "
-                      f"{intercept:,.0f} of cost per record does not move with trading. "
+                      f"{intercept:,.0f} of cost per {each} does not move with trading. "
                       "Which specific costs are genuinely fixed is not identifiable from "
                       "this data — the split is inferred from how cost moves with revenue, "
                       "not from a cost classification.",
-                evidence=f"OLS of {cost_col} on {rev_col}: slope={slope:.3f}, "
+                evidence=f"OLS of {cost_col} on {rev_col}{over}: slope={slope:.3f}, "
                          f"intercept={intercept:,.0f}, R²={r2:.2f}, p{p_eq(fit.pvalue)}, n={n}",
                 action=f"1. Reconcile the {intercept:,.0f} fixed estimate against the actual "
                        f"fixed-cost line items  2. Test the {contribution_margin * 100:.0f}% "
@@ -397,7 +570,7 @@ def _finance_cost_structure(df, cols, stats, insights, findings, risks, opps) ->
                 f"Operating leverage: with a {contribution_margin * 100:.0f}% contribution "
                 f"margin and break-even at {breakeven:,.0f}, each additional 10% of revenue "
                 f"above break-even adds roughly {mean_rev * 0.10 * contribution_margin:,.0f} "
-                "per record to profit — provided fixed cost holds."
+                f"per {each} to profit — provided fixed cost holds."
             )
     except Exception:
         logger.warning("Cost structure analysis failed", exc_info=True)
@@ -418,14 +591,8 @@ def _finance_margin_volatility(df, cols, stats, insights, findings, risks, opps)
     if not (rev_col and cost_col) or period is None:
         return
     try:
-        grouped = df[[rev_col, cost_col]].groupby(period).sum()
-        grouped = grouped[grouped[rev_col] > 0]
-        if len(grouped) < 6:      # fewer periods than this cannot show a pattern
-            return
-
-        margin = ((grouped[rev_col] - grouped[cost_col]) / grouped[rev_col] * 100)
-        margin = margin.replace([np.inf, -np.inf], np.nan).dropna()
-        if len(margin) < 6:
+        margin = _margins(df, cols)
+        if len(margin) < 6:       # fewer periods than this cannot show a pattern
             return
 
         mean_m = float(margin.mean())
@@ -435,9 +602,10 @@ def _finance_margin_volatility(df, cols, stats, insights, findings, risks, opps)
         cv = abs(sd_m / mean_m)
         lo, hi = float(margin.min()), float(margin.max())
         worst_period = period_name(margin.idxmin())
+        over = count(len(margin), period_word(period))
 
         findings.append(
-            f"Margin averages {mean_m:.1f}% across {len(margin)} periods but ranges "
+            f"Margin averages {mean_m:.1f}% across {over} but ranges "
             f"{lo:.1f}% to {hi:.1f}% (SD {sd_m:.1f}pp, CV {cv:.2f})"
         )
 
@@ -446,27 +614,30 @@ def _finance_margin_volatility(df, cols, stats, insights, findings, risks, opps)
         if mean_m < 0:
             lost = int((margin < 0).sum())
             risks.append(
-                f"The margin was negative in {lost} of {len(margin)} periods"
+                f"The margin was negative in {lost} of {over}"
                 + (", so the loss is not a one-off." if lost > len(margin) / 2 else "."))
+            return
+
+        if _margin_card(df, cols, margin, insights, risks, opps):
             return
 
         # A coefficient of variation above 0.30 means the period-to-period
         # swing is comparable to the margin itself.
         if cv > 0.30:
             risks.append(
-                f"Margin varies by {sd_m:.1f} percentage points between periods "
+                f"Margin varies by {sd_m:.1f} percentage points between {period_word(period)}s "
                 f"(CV {cv:.2f}); the {mean_m:.1f}% average is not a number to plan "
                 f"against. Weakest period: {worst_period} at {lo:.1f}%."
             )
             insights.append(build_insight(
-                title=f"Margin swings {lo:.1f}%–{hi:.1f}% across {len(margin)} periods",
+                title=f"Margin swings {lo:.1f}%–{hi:.1f}% across {over}",
                 problem=f"The {mean_m:.1f}% average margin is drawn from periods ranging "
                         f"{lo:.1f}% to {hi:.1f}%.",
                 cause="Period-to-period variation of this size usually traces to mix, "
                       "one-off costs or seasonality. Which of these applies is not "
                       "established by this data — it needs the period-level detail behind "
                       f"{worst_period}.",
-                evidence=f"n={len(margin)} periods, mean {mean_m:.1f}%, SD {sd_m:.1f}pp, "
+                evidence=f"n={over}, mean {mean_m:.1f}%, SD {sd_m:.1f}pp, "
                          f"CV {cv:.2f}, range {lo:.1f}%–{hi:.1f}%",
                 action=f"1. Open {worst_period} line by line against the strongest period  "
                        "2. Separate one-off from recurring items  3. Plan on the lower "
@@ -476,10 +647,10 @@ def _finance_margin_volatility(df, cols, stats, insights, findings, risks, opps)
                 severity="high" if cv > 0.50 else "warning",
                 category="finance_margin_stability",
             ))
-        else:
+        elif cv <= STEADY_CV:
             opps.append(
                 f"Margin is stable at {mean_m:.1f}% (SD {sd_m:.1f}pp across "
-                f"{len(margin)} periods), so it can be used as a planning assumption."
+                f"{over}), so it can be used as a planning assumption."
             )
     except Exception:
         logger.warning("Margin volatility analysis failed", exc_info=True)
@@ -490,79 +661,97 @@ def _finance_margin_volatility(df, cols, stats, insights, findings, risks, opps)
 # ══════════════════════════════════════════════════════════
 
 def _finance_loss_making_segments(df, cols, stats, insights, findings, risks, opps) -> None:
-    """Segments that lose money, sized against the total.
+    """Groups that lose money, sized against what the others earn.
 
     A profitable total routinely hides segments trading below cost. What
     matters is not that a segment is negative but how much of the group's
     profit it consumes, so the figure reported is the drag, not the rank.
     """
-    rev_col, cost_col, profit_col, cat_col = (
-        cols["rev"], cols["cost"], cols["profit"], cols["cat"])
-    if not cat_col:
-        return
     try:
-        if profit_col:
-            seg = df.groupby(cat_col)[profit_col].sum()
-        elif rev_col and cost_col:
-            g = df.groupby(cat_col)[[rev_col, cost_col]].sum()
-            seg = g[rev_col] - g[cost_col]
+        if cols["profit"]:
+            profit = df[cols["profit"]].astype(float)
+        elif cols["rev"] and cols["cost"]:
+            profit = df[cols["rev"]].astype(float) - df[cols["cost"]].astype(float)
         else:
             return
-
-        seg = seg.dropna()
-        if len(seg) < 2:
+        col, seg = _losing_groups(df, profit, cols["cat"])
+        if col is None:
             return
+        losers, earned = seg[seg < 0].sort_values(), float(seg[seg > 0].sum())
+        lost = float(-losers.sum())
+        share = lost / earned * 100
+        # "'Yes' loses 12,000" names nobody.
+        flags = {str(v).strip().lower() for v in seg.index} <= {"yes", "no", "y", "n", "true",
+                                                                "false", "0", "1", "0.0", "1.0"}
+        called = {k: f"'{col}: {k}'" if flags else f"'{k}'" for k in seg.index}
+        rows, each = df[col].value_counts(), row_word(df, col)
+        over = {k: count(int(rows.get(k, 0)), each) for k in losers.index}
+        worst = losers.index[0]
 
-        losers = seg[seg < 0].sort_values()
-        if losers.empty:
-            return
-
-        total_positive = float(seg[seg > 0].sum())
-        drag = float(-losers.sum())
-        if total_positive <= 0:
-            return
-        drag_pct = drag / total_positive * 100
-        # Below this the segment is a rounding error on the group result.
-        if drag_pct < 1.0:
-            return
-
-        worst = str(losers.index[0])
-        worst_val = float(losers.iloc[0])
-        n_rows = {str(k): int(v) for k, v in df[cat_col].value_counts().items()}
-
-        findings.append(
-            f"{len(losers)} of {len(seg)} segments trade below cost, together "
-            f"consuming {drag:,.0f} — {drag_pct:.0f}% of the profit the other "
-            f"segments generate. Largest: '{worst}' at {worst_val:,.0f}."
-        )
+        ranked = seg.sort_values(ascending=False)
+        shown = ranked if len(ranked) <= 5 else pd.concat([ranked.head(2), ranked.tail(3)])
+        findings.append("Profit by '{}': {}{}.".format(
+            col, ", ".join(f"{called[k]} {v:,.0f}" for k, v in shown.items()),
+            "" if len(ranked) <= 5 else " (the two highest and the three lowest of "
+            f"{len(ranked)})"))
         risks.append(
-            f"'{worst}' loses {abs(worst_val):,.0f} across "
-            f"{n_rows.get(worst, 0):,} records. Group profit is "
-            f"{drag_pct:.0f}% lower than the profitable segments alone would give."
+            f"{called[worst]} loses {-losers.iloc[0]:,.0f} across {over[worst]}. Group profit is "
+            f"{share:.0f}% lower than the profitable segments alone would give."
         )
         insights.append(build_insight(
-            title=f"{len(losers)} segments below cost, costing {drag:,.0f}",
-            problem=f"'{worst}' and {count(len(losers) - 1, 'other segment')} trade at a loss, "
-                    f"offsetting {drag_pct:.0f}% of the profit earned elsewhere."
-            if len(losers) > 1 else
-            f"'{worst}' trades at a loss of {abs(worst_val):,.0f}, offsetting "
-            f"{drag_pct:.0f}% of the profit earned elsewhere.",
-            cause="Whether these segments are structurally unprofitable or carrying "
-                  "allocated cost that belongs elsewhere is not answerable from this "
-                  "extract; it needs the allocation basis.",
-            evidence="; ".join(
-                f"'{k}': {float(v):,.0f} over {n_rows.get(str(k), 0):,} records"
-                for k, v in losers.head(4).items()),
-            action=f"1. Confirm how shared cost is allocated to '{worst}'  "
-                   "2. Separate genuinely loss-making volume from allocation effects  "
-                   "3. Decide price, cost or exit per segment — in that order",
-            impact=f"Eliminating the drag entirely would raise group profit by "
-                   f"{drag_pct:.0f}%, before any revenue lost with the segment.",
-            severity="critical" if drag_pct > 25 else "high" if drag_pct > 10 else "warning",
+            title=(f"{called[worst]} loses {lost:,.0f}, {share:.0f}% of what the others earn"
+                   if len(losers) == 1 else
+                   f"{len(losers)} of {len(seg)} '{col}' groups lose money: {lost:,.0f}, "
+                   f"{share:.0f}% of what the others earn"),
+            problem=(f"The other '{col}' groups earned {earned:,.0f}." if len(losers) == 1 else
+                     f"The largest loss is {-losers.iloc[0]:,.0f}, in {called[worst]}. The groups "
+                     f"that make a profit earned {earned:,.0f}."),
+            cause="Whether the loss is its own or comes from shared costs booked to it is not in "
+                  "the data." if len(losers) == 1 else
+                  "Whether the losses are their own or come from shared costs booked to them is "
+                  "not in the data.",
+            evidence="; ".join(f"{called[k]}: {v:,.0f} over {over[k]}"
+                               for k, v in losers.head(4).items()),
+            action=f"1. Confirm how shared cost is allocated to {called[worst]}  "
+                   f"2. Compare its prices and costs with those of {called[ranked.index[0]]}  "
+                   "3. Decide on price, cost or exit, in that order",
+            impact=(f"Without the loss the total profit would be {earned:,.0f} instead of "
+                    f"{earned - lost:,.0f}." if earned > lost else
+                    f"The losses turn a profit of {earned:,.0f} into a loss of "
+                    f"{lost - earned:,.0f}."),
+            severity="critical" if share > 25 else "high" if share > 10 else "warning",
             category="finance_segment_loss",
         ))
     except Exception:
         logger.warning("Loss-making segment analysis failed", exc_info=True)
+
+
+def _losing_groups(df, profit: pd.Series, first: Optional[str]):
+    """(column, the profit of each of its groups): the grouping whose
+    loss-making groups take the most of what the others earn; (None, None)
+    without one that matters. Only the category or department was looked at,
+    and a region that lost money for three years went without a finding.
+
+    Of twenty groups of a business that hardly earns anything several lose
+    money by chance alone: where the groups have rows enough to tell, their
+    profits must differ by more than that."""
+    from app.engines.domains.base import group_columns
+    from app.services.columns import _periods_from
+    found, times = (0.0, None, None), set(_periods_from(df)[1])
+    for col in dict.fromkeys(([first] if first else []) + group_columns(df)):
+        if col in times or is_calendar_number(col, df[col]):
+            continue
+        by = profit.groupby(df[col])
+        seg = by.sum(min_count=1).dropna()
+        earned, lost = float(seg[seg > 0].sum()), float(-seg[seg < 0].sum())
+        # Below 1% it is a rounding error on the total.
+        if len(seg) < 2 or earned <= 0 or lost / earned < 0.01:
+            continue
+        groups = [g.dropna().to_numpy() for _, g in by if g.notna().sum() >= 3]
+        if len(groups) >= 2 and scipy_stats.kruskal(*groups).pvalue >= HEADLINE_P:
+            continue
+        found = max(found, (lost / earned, col, seg), key=lambda f: f[0])
+    return found[1:]
 
 
 # ══════════════════════════════════════════════════════════
@@ -718,10 +907,11 @@ def _insights_finance(df: pd.DataFrame, stats: Dict, corrs: List) -> Dict:
     if "finance_segment_loss" in cats:
         actions.append("Confirm how shared cost is allocated to the loss-making segments "
                        "before deciding on price, cost or exit.")
-    if "finance_margin_stability" in cats:
+    if any(i.title.startswith("Margin swings") for i in insights):
         actions.append("Compare the weakest period with the strongest line by line, and "
                        "plan on the lower-quartile margin rather than the average.")
-    if "finance_trend" in cats:
+    if any(getattr(i, "category", "") == "finance_trend" and i.severity != "positive"
+           for i in insights):
         actions.append("Find which categories or products account for the fall in revenue.")
     if "finance_concentration" in cats:
         actions.append("Check how much of the largest category's revenue rests on a few "
@@ -734,4 +924,5 @@ def _insights_finance(df: pd.DataFrame, stats: Dict, corrs: List) -> Dict:
                        "standard price before sampling records.")
 
     return {"findings": findings[:8], "risks": risks[:5], "opportunities": opps[:4],
-            "actions": actions, "insights": insights}
+            "actions": actions, "insights": insights,
+            "compared": cols.get("told", set())}

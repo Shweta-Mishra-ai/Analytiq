@@ -721,15 +721,9 @@ def build_health_pdf(df: pd.DataFrame, niche: str, health: dict,
     # PAGE 5: CORRELATION + DISCLAIMER
     # ══════════════════════════════════════════════════════
     if len(_corr_cols) >= 2:
-        story.append(_section("Correlation Analysis"))
-        story.append(HRFlowable(width="100%", thickness=1.5, color=accent, spaceAfter=5))
-        story.append(Paragraph(
-            "Pairs of measures that move together (Spearman rank correlation). "
-            "A pair is listed when its rank correlation is at least 0.2 and its "
-            "p-value, adjusted for the number of pairs tested, is below 0.05. "
-            "Moving together is association; it does not show that one drives "
-            "the other.", ST["body"]))
-        story.append(Spacer(1, 3*mm))
+        # One block: its last line used to end up alone on a page.
+        part = [_section("Correlation Analysis"),
+                HRFlowable(width="100%", thickness=1.5, color=accent, spaceAfter=5)]
         try:
             # The helper the main report's correlations come from: Spearman,
             # each p adjusted for every pair tested. The table used to list
@@ -739,7 +733,17 @@ def build_health_pdf(df: pd.DataFrame, niche: str, health: dict,
             from app.engines.domains.base import correlations as _correlations
             from app.services.stat_guards import p_eq
             from app.services.wording import agree
-            tested = _correlations(df[_corr_cols], min_r=0.0)
+            tested = _correlations(df, min_r=0.0, of=_corr_cols)
+            step = tested[0]["step"] if tested else ""
+            part += [Paragraph(
+                "Pairs of measures that move together (Spearman rank correlation{}). "
+                "A pair is listed when its rank correlation is at least 0.2 and its "
+                "p-value, adjusted for the number of pairs tested, is below 0.05. "
+                "Moving together is association; it does not show that one drives "
+                "the other.".format(
+                    " of the changes from one {} to the next, because two lines that both rise "
+                    "over time look alike whatever they are about".format(step) if step else ""),
+                ST["body"]), Spacer(1, 3*mm)]
             pairs = [c for c in tested if abs(c["r"]) >= 0.2 and c.get("significant")]
             if pairs:
                 thl = ParagraphStyle("cth", fontName=_BB, fontSize=8, textColor=white)
@@ -771,7 +775,7 @@ def build_health_pdf(df: pd.DataFrame, niche: str, health: dict,
                     ("RIGHTPADDING",  (0,0),(-1,-1), 6),
                     ("LINEBELOW",     (0,0),(-1,-1), 0.3, border),
                 ]))
-                story.append(corr_tbl)
+                part.append(corr_tbl)
                 n_ok, n_all = len(pairs), len(tested)
                 more = "; the 8 strongest are shown" if n_ok > 8 else ""
                 if n_all == 1:
@@ -785,19 +789,19 @@ def build_health_pdf(df: pd.DataFrame, niche: str, health: dict,
                     note += (" A rank correlation of 0.99 or more usually means one "
                              "column restates the other (a copy, a unit conversion or "
                              "a running total): keep only one of the two in any model.")
-                story.append(Spacer(1, 2*mm))
-                story.append(Paragraph(note, ST["sm"]))
+                part += [Spacer(1, 2*mm), Paragraph(note, ST["sm"])]
             elif tested:
-                story.append(Paragraph(
+                part.append(Paragraph(
                     "No pair of measures has a rank correlation of at least 0.2 "
                     "that is larger than chance, once p-values are adjusted for "
                     "the number of pairs tested.", ST["body"]))
             else:
-                story.append(Paragraph(
+                part.append(Paragraph(
                     "Correlation needs at least 10 rows with values in both "
                     "measures; no pair has that many.", ST["body"]))
         except Exception:
             logger.warning("Health Report section failure", exc_info=True)
+        story.append(KeepTogether(part))
 
     # ══════════════════════════════════════════════════════
     # RECOMMENDED ACTIONS

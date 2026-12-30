@@ -256,24 +256,28 @@ def _correlation(df, p):
             f"fewer than two different values on the {n:,} rows where both are filled."))
     # Rank correlation, as the pages and the report quote it. Pearson's gave
     # the same two columns a second figure.
-    from scipy.stats import spearmanr
-    r, p_val  = (float(x) for x in spearmanr(both[a].astype(float), both[b].astype(float)))
+    from app.engines.domains.base import correlation, from_one_to_the_next
+    r, p_val, n, pair = correlation(df, a, b)
+    over = from_one_to_the_next(pair)
+    why  = (" Their changes are compared, because two lines that both rise over time look alike "
+            "whatever they are about." if over else "")
     if n < 10:
         # Three points in a row are in order one time in three by chance.
         text = (f"There is no reliable link between {a} and {b} in this data: {n:,} rows are "
                 f"too few to tell one from chance (r = {r:.2f}).")
     elif p_val >= 0.05:
         # r = 0.45 on five rows is chance; the size alone was reported.
-        text = (f"There is no reliable link between {a} and {b} in this data "
-                f"(r = {r:.2f}, p = {p_val:.2f}, {n:,} rows).")
+        text = (f"There is no reliable link between {a} and {b} in this data"
+                f"{over and ' in how they change' + over} "
+                f"(r = {r:.2f}, p = {p_val:.2f}, {n:,} rows).{why}")
     elif abs(r) < 0.2:
         text = (f"{a} and {b} are barely related in this data (r = {r:.2f}, "
                 f"{n:,} rows).")
     else:
         how = "closely" if abs(r) > 0.7 else "somewhat" if abs(r) > 0.4 else "slightly"
         way = "rise together" if r > 0 else "move in opposite directions"
-        text = (f"{a} and {b} {way} {how} (r = {r:.2f}, {n:,} rows). That is a link, "
-                f"not proof that one causes the other.")
+        text = (f"{a} and {b} {way} {how}{over} (r = {r:.2f}, {n:,} rows). That is a link, "
+                f"not proof that one causes the other.{why}")
     return ToolResult(success=True, text_output=text)
 
 
@@ -370,8 +374,8 @@ def _plot_heatmap(df, p):
     from app.engines.domains.base import correlations
     from app.engines.story_engine import is_obvious_pair
     cols   = _measures(df)[:12]
-    figure = chart_engine.make_heatmap(df[cols])
-    linked = [e for e in correlations(df[cols], min_r=0.2) if e["significant"]]
+    figure = chart_engine.make_heatmap(df, cols)
+    linked = [e for e in correlations(df, min_r=0.2, of=cols) if e["significant"]]
     told   = [e for e in linked if not is_obvious_pair(e["col_a"], e["col_b"])
               and abs(e["r"]) < 0.99]
     text   = ("The closest link that does not follow from what the columns are is between "

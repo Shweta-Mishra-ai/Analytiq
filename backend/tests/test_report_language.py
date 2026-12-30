@@ -294,3 +294,19 @@ def test_a_full_stop_in_a_name_does_not_end_the_sentence(client):
     assert missing == []
     # The mark that stands for these full stops while text is taken apart.
     assert "\u2024" not in english + hindi and "ABC Pvt. Ltd." in hindi
+
+
+def test_a_sentence_that_ends_in_a_figure_is_no_numbered_step():
+    """"… 1,363 over the last 6. The data shows the rise" was cut before its
+    "6." as if a sixth step began there, and came out scrambled."""
+    text = ("Tickets: 1,021 on average over the first 6 months, 1,363 over the last 6. "
+            "The data shows the rise, not its cause.")
+    with i18n.use_language("hi", protected=["Tickets"]):
+        i18n.clear_misses()
+        assert i18n.tr(text) == ("Tickets: पहले 6 महीनों में औसतन 1,021, आख़िरी 6 में 1,363। "
+                                 "डेटा बढ़त दिखाता है, उसका कारण नहीं।")
+        assert dict(i18n.misses()) == {}
+    assert i18n.numbered_steps("1. Look over the last 6. Then stop  2. 'X' next  3. Go on") == [
+        "Look over the last 6. Then stop", "'X' next", "Go on"]
+    assert i18n.numbered_steps("Compare the last 6. The rest can wait.") == [
+        "Compare the last 6. The rest can wait."]

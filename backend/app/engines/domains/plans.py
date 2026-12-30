@@ -30,8 +30,8 @@ import pandas as pd
 
 from app.engines.domains.base import build_insight, is_id_column, measure_columns
 from app.services.columns import (
-    NOT_THIS_PERIOD, PLANS, RATES, RUNNING, covered, event_date, named, period_name, periods, pick,
-    revenue_column, words)
+    NOT_THIS_PERIOD, PLANS, RATES, RUNNING, covered, dated, event_date, named, period_name, periods,
+    pick, revenue_column, words)
 from app.services.stat_guards import p_eq, same_ratio
 
 logger = logging.getLogger(__name__)
@@ -335,7 +335,7 @@ def readable(df: pd.DataFrame, otherwise: int = 0) -> Tuple[pd.DataFrame, Option
     was left out in a sentence each). Every engine adds up and averages what it
     is given: a year's budget "fell to 0" in the months to come, and revenue
     and costs made one total of which revenue was 55%."""
-    df, ahead = so_far(df)
+    df, ahead = so_far(dated(df))
     found = plan_of(df, otherwise)
     if found is not None and found.lines:
         df = df.drop(columns=[found.plan, found.result])

@@ -210,9 +210,9 @@ SALES = Blueprint(
         Section("plan", "Targets & Pipeline",
                 "What was planned, what is closed and what is still open.",
                 ("target", "pipeline_attainment", "pipeline_risk")),
-        Section("conversion", "Win Rates & Conversion",
-                "What converts, and whether differences between people "
-                "and segments are larger than deal volume explains.",
+        Section("conversion", "Reps & Win Rates",
+                "How people and segments compare, and whether the gaps are "
+                "larger than chance.",
                 ("sales_rep_performance", "rep_performance", "conversion")),
         Section("velocity", "Pipeline Velocity",
                 "How long deals take, and what separates the ones that "

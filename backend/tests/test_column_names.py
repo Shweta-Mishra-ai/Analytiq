@@ -187,7 +187,7 @@ def test_a_month_name_with_its_year_is_one_period():
     assert p.nunique() == 36 and p.is_monotonic_increasing
     text = " ".join(generate_story(df).key_findings)
     # Twelve months were added up across three years before.
-    assert "36 periods" in text and "Dec" not in df["Month"].astype(str).iloc[0]
+    assert "36 months" in text and "Dec" not in df["Month"].astype(str).iloc[0]
 
 
 def test_the_last_month_of_a_long_monthly_file_is_kept():

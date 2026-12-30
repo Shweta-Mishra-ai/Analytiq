@@ -17,7 +17,7 @@ inference, so it is reported as such.
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import List, Optional
 
 import numpy as np
@@ -25,8 +25,8 @@ import pandas as pd
 
 from app.services.columns import (
     covered, customer_column, discount_rate, event_date, money_column, named, order_column, pick,
-    profit_column)
-from app.services.stat_guards import HEADLINE_P
+    profit_column, summary_of)
+from app.services.stat_guards import HEADLINE_P, series_move
 
 logger = logging.getLogger(__name__)
 
@@ -161,7 +161,21 @@ def period_bounds(dates: pd.Series):
     return None
 
 
-def _periods(dates: pd.Series, bounds=None):
+def _summed(summary):
+    """(current rows, prior rows, label, prior label) of a sheet of totals
+    without dates: its latest quarters, year or months against the ones
+    before. None when it has too few."""
+    end, at = int(summary.at.max()), summary.at
+    for k, label in {"month": ((12, "12 months to {}"), (3, "3 months to {}")),
+                     "quarter": ((4, "4 quarters to {}"),), "year": ((1, "year {}"),)}[summary.unit]:
+        cur, pri = summary.last(k), summary.last(k, before=k)
+        if cur is not None and pri is not None and (k != 3 or at.nunique() >= 6):
+            return (cur.fillna(False).astype(bool), pri.fillna(False).astype(bool),
+                    label.format(summary.names[end]), label.format(summary.names[end - k]))
+    return None
+
+
+def _periods(dates: pd.Series, bounds=None, summary=None):
     """(current mask, prior mask, label, prior label) over `dates`, for the
     given bounds or the ones these dates allow. A filtered view passes the
     whole dataset's bounds: its own last row may fall a few days short of a
@@ -174,7 +188,13 @@ def _periods(dates: pd.Series, bounds=None):
     d = pd.to_datetime(dates, errors="coerce")
     cur = (d >= cut) & (d < end)
     pri = (d >= start) & (d < cut)
-    if cur.sum() < 10 or pri.sum() < 10:
+    if summary is not None:
+        # One quarter against another says nothing of the year.
+        if summary.unit != "month" and not label.startswith("12"):
+            return None
+        if summary.at[cur].nunique() != summary.at[pri].nunique():
+            return None                                  # a month is missing
+    elif cur.sum() < 10 or pri.sum() < 10:
         return None
     return cur, pri, label, prior_label
 
@@ -211,6 +231,7 @@ def build_scorecard(df: pd.DataFrame, bounds=None, filtered: bool = False) -> Sc
     from app.engines.transactions import cancellation_mask
     order = order_column(df, exclude=(customer,))
     sc.date_col = event_date(df)
+    summary = summary_of(df)
 
     data = df.copy()
     data[rev] = pd.to_numeric(data[rev], errors="coerce")
@@ -236,11 +257,15 @@ def build_scorecard(df: pd.DataFrame, bounds=None, filtered: bool = False) -> Sc
                 out["Profit margin"] = ("pct", p / r_rec)
         # A cancellation invoice is not an order: counting "C489449" beside
         # 489449 put orders down 10% in a year they fell 4%.
-        n_orders = part.loc[~part["_cancel"], order].nunique() if order else len(part)
-        out["Orders" if order else "Records"] = ("count", float(n_orders))
+        # A row of monthly totals is no record of a sale: "Records 12,
+        # revenue per record 118,000" was said of a year.
+        n_orders = (part.loc[~part["_cancel"], order].nunique() if order else
+                    summary.at[part.index].nunique() if summary else len(part))
+        out["Orders" if order else summary.unit.capitalize() + "s" if summary else "Records"] = (
+            "count", float(n_orders))
         if n_orders:
-            out["Average order value" if order else label + " per record"] = (
-                "money", r / n_orders)
+            out["Average order value" if order else "{} per {}".format(
+                label, summary.unit if summary else "record")] = ("money", r / n_orders)
         if customer:
             out["Customers"] = ("count", float(
                 part.loc[~part["_cancel"], customer].nunique()))
@@ -264,20 +289,31 @@ def build_scorecard(df: pd.DataFrame, bounds=None, filtered: bool = False) -> Sc
                 "'{}' is recorded on {:.0f}% of rows; profit and margin are computed on "
                 "those rows only.".format(profit, sc.profit_coverage * 100))
 
-    periods = _periods(data[sc.date_col], bounds) if sc.date_col else None
+    if summary is not None:
+        summary = replace(summary, at=summary.at[data.index])
+    periods = (_periods(data[sc.date_col], bounds, summary) if sc.date_col else
+               _summed(summary) if summary and not filtered else None)
     if periods:
         cur_mask, pri_mask, sc.period, sc.prior_period = periods
         cur, pri = figures(data[cur_mask]), figures(data[pri_mask])
+        if summary is not None:
+            # As many months in the one as in the other, by construction:
+            # "Months 3 | 3 | 0.0%" tells nothing, nor does a year per year.
+            cur.pop(summary.unit.capitalize() + "s", None)
+            if summary.unit == "year":
+                cur.pop("{} per year".format(label), None)
         sc.metrics = [Metric(k, kind, v, pri.get(k, (kind, None))[1])
                       for k, (kind, v) in cur.items()]
     else:
         sc.metrics = [Metric(k, kind, v) for k, (kind, v) in figures(data).items()]
     if planned is not None and planned.result == rev and not planned.lines:
-        start, cut, end = (bounds or period_bounds(data[sc.date_col]))[:3] if periods else (None,) * 3
-        share = planned.share(cut, end)
+        if periods and sc.date_col:
+            start, cut, end = (bounds or period_bounds(data[sc.date_col]))[:3]
+            share, before = planned.share(cut, end), planned.share(start, cut)
+        else:
+            share, before = None if periods else planned.share(), None
         if share is not None:
-            sc.metrics.insert(1, Metric(planned.reached, "pct", share,
-                                        planned.share(start, cut) if periods else None))
+            sc.metrics.insert(1, Metric(planned.reached, "pct", share, before))
     pairs = _definitions(
         sc, rev, profit, order, customer, qty, disc,
         bool(order) and bool(data["_cancel"].any()), bool(periods))
@@ -287,7 +323,7 @@ def build_scorecard(df: pd.DataFrame, bounds=None, filtered: bool = False) -> Sc
     sc.sources = dict(pairs)
 
     try:
-        _messages(sc, data, rev, profit, disc, customer, periods)
+        _messages(sc, data, rev, profit, disc, customer, periods, summary)
     except Exception:
         logger.warning("scorecard messages failed", exc_info=True)
     # The state of the business first (revenue and its change), then the
@@ -346,8 +382,8 @@ def _definitions(sc, rev, profit, order, customer, qty, disc, cancels: bool,
     return out
 
 
-def _messages(sc, data, rev, profit, disc, customer, periods):
-    from app.engines.chart_exporter import fmt
+def _messages(sc, data, rev, profit, disc, customer, periods, summary=None):
+    from app.engines.chart_exporter import fmt, fmt_pair
     total = max(sc.total_revenue, 1e-9)
     by = {m.label: m for m in sc.metrics}
 
@@ -355,7 +391,7 @@ def _messages(sc, data, rev, profit, disc, customer, periods):
     r = by.get(sc.revenue_label)
     if r and r.change is not None:
         up = r.change >= 0
-        detail = "{} against {} in the {}.".format(fmt(r.value), fmt(r.prior), sc.prior_period)
+        detail = "{} against {} in the {}.".format(*fmt_pair(r.value, r.prior), sc.prior_period)
         pm = by.get("Profit margin")
         if pm and pm.change is not None:
             detail += (" Profit margin held at {:.1f}%.".format(pm.value * 100)
@@ -367,7 +403,7 @@ def _messages(sc, data, rev, profit, disc, customer, periods):
             # Volume or value: the first question about any revenue change.
             detail += " Orders {} and average order value {}.".format(
                 _by_how_much(o.change), _by_how_much(aov.change))
-        e = _growth_drivers(data, rev, periods)
+        e = _growth_drivers(data, rev, periods, summary)
         drivers = " ".join(e.sentences[1:]) if e else ""
         if drivers:
             detail += " " + drivers
@@ -393,8 +429,8 @@ def _messages(sc, data, rev, profit, disc, customer, periods):
         # Is the change real? Not tested, a 10% fall in random data and one
         # 400,000 order that made a flat year read "grew 42%" were both
         # the report's first message.
-        whale = _single_record(data, rev, periods, sc.date_col)
-        pair = _monthly_pair(data, rev, sc.date_col, periods)
+        whale = _single_record(data, rev, periods, sc.date_col) if summary is None else None
+        pair = _monthly_pair(data, rev, sc.date_col, periods, summary)
         # Naming one month needs enough records in each period for a month
         # to mean something: on 10 against 13 records it named "Jul 2025,
         # 119% of the change", which was chance.
@@ -437,12 +473,11 @@ def _messages(sc, data, rev, profit, disc, customer, periods):
             kind = "info"
         elif not drivers and pair:
             p_value = _change_p_value(*pair)
-            if p_value is not None and p_value >= 0.05:
+            if p_value is not None and p_value >= 0.05 and not goes_on(pair, summary):
                 title += ", within its usual swings"
-                detail = ("A change this size is within what this data's month-to-month "
-                          "swings produce (p={:.2f}); treat it as a fluctuation, not a trend, "
-                          "until more months confirm it. ").format(p_value) + detail
-                action = "Watch the next months before acting on this change."
+                unit = summary.unit if summary else "month"
+                detail = within_swings(p_value, unit) + " " + detail
+                action = "Watch the next {}s before acting on this change.".format(unit)
                 kind = "info"
         sc.messages.append(Message(
             title=title, detail=detail, action=action,
@@ -582,9 +617,15 @@ def _single_record(data, rev, periods, date_col):
     return v, when or "one date", v / abs(delta), without * 100
 
 
-def _monthly_pair(data, rev, date_col, periods):
+def _monthly_pair(data, rev, date_col, periods, summary=None):
     """(current months, prior months, whole history) as monthly totals, or
-    None. Months without a row count as zero."""
+    None. Months without a row count as zero. Of a `summary`, by its own
+    months, quarters or years."""
+    if periods and summary is not None:
+        def totals(rows):
+            return data.loc[rows, rev].groupby(summary.at[rows]).sum().astype(float)
+        return (totals(periods[0]), totals(periods[1]),
+                totals(pd.Series(True, index=data.index)))
     if not periods or not date_col or date_col not in data.columns:
         return None
     frame = pd.DataFrame({"m": pd.to_datetime(data[date_col], errors="coerce").dt.to_period("M"),
@@ -654,7 +695,7 @@ def _change_p_value(c: pd.Series, p: pd.Series, history: pd.Series) -> Optional[
     The t distribution was fitted to 200,000 simulated histories of each
     length from 6 to 48 months."""
     from scipy import stats as st
-    if len(c) == len(p) == 12:
+    if len(c) == len(p) and len(c) in (4, 12):         # four quarters against four
         d = c.to_numpy() - p.to_numpy()
         sd = float(np.std(d, ddof=1))
         if sd <= 0:
@@ -670,6 +711,8 @@ def _change_p_value(c: pd.Series, p: pd.Series, history: pd.Series) -> Optional[
             return None
         z = (float(c.sum()) - float(p.sum())) / (sigma * np.sqrt(len(c) + len(p)))
         return float(2 * st.t.sf(abs(z), df=len(diffs) / 2.2))
+    if min(len(c), len(p)) < 2:
+        return None
     res = st.ttest_ind(c.to_numpy(), p.to_numpy(), equal_var=False)
     return float(res.pvalue) if np.isfinite(res.pvalue) else None
 
@@ -690,7 +733,26 @@ def _lead_segment(e, up: bool):
     return e.where.column, str(c.segment), float(c.share), inner
 
 
-def _growth_drivers(data, rev, periods):
+def within_swings(p_value: float, unit: str = "month") -> str:
+    """What is said of a change no larger than the periods vary by themselves."""
+    return ("A change this size is within what this data's {0}-to-{0} swings produce "
+            "(p={1:.2f}); treat it as a fluctuation, not a trend, until more {0}s "
+            "confirm it.").format(unit, p_value)
+
+
+def goes_on(pair, summary=None) -> bool:
+    """Whether a change goes the way the whole line has gone. Then it is no
+    fluctuation, however small: a sheet that rose 58% in ten years said of
+    its last year "a fluctuation, not a trend"."""
+    c, p, history = pair
+    line = history.loc[:c.index[-1]]
+    if summary is None:
+        line = line.iloc[1:]                       # the first month may be a part of one
+    move = series_move(line.to_numpy(dtype=float))
+    return move is not None and (move.last > move.first) == (float(c.sum()) > float(p.sum()))
+
+
+def _growth_drivers(data, rev, periods, summary=None):
     """Where the change came from: the grouping in which the fewest segments
     carry it, each segment's change tested against chance, and one level
     down inside the segment that moved most (engines/change_drivers.py).
@@ -701,7 +763,7 @@ def _growth_drivers(data, rev, periods):
     from app.engines.change_drivers import explain_periods
     try:
         e = explain_periods(data, rev, periods[0], periods[1], periods[2], periods[3],
-                            where_only=True)
+                            where_only=True, summary=summary)
     except Exception:
         logger.warning("change explanation failed", exc_info=True)
         return None

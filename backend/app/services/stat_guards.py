@@ -218,10 +218,11 @@ def fit_trend(dates, values) -> Optional[Trend]:
     d = pd.Series(dates)
     known = v.notna() & np.isfinite(v) & d.notna()
     v, d = v[known], d[known]
-    if len(v) < MIN_N:
-        return None
     if getattr(d.dt, "tz", None) is not None:
         d = d.dt.tz_localize(None)
+    # Twelve monthly totals are twelve points, not a sample of twelve.
+    if len(v) < (MIN_PERIODS if d.dt.to_period("M").is_unique else MIN_N):
+        return None
     for unit, freq in (("month", "M"), ("week", "W"), ("day", "D")):
         g = v.groupby(d.dt.to_period(freq)).agg(["mean", "size", "sum"])
         if len(g) >= MIN_PERIODS:
@@ -260,6 +261,8 @@ class Move:
     last: float
     ends: int
     pct: Optional[float]     # None where a percentage would mean nothing
+    p: float = 0.0
+    r2: float = 1.0
 
 
 def series_move(values) -> Optional[Move]:
@@ -279,7 +282,7 @@ def series_move(values) -> Optional[Move]:
         else abs(last - first) >= MIN_MOVE_SD * float(y.std())
     if not (fit.pvalue < TREND_P and far and (last > first) == (fit.slope > 0)):
         return None
-    return Move(first, last, ends, pct)
+    return Move(first, last, ends, pct, float(fit.pvalue), float(fit.rvalue ** 2))
 
 
 def value_gap(here: np.ndarray, rest: np.ndarray) -> Optional[Tuple[float, Optional[dict]]]:

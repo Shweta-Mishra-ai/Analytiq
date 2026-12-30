@@ -144,14 +144,14 @@ def generate_insights(df: pd.DataFrame) -> List[Dict]:
             logger.warning("generate_insights: suppressed exception", exc_info=True)
 
     # ── 4. Strong correlation ─────────────────────────────
-    from app.engines.domains.base import correlations
+    from app.engines.domains.base import correlations, from_one_to_the_next
     from app.engines.story_engine import _first_meaningful_corr
     best = _first_meaningful_corr(correlations(df))
     if best:
         insights.append({
             "title": f"Strong correlation: '{best['col_a']}' & '{best['col_b']}'",
-            "body":  (f"These columns are {best['direction']}ly correlated "
-                      f"(r = {best['r']:.2f})."),
+            "body":  (f"These columns are {best['direction']}ly correlated"
+                      f"{from_one_to_the_next(best)} (r = {best['r']:.2f})."),
             "type":  "info",
             "icon":  "🔗"
         })

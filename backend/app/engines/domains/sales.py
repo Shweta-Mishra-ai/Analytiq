@@ -14,7 +14,8 @@ from app.engines.domains.sales_performance import find_rep_col, run_sales_perfor
 from app.engines.domains.separates import describe, factors, where_to_look
 from app.engines.industry_benchmarks import lookup_benchmark
 from app.services.columns import (cost_column, customer_column, named,
-                                  order_column, pick, profit_column, revenue_column, words)
+                                  order_column, pick, profit_column, revenue_column, row_word,
+                                  summary_of, words)
 from app.services.stat_guards import gap_pct as pct_gap
 
 logger = logging.getLogger(__name__)
@@ -149,7 +150,8 @@ def _insights_sales(df: pd.DataFrame, stats: Dict, corrs: List) -> Dict:
     is_pipeline = pipeline.usable
 
     # ── Revenue Analysis ───────────────────────────────────
-    if rev_col and rev_col in stats and not is_pipeline:
+    # A row of monthly totals is no sale: it has no typical size.
+    if rev_col and rev_col in stats and not is_pipeline and summary_of(df) is None:
         unit, sizes = _sizes(df, rev_col)
         skew, mean, med = float(sizes.skew()), float(sizes.mean()), float(sizes.median())
 
@@ -232,7 +234,9 @@ def _insights_sales(df: pd.DataFrame, stats: Dict, corrs: List) -> Dict:
             # A gap that turns round within each product line comes from what
             # each region sells: the general engine says so.
             from app.engines.domains.general import _reverses_within
+            # In a sheet of totals the region that sells less is a smaller one.
             if significant and bot_med > 0 and gap_pct is not None and gap_pct >= 10 and \
+                    summary_of(df) is None and \
                     not _reverses_within(df, {"cat": region_col, "num": rev_col,
                                               "hi_key": str(top_r), "lo_key": str(bottom_r)}):
                 compared.add((region_col, rev_col))
@@ -241,11 +245,9 @@ def _insights_sales(df: pd.DataFrame, stats: Dict, corrs: List) -> Dict:
                 more = ("{:.1f} times as much".format(top_med / bot_med) if gap_pct >= 100 else
                         "{:.0f}% more".format(gap_pct))
                 insights.append(build_insight(
-                    title="'{}' sells {} per record as '{}': a median of {} against {}".format(
-                        top_r, more, bottom_r, _fmt_money(top_med), _fmt_money(bot_med))
-                          if gap_pct >= 100 else
-                          "'{}' sells {} per record than '{}': a median of {} against {}".format(
-                        top_r, more, bottom_r, _fmt_money(top_med), _fmt_money(bot_med)),
+                    title="'{}' sells {} per record {} '{}': a median of {} against {}".format(
+                        top_r, more, "as" if gap_pct >= 100 else "than", bottom_r,
+                        _fmt_money(top_med), _fmt_money(bot_med)),
                     problem="The typical record in '{}' is {:.0f}% smaller than in '{}'.".format(
                         bottom_r, (1 - bot_med / top_med) * 100, top_r),
                     cause="A gap this size is statistically unlikely to be chance ({}). "
@@ -256,15 +258,15 @@ def _insights_sales(df: pd.DataFrame, stats: Dict, corrs: List) -> Dict:
                            "sizes, customers  2. Check whether the gap holds within each "
                            "product  3. Try in '{}' what turns out to work elsewhere".format(
                                top_r, bottom_r, bottom_r),
-                    impact="If its typical record were as large as the typical record overall, "
-                           "the {:,} records of '{}' would bring in about {} more.".format(
+                    impact="At the overall median per record, the {:,} records of '{}' would "
+                           "bring in about {} more.".format(
                                bot_n, bottom_r, _fmt_money(opp_value)) if opp_value > 0 else "",
                     severity="warning",
                     category="regional"
                 ))
                 if opp_value > 0:
-                    opps.append("Records in '{}' as large as the typical one overall would bring "
-                                "in about {} more ({:,} records).".format(
+                    opps.append("At the overall median per record, '{}' would bring in about "
+                                "{} more ({:,} records).".format(
                                     bottom_r, _fmt_money(opp_value), bot_n))
             # By what each sold, not by which has the largest typical record:
             # one region with 80% of revenue in small orders went unseen, over
@@ -381,6 +383,7 @@ def _insights_sales(df: pd.DataFrame, stats: Dict, corrs: List) -> Dict:
             compared.add((rep_col, rev_col))
         if (len(rep_perf) >= 4 and rep_p is not None and rep_p < HEADLINE_P
                 and rep_perf["median"].min() > 0):
+            each      = row_word(df, rep_col)
             n_reps    = len(rep_perf)
             top_q     = rep_perf.head(max(1, n_reps // 4))
             bot_q     = rep_perf.tail(max(1, n_reps // 4))
@@ -397,28 +400,26 @@ def _insights_sales(df: pd.DataFrame, stats: Dict, corrs: List) -> Dict:
             bot_recs  = int(bot_q["count"].sum())
             coach_val = max(0.0, (team_med - bot_med)) * bot_recs
 
-            few = n_reps < 8      # a "quartile" of four reps is one person
-            top_lbl, bot_lbl = (("the highest rep", "the lowest") if few
-                                else ("top-quartile reps", "the bottom quartile"))
+            few = n_reps < 8      # a "quarter" of four reps is one person
+            top_lbl, bot_lbl = (("'{}'".format(top_q.index[0]), "'{}'".format(bot_q.index[-1]))
+                                if few else ("the top quarter of reps", "the bottom quarter"))
             insights.append(build_insight(
-                title=("Rep Performance Spread: Highest Rep {:.1f}x the Lowest" if few else
-                       "Rep Performance Spread: Top Quartile {:.1f}x the Bottom").format(spread),
-                problem="{} post a median of {:,.0f} vs {:,.0f} for {} ({:.1f}x; "
-                        "Kruskal-Wallis p{}).".format(
-                            top_lbl[0].upper() + top_lbl[1:], top_med, bot_med, bot_lbl,
-                            spread, p_eq(rep_p)),
-                cause="Consistent spreads this wide usually reflect skill, territory "
-                      "quality, or account mix differences — confirm which before acting.",
-                evidence="{} reps with >=3 records. Top 20% of reps generate {:.0f}% of "
-                         "revenue. Team median per record={:,.0f}.".format(
-                             n_reps, top20_share, team_med),
-                action="1. Shadow top-quartile reps — capture what they do differently  "
-                       "2. Targeted coaching for the bottom quartile  "
-                       "3. Check territory/account balance before attributing to skill",
-                impact="If their typical record were as large as the team's, the {:,} records of "
-                       "{} would bring in about {} more.".format(
-                           bot_recs, bot_lbl if few else "the bottom quartile", _fmt_money(coach_val))
-                       if coach_val > 0 else "",
+                title="{} sells {:.1f} times as much per {} as {}".format(
+                    top_lbl[0].upper() + top_lbl[1:], spread, each, bot_lbl),
+                problem="The median {} brings {:,.0f} for {} and {:,.0f} for {} "
+                        "(Kruskal-Wallis p{}).".format(
+                            each, top_med, top_lbl, bot_med, bot_lbl, p_eq(rep_p)),
+                cause="Skill, territory and the mix of accounts can each cause such a gap. "
+                      "The data does not say which.",
+                evidence="{} reps with 3 or more {}s. Top 20% of reps generate {:.0f}% of "
+                         "revenue. Team median per {}: {:,.0f}.".format(
+                             n_reps, each, top20_share, each, team_med),
+                action="1. Compare territories and accounts before putting the gap down to "
+                       "skill  2. Find out what the best reps do differently  "
+                       "3. Coach the weakest reps on it",
+                impact="At the team's median per {}, the {:,} {}s of {} would bring in about "
+                       "{} more.".format(each, bot_recs, each, bot_lbl,
+                                         _fmt_money(coach_val)) if coach_val > 0 else "",
                 severity="warning" if spread >= 2 else "info",
                 category="rep_performance"
             ))
@@ -426,9 +427,9 @@ def _insights_sales(df: pd.DataFrame, stats: Dict, corrs: List) -> Dict:
                 risks.append("Revenue concentrated in a few reps: top 20% drive {:.0f}% of "
                              "sales — key-person risk if any leave.".format(top20_share))
             if coach_val > 0:
-                opps.append("Records of the weakest reps as large as the team's typical one would "
-                            "bring in about {} more ({:,} records).".format(
-                                _fmt_money(coach_val), bot_recs))
+                opps.append("At the team's median per {}, the weakest reps would bring in about "
+                            "{} more ({:,} {}s).".format(each, _fmt_money(coach_val), bot_recs,
+                                                         each))
 
     # ── Sales Cycle Length (derived from date columns) ──────
     _sales_cycle_insights(df, insights, findings, risks, opps)

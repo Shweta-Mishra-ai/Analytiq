@@ -415,41 +415,47 @@ def _effect_label(r: float) -> str:
 MAX_LISTED = 30
 
 
-def analyze_relationships(df: pd.DataFrame) -> Tuple[List[BivariateResult], int, int]:
+def analyze_relationships(df: pd.DataFrame, measures: Optional[List[str]] = None
+                          ) -> Tuple[List[BivariateResult], int, int]:
     """The strongest relationships between measures; how many pairs were
-    tested; how many move together by more than chance.
+    tested; how many move together by more than chance. `df` is the whole
+    table: its dates say whether the rows follow each other in time.
 
     The same correlations as the report's: this page had a calculation of its
     own, which compared each column only with the next seven, so the closest
     pair of a wide table could go unseen."""
-    from app.engines.domains.base import correlations
-    pairs = correlations(df, min_r=0.0)
+    from app.engines.domains.base import correlations, from_one_to_the_next
+    pairs = correlations(df, min_r=0.0, of=measures)
     out = []
     for e in pairs[:MAX_LISTED]:
         res = BivariateResult(
-            col_a=e["col_a"], col_b=e["col_b"], test_name="Spearman rank correlation",
+            col_a=e["col_a"], col_b=e["col_b"],
+            test_name="Spearman rank correlation" + (" of the changes" if e["step"] else ""),
             statistic=e["r"], p_value=e["q"], is_significant=e["significant"],
             effect_size=abs(e["r"]), effect_label=_effect_label(e["r"]))
-        _describe_correlation(res)
+        _describe_correlation(res, from_one_to_the_next(e))
         out.append(res)
     return out, len(pairs), sum(e["significant"] for e in pairs)
 
 
-def _describe_correlation(res: BivariateResult) -> None:
+def _describe_correlation(res: BivariateResult, over: str = "") -> None:
+    """`over`: " from one month to the next" where it is the changes of rows
+    that follow each other in time."""
     p_txt = "adjusted p" + p_eq(res.p_value)
-    together = "rise together" if res.statistic > 0 else "move in opposite directions"
+    together = ("rise together" if res.statistic > 0 else "move in opposite directions") + over
     if res.is_significant and res.effect_label in ("Medium", "Large"):
         res.interpretation = ("'{}' and '{}' {} (r={:.2f}, {}).".format(
             res.col_a, res.col_b, together, res.statistic, p_txt))
         res.recommendation = ("A clear link, though it does not say which one drives the "
                               "other, or whether something else drives both.")
     elif res.is_significant:
-        res.interpretation = ("'{}' and '{}' {} slightly (r={:.2f}, {}).".format(
-            res.col_a, res.col_b, together, res.statistic, p_txt))
+        res.interpretation = ("'{}' and '{}' {}{} (r={:.2f}, {}).".format(
+            res.col_a, res.col_b, together, ", but only slightly" if over else " slightly",
+            res.statistic, p_txt))
         res.recommendation = "Real but small — too weak to plan around."
     else:
-        res.interpretation = ("No link between '{}' and '{}' beyond chance (r={:.2f}, {}).".format(
-            res.col_a, res.col_b, res.statistic, p_txt))
+        res.interpretation = ("No link between '{}' and '{}' beyond chance{} (r={:.2f}, {}).".format(
+            res.col_a, res.col_b, " in how they change" + over if over else "", res.statistic, p_txt))
         res.recommendation = "Treat them as unrelated."
 
 
@@ -561,9 +567,13 @@ def _describe_group_comparison(res: GroupComparisonResult) -> None:
 # A column the others determine completely (a copy, a total beside its parts)
 # has an infinite VIF, which cannot be sent to the page and stopped it.
 MAX_VIF = 1000.0
+# Fewer rows than this beyond the number of columns, and columns of plain
+# noise explain each other.
+SPARE_ROWS = 10
 
 
-def analyze_vif(df: pd.DataFrame) -> List[MulticollinearityResult]:
+def analyze_vif(df: pd.DataFrame, measures: Optional[List[str]] = None
+                ) -> List[MulticollinearityResult]:
     """
     Variance Inflation Factor for numeric columns.
     VIF > 10 = serious multicollinearity.
@@ -573,13 +583,21 @@ def analyze_vif(df: pd.DataFrame) -> List[MulticollinearityResult]:
     took 8 s for 30 columns of 250,000 rows. The hair added to the matrix's
     diagonal keeps it invertible when columns determine each other, and
     changes a VIF of 1,000 by less than one.
+
+    Of rows that follow each other in time it is the changes that are
+    compared: rainfall "repeated" the sales of a shop because both went up.
     """
+    from app.services.time_steps import steps_of
+    if measures is None:
+        measures = list(df.select_dtypes(include="number").columns)
+    steps = steps_of(df)
+    X = steps.changes(df, measures) if steps is not None else df[measures].astype(float)
     # A column with no values or a single value has no variance to share.
-    num_cols = [c for c in df.select_dtypes(include="number").columns
-                if df[c].nunique(dropna=True) > 1]
-    if len(num_cols) < 2:
+    num_cols = [c for c in measures if X[c].nunique(dropna=True) > 1]
+    # Twelve rows are explained by any eleven columns, whatever they hold.
+    if len(num_cols) < 2 or len(X) - len(num_cols) < SPARE_ROWS:
         return []
-    X = df[num_cols].astype(float)
+    X = X[num_cols]
     R = np.corrcoef(X.fillna(X.median()).to_numpy(), rowvar=False)
     inverse = np.linalg.inv(R + 1e-8 * np.eye(len(num_cols)))
 
@@ -779,7 +797,7 @@ def run_eda(df: pd.DataFrame) -> EDAReport:
     # 2. Relationships between measures
     try:
         report.correlations, report.pairs_tested, report.pairs_linked = \
-            analyze_relationships(df[num_cols])
+            analyze_relationships(df, num_cols)
     except Exception:
         logger.warning("run_eda: suppressed exception", exc_info=True)
 
@@ -795,7 +813,7 @@ def run_eda(df: pd.DataFrame) -> EDAReport:
     # 4. Multicollinearity
     if len(num_cols) >= 2:
         try:
-            report.multicollinearity = analyze_vif(df[num_cols])
+            report.multicollinearity = analyze_vif(df, num_cols)
         except Exception:
             logger.warning("run_eda: suppressed exception", exc_info=True)
 

@@ -23,7 +23,7 @@ from typing import List, Dict, Optional, Tuple
 from scipy import stats as scipy_stats
 
 from app.engines.domains.base import (
-    Insight, AttritionAnalysis, build_insight, col_stats, correlations,
+    Insight, AttritionAnalysis, build_insight, col_stats, correlations, from_one_to_the_next,
 )
 from app.engines.domains.hr        import _insights_hr, _run_attrition
 from app.engines.domains.ecommerce import _insights_ecommerce
@@ -31,9 +31,12 @@ from app.engines.domains.sales     import _insights_sales
 from app.engines.domains.finance   import _detect_finance_cols, _insights_finance
 from app.engines.domains.marketing import _insights_marketing
 from app.engines.domains.general   import _insights_general
+from app.engines.domains.over_time import over_time_insights
 from app.engines.domains.plans     import one_thing, plan_insights, readable
 from app.services.columns import (PERSONAL, PLANS, cost_column, money_column, named, order_column,
-                                  words)
+                                  words,
+                                  summary_of)
+from app.services.wording import count
 
 logger = logging.getLogger(__name__)
 
@@ -361,8 +364,11 @@ def _build_narrative_summary(
         domain_phrase = (
             f" of {_kind} data" if confidence >= 0.4 and domain != "general" else ""
         )
+        summary = summary_of(df)
+        covered = (count(n_rows, "record") if summary is None else
+                   count(len(summary.names), summary.unit))
         headline = (
-            f"This review covers {n_rows:,} records and {len(df.columns)} columns"
+            f"This review covers {covered} and {len(df.columns)} columns"
             f"{domain_phrase}."
         )
 
@@ -402,7 +408,7 @@ def _build_narrative_summary(
         if top is not None and abs(top["r"]) >= 0.25:
             how = "rise together" if top["r"] > 0 else "move in opposite directions"
             support.append(
-                f"'{top['col_a']}' and '{top['col_b']}' {how} "
+                f"'{top['col_a']}' and '{top['col_b']}' {how}{from_one_to_the_next(top)} "
                 f"(r={top['r']:+.2f}, {top['strength']})."
             )
 
@@ -444,6 +450,11 @@ def generate_story(df: pd.DataFrame) -> StoryReport:
     for key in ("insights", "findings", "risks", "actions"):
         raw[key] = planned.get(key, []) + list(raw.get(key, []))
     raw["compared"] = set(raw.get("compared", ())) | planned.get("compared", set())
+    # A sheet with a row a month is about where its figures went.
+    moved = over_time_insights(df, raw["compared"])
+    for key in ("insights", "findings", "risks", "opportunities"):
+        raw[key] = list(raw.get(key, [])) + moved[key]
+    raw["compared"] |= moved["compared"]
     raw["findings"] += left_out
 
     # Customers leaving, in any file that is not a workforce one: a churn
@@ -585,7 +596,10 @@ def generate_story(df: pd.DataFrame) -> StoryReport:
                 if avg_miss < 20
                 else "{:.1f}% of values are blank — read the figures with care.".format(avg_miss))
 
-    conf = ("{:,} rows — enough for firm comparisons between groups.".format(len(df))
+    totals = summary_of(df)
+    conf = ("{} of totals: they show where the figures went, not why.".format(
+                count(len(totals.names), totals.unit)) if totals is not None else
+            "{:,} rows — enough for firm comparisons between groups.".format(len(df))
             if len(df) >= 300
             else "{:,} rows — enough for broad comparisons; small groups within it are "
                  "less certain.".format(len(df)) if len(df) >= 100

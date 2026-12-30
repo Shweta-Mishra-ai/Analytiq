@@ -295,7 +295,7 @@ def catalog(lang: str) -> Optional[_Catalog]:
 # A list marker or section number in front of a sentence, kept as it is.
 _LEAD = re.compile(r"^(\s*(?:[•·\-–—]\s+|\d{1,2}(?:\.\d{1,2})*[.)]\s+|\d{2}\s+(?=[A-Z]))?)(.*?)(\s*)$",
                    re.S)
-_STEP = re.compile(r"(?<=\S)\s+(?=\d{1,2}\.\s+[A-Z'\"])")
+_STEP = re.compile(r"(?<=\S)\s+(?=\d{1,2}\.\s+(?:[^\W\d_]|['\"(]))")
 _DONE_SPLIT = re.compile(r"(?<=[।.!?;])\s+")
 _ENTITY = re.compile(r"&\w+;|&#\d+;")
 _LIST = re.compile(r"\s*(?:,|·|;)\s*")
@@ -380,9 +380,8 @@ def _translate(text: str, cat: _Catalog) -> str:
     if not core:
         return text
     out = _core(core, cat)
-    if out is None and _STEP.search(core):
+    if out is None and len(steps := _steps(lead, core)) > 1:
         # "1. Check …  2. Confirm …": each step on its own.
-        steps = _STEP.split(core)
         return lead + " ".join(_translate(st, cat) for st in steps) + tail
     if out is None:
         # Engines join sentences; translate them one at a time.
@@ -402,6 +401,28 @@ def _translate(text: str, cat: _Catalog) -> str:
 
 
 _MAX_RUN = 4
+
+
+def _steps(lead: str, core: str) -> List[str]:
+    """The numbered steps of a text. Only the next number of the count opens
+    one: "… 1,363 over the last 6. The data shows the rise" was cut before
+    its "6." and came out scrambled."""
+    said = re.match(r"\s*(\d+)[.)]", lead)
+    n, start, steps = int(said.group(1)) if said else 0, 0, []
+    for m in _STEP.finditer(core):
+        if int(re.match(r"\d+", core[m.end():]).group()) == n + 1:
+            n += 1
+            steps.append(core[start:m.start()])
+            start = m.end()
+    return steps + [core[start:]]
+
+
+def numbered_steps(text: str) -> List[str]:
+    """What "1. Check …  2. Confirm …" asks for, step by step, without the
+    numbers; a text without steps is one."""
+    lead, core, _ = _LEAD.match(text).groups()
+    said = [re.sub(r"^\d{1,2}[.)]\s+", "", s).strip() for s in _steps(lead, core)]
+    return [s for s in said if s]
 
 
 def _sentence_runs(parts: List[str], cat: _Catalog):

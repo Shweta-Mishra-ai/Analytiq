@@ -293,8 +293,9 @@ def test_a_high_finding_has_its_first_step_in_the_recommendations(small_df):
 
 
 def test_a_report_with_no_findings_says_so_rather_than_going_quiet(small_df):
-    text = _pdf_text(small_df, "general", [])
-    assert "not an omission" in text or "found nothing it could support" in text
+    text = " ".join(_pdf_text(small_df, "general", []).split())
+    assert "stands out by more than chance. That is a result too:" in text
+    assert "were all tested" in text
 
 
 # ══════════════════════════════════════════════════════════

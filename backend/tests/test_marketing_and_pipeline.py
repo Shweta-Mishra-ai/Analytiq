@@ -136,9 +136,9 @@ def test_a_template_spanning_sentences_matches_inside_a_paragraph():
     from app import i18n
     with i18n.use_language("hi"):
         i18n.clear_misses()
-        i18n.tr("Top-quartile reps post a median of 9 vs 4 for the bottom quartile (2.2x). "
-                "5 reps with >=3 records. Top 20% of reps generate 23% of revenue. "
-                "Team median per record=21.")
+        i18n.tr("The data does not say which. "
+                "5 reps with 3 or more records. Top 20% of reps generate 23% of revenue. "
+                "Team median per record: 21.")
         assert not i18n.misses()
 
 

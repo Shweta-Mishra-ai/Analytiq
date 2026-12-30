@@ -30,6 +30,8 @@ from typing import Callable, Dict, List, Optional, Tuple
 import numpy as np
 import pandas as pd
 
+from app.services.columns import summary_of
+
 logger = logging.getLogger(__name__)
 
 HORIZON = 3
@@ -242,7 +244,8 @@ def _monthly_source(df: pd.DataFrame):
             data, date_col, label)
 
 
-def _one_offs(data, measure, date_col, monthly, rows) -> List[Tuple[int, float, str]]:
+def _one_offs(data, measure, date_col, monthly, rows,
+              totals: bool = False) -> List[Tuple[int, float, str]]:
     """(index, expected value, why) for months to fit as one-offs.
 
     A month far out of line (the report's own unusual-month test) is a
@@ -250,10 +253,12 @@ def _one_offs(data, measure, date_col, monthly, rows) -> List[Tuple[int, float, 
     month, when one record supplies at least half of its excess. One 400,000
     order in December was carried forward as "Jan 2026: 480,172" for a
     business that takes 65,000 a month. A move that persists is a shift and
-    is left in; so is a season, which the test compares year on year."""
+    is left in; so is a season, which the test compares year on year.
+    `totals`: a row is a month already, so none is one record's doing."""
     from app.engines.domains.general_depth import UNUSUAL_MIN_ROWS, _unusual
     vals = monthly.to_numpy(dtype=float)
-    if len(vals) < 9 or (vals <= 0).any() or float(rows.median()) < UNUSUAL_MIN_ROWS:
+    if len(vals) < 9 or (vals <= 0).any() or \
+            not totals and float(rows.median()) < UNUSUAL_MIN_ROWS:
         return []
     flagged, _tested, _cut = _unusual(vals, len(vals) >= 24)
     dates = pd.to_datetime(data[date_col], errors="coerce")
@@ -264,7 +269,7 @@ def _one_offs(data, measure, date_col, monthly, rows) -> List[Tuple[int, float, 
             if abs(np.log(vals[i + 1] / expected)) > abs(dev) / 2:
                 continue                       # it lasted: a shift, not a one-off
             out.append((i, expected, "isolated"))
-        elif dev > 0:
+        elif dev > 0 and not totals:
             month = monthly.index[i].to_period("M")
             in_month = pd.to_numeric(data.loc[dates.dt.to_period("M") == month, measure],
                                      errors="coerce").dropna()
@@ -284,7 +289,8 @@ def forecast(df: pd.DataFrame) -> Optional[Forecast]:
     days = monthly.index.days_in_month.to_numpy(dtype=float) if agg == "total" \
         else np.ones(len(monthly))
     y = monthly.to_numpy(dtype=float) / days
-    one_offs = _one_offs(data, measure, date_col, monthly, rows) if agg == "total" else []
+    one_offs = _one_offs(data, measure, date_col, monthly, rows,
+                         totals=summary_of(df) is not None) if agg == "total" else []
     for i, expected, _why in one_offs:
         y[i] = expected / days[i]
     scores = {}

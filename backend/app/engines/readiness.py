@@ -50,6 +50,8 @@ DATE_TEXT_SHARE = 0.80
 # observed ones.
 HEAVY_MISSING_PCT = 40.0
 MIN_ROWS_FOR_ANALYSIS = 30
+# Of a sheet with a row a month, the months a direction needs.
+MIN_PERIODS_FOR_TREND = 6
 
 
 @dataclass
@@ -277,7 +279,21 @@ def _check_duplicates(df: pd.DataFrame, issues: List[ReadinessIssue]) -> None:
 
 
 def _check_shape(df: pd.DataFrame, issues: List[ReadinessIssue]) -> None:
-    if len(df) < MIN_ROWS_FOR_ANALYSIS:
+    from app.services.columns import summary_of
+    totals = summary_of(df)
+    if totals is not None:
+        # A row a month: twelve of them are a year, not a sample of twelve.
+        if len(totals.names) < MIN_PERIODS_FOR_TREND:
+            each = count(len(totals.names), totals.unit)
+            issues.append(ReadinessIssue(
+                column="(dataset)",
+                issue=f"only {each} of totals",
+                consequence=(
+                    f"Below {MIN_PERIODS_FOR_TREND} of them a direction cannot be told from "
+                    "chance. Each figure is still a full total."),
+                fix="Add earlier ones, or read the figures as indicative.",
+                blocking=False))
+    elif len(df) < MIN_ROWS_FOR_ANALYSIS:
         issues.append(ReadinessIssue(
             column="(dataset)",
             issue=f"only {len(df)} rows",

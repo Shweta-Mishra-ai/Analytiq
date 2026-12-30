@@ -388,6 +388,7 @@ def _generate_recommendations(
     total:        int,
     n_rows:       int,
     identifiers:  set,
+    totals:       bool = False,
 ) -> List[str]:
     """
     Senior analyst level recommendations.
@@ -517,7 +518,8 @@ def _generate_recommendations(
 
     # Skewness: what it does to the average, in the column's own figures.
     from app.engines.chart_exporter import fmt
-    for p in sorted(skew_cols, key=lambda p: -abs(p.skewness))[:2]:
+    # A sheet of totals has no typical record: its large values are its large lines.
+    for p in sorted(skew_cols, key=lambda p: -abs(p.skewness))[:0 if totals else 2]:
         if p.skewness > 0:
             recs.append(
                 "'{}' is heavily right-skewed: a few large values lift its average "
@@ -630,10 +632,12 @@ def profile_dataset(df: pd.DataFrame) -> DatasetProfile:
 
     # ── Recommendations ───────────────────────────────────
     from app.engines.domains.base import is_id_column
+    from app.services.columns import summary_of
     recs     = _generate_recommendations(
         col_profiles, dup_rows, repeats.alike, missing_cells, total_cells, len(df),
         identifiers={p.name for p in col_profiles
-                     if p.is_id_like or is_id_column(p.name, df[p.name])})
+                     if p.is_id_like or is_id_column(p.name, df[p.name])},
+        totals=summary_of(df) is not None)
     # A measure missing on many rows, said first: its totals and averages
     # cover only part of the data. "87.6% of cells are filled" hid a profit
     # column missing on 37% of rows and on 92% of one region's.

@@ -190,7 +190,7 @@ def test_noisy_revenue_and_cost_report_no_trend():
     text = _all_text(_payload(_ledger())[1])
     assert "first→last" not in text
     assert "declining" not in text.lower()
-    assert "Revenue per period shows no trend" in text
+    assert re.search(r"Revenue per (month|week|day) shows no trend", text)
 
 
 def test_no_trend_is_read_over_a_hire_date(hr_df):

@@ -61,6 +61,7 @@ class CorrelationInsight:
     strength: str      # "strong", "moderate", "weak"
     direction: str     # "positive", "negative"
     label: str         # human-readable
+    step: str = ""     # "month": of the changes from one month to the next
 
 
 @dataclass
@@ -209,7 +210,7 @@ MAX_PAIRS = 200
 def _correlation_analysis(df: pd.DataFrame) -> List[CorrelationInsight]:
     """The strongest pairs, of all of them: it looked at the first twelve
     measures only, and quoted Pearson's r where the report shows Spearman's."""
-    from app.engines.domains.base import correlations
+    from app.engines.domains.base import correlations, from_one_to_the_next
     out = []
     for e in correlations(df, min_r=0.0)[:MAX_PAIRS]:
         said = ("{} {} correlation" if e["significant"] else "No reliable correlation").format(
@@ -217,6 +218,7 @@ def _correlation_analysis(df: pd.DataFrame) -> List[CorrelationInsight]:
         out.append(CorrelationInsight(
             col_a=e["col_a"], col_b=e["col_b"], r=e["r"], p_value=e["q"],
             is_significant=e["significant"], strength=e["strength"], direction=e["direction"],
-            label="{} between '{}' and '{}' (r={:.2f}, adjusted p{})".format(
-                said, e["col_a"], e["col_b"], e["r"], p_eq(e["q"]))))
+            label="{} between '{}' and '{}'{} (r={:.2f}, adjusted p{})".format(
+                said, e["col_a"], e["col_b"], from_one_to_the_next(e), e["r"], p_eq(e["q"])),
+            step=e["step"]))
     return out

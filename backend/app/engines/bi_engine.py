@@ -13,6 +13,7 @@ warnings.filterwarnings("ignore")
 from scipy import stats as scipy_stats
 
 from app.engines.benchmarking import metric_direction
+from app.services.columns import summary_of
 from app.services.dtypes import is_categorical_like
 from app.services.stat_guards import (
     FDR_Q, MIN_STRENGTH, SMALL_GAP_PCT, bh_adjust, chi2_association, gap_pct, p_eq,
@@ -385,7 +386,15 @@ def analyze_scenario(
        not pd.api.types.is_numeric_dtype(df[target_col]):
         return None
 
-    paired = df[[driver_col, target_col]].dropna()
+    levels = df[[driver_col, target_col]].dropna()
+    # One row a month: two measures that both grew "explain" each other, so
+    # the line is fitted to how they change from one month to the next.
+    from app.services.time_steps import steps_of
+    steps = steps_of(df)
+    paired, worth = levels, 1.0
+    if steps is not None:
+        changes = steps.changes(df, [driver_col, target_col])
+        paired, worth = changes.dropna(), steps.worth(changes)[0, 1]
     if len(paired) < 10:
         return None
     if paired[driver_col].nunique() < 2 or paired[target_col].nunique() < 2:
@@ -400,9 +409,12 @@ def analyze_scenario(
 
     slope, intercept, r_value, p_value, _std_err = reg
     r_squared = float(r_value ** 2)
+    if steps is not None:
+        from app.engines.domains.base import _p_of_r
+        p_value = float(_p_of_r(r_value, len(paired) / worth))
 
-    driver_mean  = float(paired[driver_col].mean())
-    target_mean  = float(paired[target_col].mean())
+    driver_mean  = float(levels[driver_col].mean())
+    target_mean  = float(levels[target_col].mean())
     driver_delta = driver_mean * (change_pct / 100.0)
     projected_target = target_mean + slope * driver_delta
     projected_change_pct = (
@@ -417,11 +429,13 @@ def analyze_scenario(
         "If {} {} by {:.0f}% (from an average of {:.2f} to {:.2f}), the "
         "historical relationship in this dataset projects {} would move "
         "from {:.2f} to {:.2f} ({:+.1f}%). This relationship explains "
-        "{:.0f}% of the variance in {} (R\u00b2={:.2f}, p{}).".format(
+        "{:.0f}% of the variance in {}{} (R\u00b2={:.2f}, p{}).".format(
             driver_col, direction, abs(change_pct), driver_mean,
             driver_mean + driver_delta, target_col, target_mean,
             projected_target, projected_change_pct,
-            r_squared * 100, target_col, r_squared, p_eq(p_value))
+            r_squared * 100, target_col,
+            " from one {} to the next".format(steps.unit) if steps is not None else "",
+            r_squared, p_eq(p_value))
     )
     if not reliable:
         interpretation += (
@@ -840,11 +854,11 @@ def _generate_key_insights(report: BIReport) -> Tuple[List[str], str]:
     for c in [c for c in report.cohorts if c.matters][:2]:
         # Highest and lowest, not best and worst: for cost or delay the
         # highest group is the weaker one. Between product groups the gap
-        # is mostly price mix.
+        # is mostly what is sold.
         high, low = fmt_pair(c.cohorts[0]["mean"], c.cohorts[-1]["mean"])
         tpl = ("Average '{}' is highest in '{}' ({}) and lowest in '{}' ({}) across '{}'; "
-               "between product groups this mostly reflects what each sells for."
-               if _is_product_mix(c.cohort_col) else
+               "between product groups this mostly reflects what is sold."
+               if _is_product_mix(c.cohort_col, c.metric_col) else
                "Average '{}' is highest in '{}' ({}) and lowest in '{}' ({}) across '{}', a "
                "gap larger than chance.")
         found.append(("cohort", tpl.format(
@@ -893,8 +907,10 @@ def run_bi(df: pd.DataFrame) -> BIReport:
     # 2. Root cause: "what separates low satisfaction" is a question; "the
     #    bottom quarter of age" rarely is, so a measure without a known good
     #    direction is asked about only when there is no other.
+    #    Nor is it a question of a sheet of totals: its lowest months are
+    #    the first ones of a line that rises, and so are every other measure's.
     targets = [c for c in measures if metric_direction(c, df[c])] or measures
-    for col in targets[:2]:
+    for col in targets[:2] if summary_of(df) is None else []:
         try:
             report.root_causes.append(analyze_root_cause(df, col, threshold_pct=25))
         except Exception:
@@ -917,9 +933,10 @@ def run_bi(df: pd.DataFrame) -> BIReport:
         except Exception:
             logger.warning("run_bi: suppressed exception", exc_info=True)
 
-    # 5. Segment health
+    # 5. Segment health. Of a sheet of totals a small line is not an ailing
+    #    one: a shop "needs most attention" for selling less than the largest.
     group = best_grouping(at_least=2)
-    if group:
+    if group and summary_of(df) is None:
         try:
             report.segments = analyze_segment_health(df, group, measures)
         except Exception:

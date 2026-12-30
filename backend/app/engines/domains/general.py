@@ -9,11 +9,11 @@ from typing import Dict, List
 
 import pandas as pd
 
-from app.engines.domains.base import build_insight
+from app.engines.domains.base import build_insight, from_one_to_the_next
 from app.engines.domains.general_depth import run_general_depth
-from app.engines.chart_exporter import fmt_pair
+from app.engines.chart_exporter import fmt_pair, is_additive
 from app.engines.outliers import is_discrete
-from app.services.columns import PLANS, money_column, named, words
+from app.services.columns import PLANS, money_column, named, row_word, summary_of, words
 from app.services.stat_guards import p_eq
 
 logger = logging.getLogger(__name__)
@@ -51,9 +51,13 @@ def _insights_general(df: pd.DataFrame, stats: Dict, corrs: List, compared=()) -
 
     # Identifiers, flags and parts of a date are not measures.
     num_cols = measure_columns(df)
-    analysable = [c for c in stats if c in num_cols]
+    # A sheet of totals by month has no typical row: "the top 10% of rows are
+    # above 423" was the best month of the best product.
+    totals = summary_of(df)
+    sampled = num_cols if totals is None else []
+    analysable = [c for c in stats if c in sampled]
     # A score or a count has a highest answer, not "a few large values".
-    continuous = [c for c in num_cols if not is_discrete(df[c])]
+    continuous = [c for c in sampled if not is_discrete(df[c])]
     said = set()
 
     for col in analysable[:8]:
@@ -107,13 +111,14 @@ def _insights_general(df: pd.DataFrame, stats: Dict, corrs: List, compared=()) -
     for corr in linked[:3]:
         q = corr.get("q", corr.get("p"))
         findings.append(
-            "{} {} relationship: '{}' and '{}' (r={:.2f}, {})".format(
+            "{} {} relationship: '{}' and '{}'{} (r={:.2f}, {})".format(
                 corr["strength"].title(), corr["direction"], corr["col_a"], corr["col_b"],
-                corr["r"], "adjusted p" + p_eq(q) if q is not None else "significant"))
+                from_one_to_the_next(corr), corr["r"],
+                "adjusted p" + p_eq(q) if q is not None else "significant"))
 
     # ── Generic opportunity detection — works on ANY column names ────────────
     # Looks for P90/median uplift potential, high-variability improvement room
-    for col in num_cols[:8]:
+    for col in sampled[:8]:
         try:
             s = df[col].dropna()
             if len(s) < 20:
@@ -157,7 +162,11 @@ def _insights_general(df: pd.DataFrame, stats: Dict, corrs: List, compared=()) -
     from app.engines.domains.hr import attrition_column
     from app.engines.domains.separates import outcome_insights
     outcomes = {c for c in (find_churn_col(df), attrition_column(df)) if c is not None}
-    segs, mixed = _segment_differences(df.drop(columns=list(outcomes)), num_cols, compared)
+    # In a sheet of totals the largest line is no finding: "sales per month
+    # differ by region". The exhibits show what each adds up to.
+    segs, mixed = _segment_differences(
+        df.drop(columns=list(outcomes)),
+        [c for c in num_cols if totals is None or not is_additive(c)], compared)
     if mixed:
         mixed = {**mixed, "lo_txt": _num(mixed["lo"]), "hi_txt": _num(mixed["hi"])}
         insights.append(build_insight(
@@ -184,7 +193,7 @@ def _insights_general(df: pd.DataFrame, stats: Dict, corrs: List, compared=()) -
         seg = {**seg, "lo_txt": _num(seg["lo"]), "hi_txt": _num(seg["hi"])}
         # NOTE: neutral highest/lowest labels — whether high is good or bad
         # depends on the metric (revenue vs delay), which we cannot know here.
-        mix = _is_product_mix(seg["cat"])
+        mix = _is_product_mix(seg["cat"], seg["num"])
         # Which end is weak depends on the metric: the lowest-delay segment is
         # the strong one. Unknown direction gets neutral wording.
         direction = metric_direction(seg["num"], df[seg["num"]]) or int(
@@ -194,23 +203,24 @@ def _insights_general(df: pd.DataFrame, stats: Dict, corrs: List, compared=()) -
                     "Highest: '{hi_seg}' (median {hi_txt}) | Lowest: '{lo_seg}' "
                     "(median {lo_txt}).".format(**seg))
         spending = money_column(df) == (seg["num"], "Spend")
+        seg["each"] = row_word(df, seg["cat"])
         if mix:
             # Product groups differ in what they sell for. Headlined as
             # "segments differ significantly", it read as a performance gap.
             insights.append(build_insight(
-                title=("'{num}' per record differs by '{cat}' (spending mix)" if spending
-                       else "'{num}' per record differs by '{cat}' (price mix)").format(**seg),
+                title=("'{num}' per {each} differs by '{cat}' (spending mix)" if spending
+                       else "'{num}' per {each} differs by '{cat}' (product mix)").format(**seg),
                 problem=("Median '{num}' ranges from {lo_txt} in '{lo_seg}' to {hi_txt} "
                          "in '{hi_seg}' across '{cat}' groups.".format(**seg)),
                 # Expense categories do not "sell for" anything: the price-mix
                 # sentence read oddly on a budget file.
                 cause=("Between spending categories this mostly reflects what each one "
                        "pays for, not how well it is managed." if spending else
-                       "Between product groups this mostly reflects what each sells for, "
+                       "Between product groups this mostly reflects what is sold, "
                        "not how well it performs."),
                 evidence=evidence,
                 action=("Compare the '{cat}' groups on margin, volume or growth rather "
-                        "than on value per record.".format(**seg)),
+                        "than on value per {each}.".format(**seg)),
                 impact="",
                 severity="info", category="mix",
             ))
@@ -232,8 +242,9 @@ def _insights_general(df: pd.DataFrame, stats: Dict, corrs: List, compared=()) -
                       "in the data.",
                 evidence=evidence,
                 action=("Find out what separates '{hi_seg}' from '{lo_seg}', and check "
-                        "whether the gap holds once record size or volume is allowed for."
-                        .format(**seg)),
+                        "whether the gap holds {held}.".format(
+                            held="once record size or volume is allowed for" if totals is None
+                            else "in most {}s".format(totals.unit), **seg)),
                 impact="",
                 # Nobody is warned of a gap of which either end may be wanted.
                 severity="warning" if direction else "info", category="segmentation",
@@ -243,13 +254,13 @@ def _insights_general(df: pd.DataFrame, stats: Dict, corrs: List, compared=()) -
             # Supplies' trails on sales" was a price difference reported as
             # an underperformance risk.
             findings.append(
-                ("Median '{num}' per record differs across '{cat}' ({lo_txt} in "
+                ("Median '{num}' per {each} differs across '{cat}' ({lo_txt} in "
                  "'{lo_seg}' to {hi_txt} in '{hi_seg}'); between spending categories this "
                  "mostly reflects what each one pays for, not how well it is managed."
                  if spending else
-                 "Median '{num}' per record differs across '{cat}' ({lo_txt} in "
+                 "Median '{num}' per {each} differs across '{cat}' ({lo_txt} in "
                  "'{lo_seg}' to {hi_txt} in '{hi_seg}'); between product groups this "
-                 "mostly reflects what each sells for, not how well it performs.")
+                 "mostly reflects what is sold, not how well it performs.")
                 .format(**seg))
         elif direction:
             weak, strong = ((seg["lo_seg"], seg["hi_seg"]) if direction > 0
@@ -282,7 +293,7 @@ def _insights_general(df: pd.DataFrame, stats: Dict, corrs: List, compared=()) -
             logger.warning("concentration check failed for %s", col, exc_info=True)
 
     # ── Trend, outlier concentration, segment sufficiency ────
-    run_general_depth(df, insights, findings, risks, opps)
+    run_general_depth(df, insights, findings, risks, opps, compared)
 
     # Each only where the data shows the reason for it.
     odd = [c for c in analysable if stats.get(c, {}).get("outlier_pct", 0) > 1]
@@ -292,7 +303,7 @@ def _insights_general(df: pd.DataFrame, stats: Dict, corrs: List, compared=()) -
     if said:
         actions.append("Quote the median rather than the average for {}.".format(
             _quoted([c for c in analysable if c in said])))
-    apart = next((s for s in segs if not _is_product_mix(s["cat"])), None)
+    apart = next((s for s in segs if not _is_product_mix(s["cat"], s["num"])), None)
     if apart:
         actions.append("Find out what separates '{hi_seg}' from '{lo_seg}' on "
                        "'{num}'.".format(**apart))
@@ -300,10 +311,12 @@ def _insights_general(df: pd.DataFrame, stats: Dict, corrs: List, compared=()) -
             "actions": actions, "insights": insights}
 
 
-def _is_product_mix(cat: str) -> bool:
-    """Whether a categorical column groups products (whose value per record
-    differs by price) rather than units that perform (regions, teams)."""
-    return named(cat, "product", "category", "subcategory", "sku", "item", "brand", "line")
+def _is_product_mix(cat: str, num: str) -> bool:
+    """Whether the groups are products, whose amounts, quantities and prices
+    differ with what they are, rather than units that perform (regions,
+    teams). A rating or a return rate of a product is its performance."""
+    return named(cat, "product", "category", "subcategory", "sku", "item", "brand", "line") and (
+        is_additive(num) or named(num, "price", "mrp", "value", "size", "weight"))
 
 
 # Words that say what a column belongs to, not what it measures.
@@ -397,8 +410,8 @@ def _segment_differences(df: pd.DataFrame, num_cols: List[str], compared=()
         if not r.is_significant or r.p_value >= 0.01 or _is_obvious_segment_pair(str(cat), str(num)):
             continue
         # One card about what products sell for is enough.
-        if len(found) == MOST_DIFFERENCES or _is_product_mix(cat) and any(
-                _is_product_mix(f["cat"]) for f in found):
+        if len(found) == MOST_DIFFERENCES or _is_product_mix(cat, num) and any(
+                _is_product_mix(f["cat"], f["num"]) for f in found):
             continue
         large = {name: g for name, g in r.group_stats.items() if g["n"] >= 15}
         n = sum(g["n"] for g in large.values())

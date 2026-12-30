@@ -41,6 +41,9 @@ _LOWER_BETTER = (
     "delay", "delayed", "downtime", "risk", "late", "lateness", "backlog", "rework",
     "cancellation", "cancelled", "canceled", "refund", "refunded", "return", "returned",
     "escalation", "overtime", "failure", "accident", "injury", "reject", "rejection", "scrap",
+    "leaver", "resignation", "bounce", "unsubscribe", "unsubscribed", "lost", "overdue",
+    "waste", "wastage", "spoilage", "response time", "response hour", "resolution time",
+    "handling time", "lead time", "turnaround",
 )
 # Good although a word above says otherwise: "return on ad spend".
 _GAINS = ("return on", "roi", "roas", "roe", "roa", "saving", "saved")

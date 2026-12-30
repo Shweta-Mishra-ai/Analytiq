@@ -315,22 +315,24 @@ def make_pie(df, names_col, values_col, title="", max_slices=10):
         color_discrete_sequence=PALETTE), title)
 
 
-def make_heatmap(df):
-    """Rank correlation between the measures it is given, as every page and
-    report quotes it; callers pass measures only."""
-    from app.engines.domains.base import correlations
-    cols = list(df.columns)
+def make_heatmap(df, cols):
+    """Rank correlation between the measures `cols` of a table, as every page
+    and report quotes it."""
+    from app.engines.domains.base import correlations, from_one_to_the_next
+    cols = list(cols)
     if len(cols) < 2:
         raise ChartError("Need 2+ measure columns for a heatmap")
     grid = np.full((len(cols), len(cols)), np.nan)
     np.fill_diagonal(grid, 1.0)
-    for e in correlations(df, min_r=0.0):
+    title = ""
+    for e in correlations(df, min_r=0.0, of=cols):
         a, b = cols.index(e["col_a"]), cols.index(e["col_b"])
         grid[a, b] = grid[b, a] = round(e["r"], 2)
+        title = "Changes" + from_one_to_the_next(e) if e["step"] else ""
     names = [_lab(c) for c in cols]
     with PLOTLY_LOCK:
         return _style(px.imshow(
             pd.DataFrame(grid, index=names, columns=names), text_auto=True,
             template=TEMPLATE,
             color_continuous_scale="RdBu_r",
-            zmin=-1, zmax=1))
+            zmin=-1, zmax=1), title)

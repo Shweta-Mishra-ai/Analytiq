@@ -39,7 +39,8 @@ from app.engines.domains.base import (  # noqa: E402
     group_columns, is_calendar_number, is_id_column, labels_as_text)
 from app.i18n import column_name, month_year, tr  # noqa: E402
 from app.services.columns import (  # noqa: E402
-    PERSONAL, PLANS, RUNNING, covered, event_date, is_rate, money_column, named, words)
+    PERSONAL, PLANS, RUNNING, cost_column, covered, event_date, is_rate, money_column, named,
+    profit_column, summary_of, words)
 from app.services.dtypes import MONTH_END, text_columns  # noqa: E402
 
 logger = logging.getLogger(__name__)
@@ -68,7 +69,9 @@ _ADDITIVE = {"revenue", "sales", "amount", "cost", "costs", "expense", "expenses
              # Counted: "average conversions is highest in Email" was the
              # exhibit of a campaign file.
              "clicks", "impressions", "conversions", "leads", "signups", "visits",
-             "sessions", "views", "installs", "downloads"}
+             "sessions", "views", "installs", "downloads", "visitors", "registrations",
+             "applications", "enquiries", "inquiries", "calls", "tickets", "complaints",
+             "defects", "deliveries", "shipments", "admissions", "joiners", "leavers", "hires"}
 _MONEY = {"revenue", "sales", "amount", "cost", "expense", "spend", "profit",
           "income", "budget", "gmv", "turnover", "bookings", "salary", "price"}
 _GROUP_WORDS = {"region", "department", "dept", "category", "segment", "channel",
@@ -92,6 +95,17 @@ def _label(col) -> str:
     s = re.sub(r"(?<=[A-Za-z][a-z])([A-Z])(?=[a-z])", lambda m: " " + m.group(1).lower(), s)
     s = re.sub(r"\bover time\b", "overtime", s, flags=re.I)
     return s[:1].upper() + s[1:]
+
+
+# Kept in capitals in the middle of a sentence: "distribution of cogs".
+_ACRONYMS = {"AOV", "ARPU", "ARR", "CLV", "COGS", "CPA", "CPC", "CPM", "CSAT", "CTR", "EBIT",
+             "EBITDA", "GMV", "GST", "HR", "INR", "KPI", "LTV", "MRP", "MRR", "NPS", "OEE", "ROAS",
+             "ROI", "SKU", "SLA", "USD", "VAT"}
+
+
+def _mid(label: str) -> str:
+    """A label in the middle of a sentence: "Net revenue" as "net revenue"."""
+    return " ".join(w if w in _ACRONYMS else w.lower() for w in label.split(" "))
 
 
 def is_additive(col) -> bool:
@@ -137,7 +151,15 @@ def fmt(x: float, money: bool = False) -> str:
 def fmt_pair(a: float, b: float) -> tuple:
     """Two figures for comparison, at one precision: "0.104 against 0.028",
     not fmt's "0.1 against 0.028", which reads as a rounder number; "6.01
-    against 2.00", not "against 2"."""
+    against 2.00", not "against 2"; "1.57M against 1.60M", not "1.6M against
+    1.6M"."""
+    if a is not None and b is not None and np.isfinite(a) and np.isfinite(b) \
+            and min(abs(a), abs(b)) >= 1e6:
+        div = 1e9 if min(abs(a), abs(b)) >= 1e9 else 1e6
+        gap = abs(a - b) / div
+        places = 1 if gap >= 0.1 or not gap else 2 if gap >= 0.01 else 3
+        if places > 1:
+            return tuple(_millions(x, div, places) for x in (a, b))
     if (a is not None and b is not None and np.isfinite(a) and np.isfinite(b)
             and max(abs(a), abs(b)) < 1):
         small = min((abs(x) for x in (a, b) if x), default=0.0)
@@ -147,6 +169,14 @@ def fmt_pair(a: float, b: float) -> tuple:
     if "." in one + other and all(x is not None and .1 <= abs(x) < 100 or not x for x in (a, b)):
         return "{:.2f}".format(a), "{:.2f}".format(b)
     return one, other
+
+
+def _millions(x: float, div: float, places: int) -> str:
+    from app import i18n
+    n = "{:.{d}f}".format(x / div, d=places)
+    if i18n.current() == i18n.DEFAULT:
+        return n + ("B" if div == 1e9 else "M")
+    return tr("{n} billion" if div == 1e9 else "{n} million", n=n)
 
 
 def fmt_scaled(x: float, ref: float) -> str:
@@ -425,7 +455,7 @@ def _bands(s: pd.Series) -> Optional[Tuple[pd.Series, list]]:
 
 # ── the charts ────────────────────────────────────────────
 
-def _by_group(df, T, metric, group) -> Optional[ReportChart]:
+def _by_group(df, T, metric, group, summary=None) -> Optional[ReportChart]:
     from scipy import stats as st
     additive = is_additive(metric)
     data = df[[group, metric]].dropna()
@@ -439,7 +469,7 @@ def _by_group(df, T, metric, group) -> Optional[ReportChart]:
     agg = agg.sort_values(ascending=False)
     if len(agg) < 2:
         return None
-    m_lbl = _label(metric).lower()
+    m_lbl = _mid(_label(metric))
     what = tr("Total {measure}", measure=m_lbl) if additive \
         else tr("Average {measure}", measure=m_lbl)
     png = _bars(T, list(agg.index), agg.values, what)
@@ -484,7 +514,8 @@ def _by_group(df, T, metric, group) -> Optional[ReportChart]:
         parts.append(tr("Average {measure} is highest in {high} ({high_value}) and lowest "
                         "in {low} ({low_value}).",
                         measure=m_lbl, high=hi, high_value=high, low=lo, low_value=low))
-    if p is not None:
+    # A row of a sheet of totals is a month of the group, not one of its records.
+    if p is not None and not (additive and summary is not None):
         try:
             if additive:
                 # A total also grows with the number of records, so say
@@ -522,11 +553,13 @@ def _by_group(df, T, metric, group) -> Optional[ReportChart]:
         except Exception:
             logger.warning("exhibit note failed", exc_info=True)
     n_lo, n_hi = int(counts[top].min()), int(counts[top].max())
-    parts.append(tr("Each group has {low}–{high} records; the 12 largest of {groups} groups "
-                    "are shown.", low=fmt(n_lo), high=fmt(n_hi), groups=len(counts))
-                 if len(counts) > 12 else
-                 tr("Each group has {low}–{high} records.", low=fmt(n_lo), high=fmt(n_hi)))
-    return ReportChart(title=tr("{what} by {group}", what=what, group=_label(group).lower()),
+    if len(counts) > 12:
+        parts.append(tr("Each group has {low}–{high} records; the 12 largest of {groups} groups "
+                        "are shown.", low=fmt(n_lo), high=fmt(n_hi), groups=len(counts)))
+    elif summary is None:
+        parts.append(tr("Each group has {n} records.", n=fmt(n_lo)) if n_lo == n_hi else
+                     tr("Each group has {low}–{high} records.", low=fmt(n_lo), high=fmt(n_hi)))
+    return ReportChart(title=tr("{what} by {group}", what=what, group=_mid(_label(group))),
                        png=png, shows=shows,
                        caption=" ".join(parts), kind="by_group", columns=(metric, group))
 
@@ -563,7 +596,7 @@ def _rate_by_group(df, T, outcome, group) -> Optional[ReportChart]:
                 ref=overall, ref_label=tr("overall {rate}", rate=_pct(overall)), percent=True)
     test = chi2_association(pd.crosstab(data["g"], data["y"]))
     shows = bool(test and test["p"] < 0.05)
-    names = dict(outcome=_label(col), group=_label(group).lower(), high=hi, low=lo,
+    names = dict(outcome=_label(col), group=_mid(_label(group)), high=hi, low=lo,
                  high_rate=high_rate, low_rate=low_rate)
     if shows:
         parts = [tr("{outcome} rate by {group}: highest in {high} ({high_rate}), lowest in "
@@ -580,109 +613,218 @@ def _rate_by_group(df, T, outcome, group) -> Optional[ReportChart]:
     if len(few):
         parts.append(tr("Groups with fewer than 10 records are left out."))
     return ReportChart(title=tr("{outcome} rate by {group}", outcome=_label(col),
-                                group=_label(group).lower()),
+                                group=_mid(_label(group))),
                        png=png, caption=" ".join(parts), kind="rate", columns=(col, group),
                        shows=shows)
 
 
-def _trend(df, T, metric, date_col, plan=None) -> Optional[ReportChart]:
-    """A measure by month, and what was planned for it beside it."""
-    additive = is_additive(metric)
+# What a line by period is called, and how far it is said to have gone.
+_EACH = "{measure} by {unit}"            # the sheet's own figure, one a period
+_BY = {"month": ("Monthly total {measure}", "Monthly average {measure}"),
+       "quarter": ("Quarterly total {measure}", "Quarterly average {measure}"),
+       "year": ("Yearly total {measure}", "Yearly average {measure}")}
+_ROSE = ("{{what}} {went}{{by}}: {{first}} on average over the first {{k}} {unit}s, {{last}} over the "
+         "last {{last_k}}.")
+_PEAK = "The highest {unit} was {{peak_month}} ({{peak}})."
+_ABOVE = ("It was above {{budget}} in all {{n}} {unit}s.",
+          "It was above {{budget}} in none of the {{n}} {unit}s.",
+          "It was above {{budget}} in {{k}} of {{n}} {unit}s.")
+
+
+def _by_period(df, metric, date_col, summary):
+    """(the totals or averages by period, each period's name, "month",
+    "quarter" or "year", whether periods were left out as unfinished)."""
+    how = "sum" if is_additive(metric) else "mean"
+    if summary is not None and (summary.unit != "month" or not date_col):
+        values = df[metric].groupby(summary.at).agg(how).dropna().sort_index()
+        return values, [summary.names[int(k)] for k in values.index], summary.unit, False
     data = df[[date_col, metric]].dropna().set_index(date_col).sort_index()
     if data.empty:
-        return None
-    monthly = data[metric].resample(MONTH_END).agg("sum" if additive else "mean")
+        return data[metric], [], "month", False
+    monthly = data[metric].resample(MONTH_END).agg(how)
     days = data[metric].resample(MONTH_END).apply(lambda s: s.index.normalize().nunique())
     # A month the data only partly covers is not comparable to the others.
     first, last = covered(data.index)
     month = monthly.index.to_period("M")
     whole = (month >= first) & (month <= last)
     monthly = monthly[whole & (days > 0).to_numpy()]
-    if len(monthly) < 4:
+    return monthly, [month_year(m) for m in monthly.index], "month", not whole.all()
+
+
+def _plan_by_period(plan, values, date_col, summary):
+    """What was planned for each of these periods, or None: a quota for the
+    quarter or the year has no month of its own."""
+    if plan is None or plan.lines or not is_additive(plan.result):
         return None
-    what = tr("Monthly total {measure}", measure=_label(metric).lower()) if additive \
-        else tr("Monthly average {measure}", measure=_label(metric).lower())
+    if summary is not None and (summary.unit != "month" or not date_col):
+        if plan.once is not None:
+            return None
+        planned = plan.rows[plan.plan].groupby(summary.at.reindex(plan.rows.index)).sum()
+    else:
+        if date_col not in plan.rows or plan.once is not None and plan.once[1] != "month":
+            return None
+        planned = (plan.rows[[date_col, plan.plan]].dropna().set_index(date_col).sort_index()
+                   [plan.plan].resample(MONTH_END).sum())
+    planned = planned.reindex(values.index)
+    return None if planned.isna().any() or not (planned > 0).all() else planned
+
+
+def _trend(df, T, metric, date_col, plan=None, summary=None, beside=()) -> Optional[ReportChart]:
+    """A measure by month (by quarter or year where the file is a summary of
+    those), what was planned for it, or the costs and the profit `beside` it."""
+    values, names, unit, cut = _by_period(df, metric, date_col, summary)
+    if len(values) < 4:
+        return None
+    additive = is_additive(metric)
+    # "Monthly average avg response hours" of a sheet with one row a month.
+    own = summary is not None and len(summary.names) == len(df)
+    what = _label(metric) if own else \
+        tr(_BY[unit][0 if additive else 1], measure=_mid(_label(metric)))
+    planned = _plan_by_period(plan, values, date_col, summary)
+    others = {} if planned is not None else {
+        c: _by_period(df, c, date_col, summary)[0].reindex(values.index) for c in beside}
+    dates = isinstance(values.index, pd.DatetimeIndex)
     # Each point sits at the start of its month: resampling labels a month
     # by its last day, which put January's value beside the February tick.
-    x = monthly.index.to_period("M").to_timestamp()
-    planned = None
-    # A quota for the quarter or the year has no month of its own.
-    if plan is not None and additive and date_col in plan.rows and not plan.lines \
-            and (plan.once is None or plan.once[1] == "month"):
-        budget = plan.plan
-        by_day = plan.rows[[date_col, budget]].dropna().set_index(date_col).sort_index()
-        planned = by_day[budget].resample(MONTH_END).sum().reindex(monthly.index)
-        if planned.isna().any() or not (planned > 0).all():
-            planned = None
+    x = values.index.to_period("M").to_timestamp() if dates else values.index.to_numpy(dtype=float)
     with _drawing(T):
         fig, ax = plt.subplots(figsize=(7.6, 3.0))
-        ax.plot(x, monthly.values, color=T["accent"], linewidth=1.8,
-                marker="o" if len(monthly) <= 24 else None, markersize=3.2,
-                label=_label(metric))
+        dots = dict(marker="o", markersize=3.2) if len(values) <= 24 else {}
+        ax.plot(x, values.values, color=T["accent"], linewidth=1.8, label=_label(metric), **dots)
         if planned is not None:
             ax.plot(x, planned.values, color=T["text_muted"], linewidth=1.4, linestyle="--",
-                    label=_label(budget))
-            ax.legend(loc="lower right", frameon=False, fontsize=8.5, ncol=2)
-        ax.set_ylabel(what)
+                    label=_label(plan.plan))
+        for (c, line), color, style in zip(others.items(), (T["text_muted"], T["primary"]), ("-", "--")):
+            ax.plot(x, line.values, color=color, linewidth=1.4, linestyle=style, label=_label(c))
+        if planned is not None or others:
+            ax.legend(loc="lower left", bbox_to_anchor=(0, 1.0), frameon=False, fontsize=8.5, ncol=3,
+                      borderaxespad=0.2)
+        ax.set_ylabel(tr("Amount") if others else what)
         _value_axis(ax, T, horizontal=False)
-        lo = float(monthly.min())
+        drawn = [values, *others.values(), *([planned] if planned is not None else [])]
         # A total starts from zero, or a 20% movement looks like a collapse.
-        if additive and lo >= 0:
-            ax.set_ylim(0, max(float(monthly.max()),
-                               float(planned.max()) if planned is not None else 0) * 1.1)
-        import matplotlib.dates as mdates
-        loc = mdates.AutoDateLocator(maxticks=8)
-        ax.xaxis.set_major_locator(loc)
-        from matplotlib.ticker import FuncFormatter
-        ax.xaxis.set_major_formatter(FuncFormatter(
-            lambda v, _: month_year(mdates.num2date(v)) if len(monthly) <= 36
-            else str(mdates.num2date(v).year)))
+        if additive:
+            low, high = min(v.min() for v in drawn), max(v.max() for v in drawn)
+            ax.set_ylim(min(low, 0) * 1.1, max(high, 0) * 1.1)
+        _period_axis(ax, x, names, dates)
         png = _png(fig)
-    caption = _trend_caption(what, monthly)
+    caption = _trend_caption(what, values, names, unit)
+    from app.services.stat_guards import series_move
+    steady = []
+    for c, line in others.items():
+        move = series_move(line.to_numpy())
+        if move is None:
+            steady.append(_label(c))
+            continue
+        by = "" if move.pct is None else " {:.0f}%".format(move.pct)
+        caption += " " + (tr("{measure} rose{by} over the same time.", measure=_label(c), by=by)
+                          if move.last > move.first else
+                          tr("{measure} fell{by} over the same time.", measure=_label(c), by=by))
+    if len(steady) == 2:
+        caption += " " + tr("{measure} and {other} show no clear trend over the same time.",
+                            measure=steady[0], other=_mid(steady[1]))
+    elif steady:
+        caption += " " + tr("{measure} shows no clear trend over the same time.", measure=steady[0])
+    title = tr(_EACH, measure=what, unit=tr(unit)) if own else what
     if planned is not None:
-        plan, n, above = _label(budget).lower(), len(monthly), int((monthly > planned).sum())
-        what = tr("{what} against {budget}", what=what, budget=plan)
-        caption += " " + (
-            tr("It was above {budget} in all {n} months.", budget=plan, n=n) if above == n else
-            tr("It was above {budget} in none of the {n} months.", budget=plan, n=n) if not above
-            else tr("It was above {budget} in {k} of {n} months.", budget=plan, k=above, n=n))
-    if not whole.all():
+        budget, n, above = _mid(_label(plan.plan)), len(values), int((values > planned).sum())
+        title = tr("{what} against {budget}", what=what, budget=budget)
+        said = _ABOVE[0 if above == n else 1 if not above else 2].format(unit=unit)
+        caption += " " + tr(said, budget=budget, n=n, k=above)
+    elif others:
+        title = tr(_EACH, unit=tr(unit),
+                   measure=", ".join([_label(metric)] + [_mid(_label(c)) for c in others]))
+    if cut:
         caption += " " + tr("Months the data only partly covers are left out.")
-    return ReportChart(title=what, png=png, caption=caption, kind="trend",
-                       columns=(metric, date_col))
+    return ReportChart(title=title, png=png, caption=caption, kind="trend",
+                       columns=(metric, date_col or unit))
 
 
-def _trend_caption(what: str, monthly: pd.Series) -> str:
+def _lines_apart(T, apart) -> ReportChart:
+    """The lines of a measure that went different ways, and the rest of them
+    in the background."""
+    told = [(w, color) for w, color in ((apart.fell, T["negative"]), (apart.rose, T["accent"])) if w]
+    rest = sorted((w for w in apart.lines if all(w is not t for t, _ in told)),
+                  key=lambda w: -float(w.values.abs().mean()))[:6]
+    measure, unit = _label(apart.measure), apart.whole.unit
+    what = _BY[unit][0 if is_additive(apart.measure) else 1]
+    index = apart.whole.values.index
+    dates = isinstance(index, pd.DatetimeIndex)
+
+    def x(w):
+        at = w.values.index
+        return at.to_period("M").to_timestamp() if dates else at.to_numpy(dtype=float)
+
+    with _drawing(T):
+        fig, ax = plt.subplots(figsize=(7.6, 3.2))
+        for k, w in enumerate(rest):
+            ax.plot(x(w), w.values.values, color=T["text_muted"], alpha=0.45, linewidth=1.3, zorder=1,
+                    label=str(w.name) if len(rest) == 1 else tr("Others") if not k else None)
+        for w, color in told:
+            ax.plot(x(w), w.values.values, color=color, linewidth=2.0, label=str(w.name), zorder=3)
+        ax.legend(loc="lower left", bbox_to_anchor=(0, 1.0), frameon=False, fontsize=8.5, ncol=3,
+                  borderaxespad=0.2)
+        ax.set_ylabel(tr(what, measure=_mid(measure)))
+        _value_axis(ax, T, horizontal=False)
+        low = min(float(w.values.min()) for w in apart.lines)
+        high = max(float(w.values.max()) for w in apart.lines)
+        ax.set_ylim(min(low, 0) * 1.1, max(high, 0) * 1.1)
+        _period_axis(ax, x(apart.whole), apart.whole.names, dates)
+        png = _png(fig)
+    from app.engines.domains.over_time import apart_said, apart_title
+    caption = tr(apart_title(apart) + ".") + " " + " ".join(tr(s) for s in apart_said(apart))
+    return ReportChart(title=tr("{measure} by {unit}, by {group}", measure=measure, unit=tr(unit),
+                                group=_mid(_label(apart.group))),
+                       png=png, caption=caption, kind="lines_apart",
+                       columns=(apart.measure, apart.group))
+
+
+def _period_axis(ax, x, names, dates: bool) -> None:
+    """The periods under a line: months as dates, anything else by its name."""
+    if dates:
+        import matplotlib.dates as mdates
+        from matplotlib.ticker import FuncFormatter
+        ax.xaxis.set_major_locator(mdates.AutoDateLocator(maxticks=8))
+        ax.xaxis.set_major_formatter(FuncFormatter(
+            lambda v, _: month_year(mdates.num2date(v)) if len(names) <= 36
+            else str(mdates.num2date(v).year)))
+    else:
+        every = max(1, int(np.ceil(len(names) / 12)))
+        ax.set_xticks(x[::every])
+        ax.set_xticklabels([n[:10] for n in names[::every]])
+
+
+def _trend_caption(what: str, values: pd.Series, names: List[str], unit: str = "month",
+                   peak: bool = True) -> str:
     """Where the line went, when it went anywhere."""
     from app.services.stat_guards import series_move
-    peak, low = monthly.idxmax(), monthly.idxmin()
-    top = float(monthly.abs().max())
+    y = values.reset_index(drop=True)
+    highest_in, low = names[int(y.idxmax())], names[int(y.idxmin())]
+    top = float(y.abs().max())
 
     def two(a, b):
         # On one scale: "952,284 to 1.7M" makes the reader convert.
         return (fmt_scaled(a, top), fmt_scaled(b, top)) if top >= 1e6 else fmt_pair(a, b)
 
-    move = series_move(monthly.to_numpy())
+    move = series_move(y.to_numpy())
     if move is None:
-        lowest, highest = two(monthly.min(), monthly.max())
+        lowest, highest = two(y.min(), y.max())
         return tr("{what} shows no clear trend: it ranged from {low} ({low_month}) to {peak} "
-                  "({peak_month}).", what=what, low=lowest, low_month=month_year(low),
-                  peak=highest, peak_month=month_year(peak))
+                  "({peak_month}).", what=what, low=lowest, low_month=low, peak=highest,
+                  peak_month=highest_in)
     up, by = move.last > move.first, "" if move.pct is None else " {:.0f}%".format(move.pct)
     first, last = two(move.first, move.last)
-    said = dict(what=what, by=by, first=first, last=last, peak=fmt(monthly.max()),
-                peak_month=month_year(peak))
+    said = dict(what=what, by=by, first=first, last=last)
     if move.ends == 1:
-        said.update(first_month=month_year(monthly.index[0]), last_month=month_year(monthly.index[-1]))
+        said.update(first_month=names[0], last_month=names[-1])
         return (tr("{what} rose{by}, from {first} in {first_month} to {last} in {last_month}.",
                    **said) if up else
                 tr("{what} fell{by}, from {first} in {first_month} to {last} in {last_month}.",
                    **said))
-    said["k"] = said["last_k"] = move.ends
-    return (tr("{what} rose{by}: {first} on average over the first {k} months, {last} over the "
-               "last {last_k}. The highest month was {peak_month} ({peak}).", **said) if up else
-            tr("{what} fell{by}: {first} on average over the first {k} months, {last} over the "
-               "last {last_k}. The highest month was {peak_month} ({peak}).", **said))
+    text = tr(_ROSE.format(went="rose" if up else "fell", unit=unit), k=move.ends,
+              last_k=move.ends, **said)
+    return text + (" " + tr(_PEAK.format(unit=unit), peak_month=highest_in, peak=fmt(y.max()))
+                   if peak else "")
 
 
 def _marketing(df, T, returns: bool) -> Optional[ReportChart]:
@@ -724,8 +866,8 @@ def _marketing(df, T, returns: bool) -> Optional[ReportChart]:
     if chance:
         caption += " " + tr("Differences this size are common by chance.")
     return ReportChart(
-        title=(tr("Return on ad spend by {group}", group=_label(by).lower()) if returns else
-               tr("Cost per conversion by {group}", group=_label(by).lower())),
+        title=(tr("Return on ad spend by {group}", group=_mid(_label(by))) if returns else
+               tr("Cost per conversion by {group}", group=_mid(_label(by)))),
         png=png, caption=caption, kind="roas" if returns else "cpa",
         columns=(c.spend, c.revenue if returns else c.conversions, by), shows=shows)
 
@@ -789,11 +931,11 @@ def _against_plan(found, T, first=None) -> Optional[ReportChart]:
         caption = head + "."
     else:
         caption = tr("{said}. Overall, {actual} is {total} against {budget}.", said=head,
-                     actual=_label(actual).lower(), budget=_label(budget).lower(),
+                     actual=_mid(_label(actual)), budget=_mid(_label(budget)),
                      total=said((found.came / found.planned - 1) * 100))
     return ReportChart(
         title=tr("{actual} against {budget} by {group}", actual=_label(actual),
-                 budget=_label(budget).lower(), group=_label(cat).lower()),
+                 budget=_mid(_label(budget)), group=_mid(_label(cat))),
         png=png, caption=caption, kind="budget", columns=(actual, budget, cat))
 
 
@@ -828,46 +970,42 @@ def _distribution(df, T, metric) -> Optional[ReportChart]:
              if skew > 0 else "stretched towards low values, so the median is the better summary")
     caption = tr("Half the records have {measure} between {q1} and {q3} (median {median}). "
                  "The spread is {shape:t}. Range: {low} to {high}.",
-                 measure=_label(metric).lower(), q1=fmt(q1), q3=fmt(q3), median=fmt(med),
+                 measure=_mid(_label(metric)), q1=fmt(q1), q3=fmt(q3), median=fmt(med),
                  shape=shape, low=fmt(s.min()), high=fmt(s.max()))
-    return ReportChart(title=tr("Distribution of {measure}", measure=_label(metric).lower()),
+    return ReportChart(title=tr("Distribution of {measure}", measure=_mid(_label(metric))),
                        png=png,
                        caption=caption, kind="distribution", columns=(metric,))
 
 
 def _correlations(df, T, measures) -> Optional[ReportChart]:
-    from app.engines.story_engine import _is_tautological_pair
+    from app.engines.story_engine import is_obvious_pair
     cols = measures[:8]
     if len(cols) < 3:
         return None
-    corr = df[cols].corr(method="spearman")
-    off = corr.where(~np.eye(len(cols), dtype=bool))
-    # dropna: pandas 3 keeps the masked diagonal in stack(), and a NaN
-    # pair fails every comparison, so "Quantity and quantity (r=1.00)"
-    # passed the threshold below.
-    pairs = off.abs().stack().dropna().sort_values(ascending=False)
-    # Pairs that are arithmetic (revenue against the quantity it is
-    # computed from) say nothing about the business; a grid made only of
-    # them is an exhibit with no finding.
-    pairs = pairs[[not _is_tautological_pair(str(a), str(b)) for a, b in pairs.index]]
     # Only pairs larger than chance, on the p adjusted for every pair tested
     # (the helper the findings use). The caption named the strongest pairs
-    # as moving together with no test: on 25 rows, r=0.35 is chance.
-    from app.engines.domains.base import correlations as _tested_pairs
-    beyond_chance = {frozenset((e["col_a"], e["col_b"]))
-                     for e in _tested_pairs(df[cols], min_r=0.0) if e.get("significant")}
-    pairs = pairs[[frozenset((a, b)) in beyond_chance for a, b in pairs.index]]
-    if pairs.empty or pairs.iloc[0] < 0.3:
+    # as moving together with no test: on 25 rows, r=0.35 is chance. And not
+    # those that are arithmetic (revenue against the quantity it is computed
+    # from): a grid made only of them is an exhibit with no finding.
+    from app.engines.domains.base import correlations
+    tested = correlations(df, min_r=0.0, of=cols)
+    pairs = [e for e in tested if e["significant"] and abs(e["r"]) >= 0.3
+             and not is_obvious_pair(e["col_a"], e["col_b"])]
+    if not pairs:
         return None            # a grid of zeros, or of chance, tells the reader nothing
     n = len(cols)
+    grid = np.eye(n)
+    for e in tested:
+        i, j = cols.index(e["col_a"]), cols.index(e["col_b"])
+        grid[i, j] = grid[j, i] = e["r"]
     from matplotlib.colors import LinearSegmentedColormap
     cmap = LinearSegmentedColormap.from_list("t", [T["negative"], "#FFFFFF", T["accent"]])
     with _drawing(T):
         fig, ax = plt.subplots(figsize=(min(7.6, 1.0 * n + 2.4), min(6.0, 0.8 * n + 1.4)))
-        ax.imshow(corr.values, cmap=cmap, vmin=-1, vmax=1)
+        ax.imshow(grid, cmap=cmap, vmin=-1, vmax=1)
         for i in range(n):
             for j in range(n):
-                v = corr.values[i, j]
+                v = grid[i, j]
                 ax.text(j, i, "{:.2f}".format(v), ha="center", va="center", fontsize=8,
                         color="white" if abs(v) > 0.6 else T["text"])
         names = [_label(c) for c in cols]
@@ -879,24 +1017,23 @@ def _correlations(df, T, measures) -> Optional[ReportChart]:
             s.set_visible(False)
         ax.tick_params(length=0)
         png = _png(fig)
-    seen, lines = set(), []
-    for (a, b), _ in pairs.items():
-        if a == b:
-            continue
-        if (b, a) in seen or len(lines) >= 3:
-            continue
-        seen.add((a, b))
-        r = corr.loc[a, b]
-        if abs(r) < 0.3:
-            break
-        lines.append(tr("{a} and {b} (move together, r={r})", a=_label(a), b=_label(b).lower(),
-                        r="{:.2f}".format(r)) if r > 0 else
-                     tr("{a} and {b} (move in opposite directions, r={r})", a=_label(a),
-                        b=_label(b).lower(), r="{:.2f}".format(r)))
-    caption = tr("Strongest relationships: {pairs}. Spearman rank correlation over {n} "
-                 "records; each is larger than chance once p-values are adjusted for the "
-                 "number of pairs. It shows that two measures move together, not that "
-                 "one causes the other.", pairs="; ".join(lines), n=fmt(len(df)))
+    lines = []
+    for e in pairs[:3]:
+        said = dict(a=_label(e["col_a"]), b=_mid(_label(e["col_b"])), r="{:.2f}".format(e["r"]))
+        lines.append(tr("{a} and {b} (move together, r={r})", **said) if e["r"] > 0 else
+                     tr("{a} and {b} (move in opposite directions, r={r})", **said))
+    if pairs[0]["step"]:
+        caption = tr("Strongest relationships: {pairs}. Spearman rank correlation of how the "
+                     "measures change from one {step} to the next: two lines that both rise over "
+                     "time look alike whatever they are about. Each is larger than chance once "
+                     "p-values are adjusted for the number of pairs. It shows that two measures "
+                     "move together, not that one causes the other.",
+                     pairs="; ".join(lines), step=tr(pairs[0]["step"]))
+    else:
+        caption = tr("Strongest relationships: {pairs}. Spearman rank correlation over {n} "
+                     "records; each is larger than chance once p-values are adjusted for the "
+                     "number of pairs. It shows that two measures move together, not that "
+                     "one causes the other.", pairs="; ".join(lines), n=fmt(len(df)))
     return ReportChart(title=tr("How the measures relate"), png=png, caption=caption,
                        kind="correlation", columns=tuple(cols))
 
@@ -928,7 +1065,7 @@ def _plural_items(item) -> str:
     w = _words(item)
     if w & {"description", "title", "name", "article", "stockcode", "sku", "product"}:
         return tr("products")
-    label = _label(item).lower()
+    label = _mid(_label(item))
     return label if label.endswith("s") else label + "s"
 
 
@@ -947,7 +1084,7 @@ def _top_items(df, T, metric, item) -> Optional[ReportChart]:
         return None
     top = agg.sort_values(ascending=False).iloc[:10]
     labels = [str(x)[:38] for x in top.index]
-    m_lbl = _label(metric).lower()
+    m_lbl = _mid(_label(metric))
     png = _bars(T, labels, top.values, tr("Total {measure}", measure=m_lbl))
     share = float(top.sum()) / total * 100
     items = _plural_items(item)
@@ -992,9 +1129,16 @@ def build_report_charts(df: pd.DataFrame, theme_name: str = "", domain: str = "g
     groupings = _groupings(df, exclude=(outcome[0],) if outcome else ())
     group = groupings[0] if groupings else None
     date_col = _event_date(df)
+    summary = summary_of(df)
     primary = measures[0] if measures else None
-    factor, gaps = None, []
+    factor, gaps, moved, apart = None, [], [], None
     try:
+        if summary is not None:
+            from app.engines.domains.over_time import lines_apart, measures_over_time
+            lines = measures_over_time(df, summary)
+            moved = [w.name for w in lines if w.move and w.name != primary][:2]
+            apart = lines_apart(df, summary, lines)
+            steady = all(w.name != primary or w.move is None for w in lines)
         if outcome:
             factor = _telling_factor(df, outcome, groupings + measures)
         if groupings and measures:
@@ -1013,23 +1157,34 @@ def build_report_charts(df: pd.DataFrame, theme_name: str = "", domain: str = "g
     if outcome and (factor or group):
         plan.append(lambda: _rate_by_group(df, T, outcome, factor or group))
     item = _item_column(df)
-    if primary and date_col:
-        plan.append(lambda: _trend(df, T, primary, date_col, planned))
+    if primary and (date_col or summary):
+        # What came in, what went out and what was left are one picture.
+        beside = [c for c in dict.fromkeys((cost_column(df), profit_column(df)))
+                  if c and c != primary and is_additive(c)] if domain == "finance" and rev == primary else []
+        moved = [m for m in moved if m not in beside]
+        across_time = [lambda: _trend(df, T, primary, date_col, planned, summary, beside)]
+        across_time += [lambda m=m: _trend(df, T, m, date_col, None, summary) for m in moved]
+        # What moved before what did not.
+        if moved and steady and not beside and planned is None:
+            across_time = across_time[1:] + across_time[:1]
+        if apart is not None:
+            across_time.insert(0, lambda: _lines_apart(T, apart))
+        plan += across_time
     if primary and group:
         # A total is worth seeing by the main grouping whatever the gaps are.
         across = group if is_additive(primary) else \
             next((g for m, g in gaps if m == primary), group)
-        plan.append(lambda: _by_group(df, T, primary, across))
+        plan.append(lambda: _by_group(df, T, primary, across, summary))
     for metric, g in gaps[:2]:
-        plan.append(lambda metric=metric, g=g: _by_group(df, T, metric, g))
+        plan.append(lambda metric=metric, g=g: _by_group(df, T, metric, g, summary))
     if primary and item and is_additive(primary):
         plan.append(lambda: _top_items(df, T, primary, item))
-    if primary:
+    if primary and summary is None:
         plan.append(lambda: _distribution(df, T, primary))
     if len(measures) >= 3:
         plan.append(lambda: _correlations(df, T, measures))
     if len(measures) >= 2 and group:
-        plan.append(lambda: _by_group(df, T, measures[1], group))
+        plan.append(lambda: _by_group(df, T, measures[1], group, summary))
 
     charts, spare, drawn = [], [], set()
     for make in plan:

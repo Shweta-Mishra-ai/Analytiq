@@ -455,14 +455,23 @@ def col_stats(s: pd.Series) -> Dict:
     }
 
 
-def _corr_entry(a, b, r: float, p: float) -> Dict:
+def _corr_entry(a, b, r: float, p: float, step: str = "") -> Dict:
     strength = ("strong" if abs(r) >= 0.7 else "moderate" if abs(r) >= 0.4 else "weak")
     return {"col_a": a, "col_b": b,
             "r": round(r, 4), "p": round(float(p), 6),
             "r2": round(r ** 2, 4),
             "strength": strength,
             "direction": "positive" if r > 0 else "negative",
+            # "month" where the rows follow each other in time: then r is that
+            # of the changes from one month to the next.
+            "step": step,
             "significant": p < 0.05}
+
+
+def from_one_to_the_next(pair: Dict) -> str:
+    """" from one month to the next" for a correlation of changes, else ""."""
+    step = pair.get("step")
+    return " from one {0} to the next".format(step) if step else ""
 
 
 def ranks_among(values: np.ndarray, order: np.ndarray, keep: np.ndarray) -> np.ndarray:
@@ -479,10 +488,11 @@ def ranks_among(values: np.ndarray, order: np.ndarray, keep: np.ndarray) -> np.n
 
 def _p_of_r(r, n):
     """The p-value of a rank correlation, by the t-approximation SciPy uses."""
-    r = np.asarray(r, dtype=float)
+    r, free = np.asarray(r, dtype=float), np.maximum(np.asarray(n, dtype=float) - 2, 0.0)
     with np.errstate(divide="ignore", invalid="ignore"):
-        t = r * np.sqrt((n - 2) / (1 - r * r))
-    return np.where(np.abs(r) >= 1.0, 0.0, 2 * scipy_stats.t.sf(np.abs(t), n - 2))
+        t = r * np.sqrt(free / (1 - r * r))
+        p = 2 * scipy_stats.t.sf(np.abs(t), free)
+    return np.where(np.abs(r) >= 1.0, 0.0, np.where(free > 0, p, 1.0))
 
 
 # Pairs with gaps are ranked again on exactly the rows they share, strongest
@@ -519,10 +529,16 @@ def _rank_correlations(df: pd.DataFrame, cols: List[str]):
     return np.clip(r, -1.0, 1.0), n
 
 
-def correlations(df: pd.DataFrame, min_r: float = 0.25) -> List[Dict]:
+def correlations(df: pd.DataFrame, min_r: float = 0.25,
+                 of: Optional[List[str]] = None) -> List[Dict]:
     """
     Spearman correlations — robust to non-normal distributions.
     Returns pairs sorted by |r| descending, filtered to |r| >= min_r.
+
+    Give the whole table and name the columns to compare in `of`: its dates
+    tell whether the rows follow each other in time. Then it is the changes
+    from one to the next that are correlated (services/time_steps.py), and
+    each entry says so in "step".
 
     Each entry carries its own p ("p"), the p adjusted for every pair
     tested ("q", Benjamini-Hochberg) and "significant", decided on q. The
@@ -536,11 +552,15 @@ def correlations(df: pd.DataFrame, min_r: float = 0.25) -> List[Dict]:
     """
     # Identifiers must not be correlated (a 'Response ID vs X' correlation is
     # spurious). Exclude them up front.
-    cols = [c for c in df.select_dtypes(include="number").columns
+    from app.services.time_steps import steps_of
+    cols = [c for c in (df if of is None else df[of]).select_dtypes(include="number").columns
             if not is_id_column(c, df[c]) and not pd.api.types.is_bool_dtype(df[c])
             and df[c].nunique(dropna=True) >= 2 and not is_calendar_number(c, df[c])]
     if len(cols) < 2:
         return []
+    steps = steps_of(df)
+    if steps is not None:
+        df = steps.changes(df, cols)
     R, N = _rank_correlations(df, cols)
     a, b = np.triu_indices(len(cols), k=1)
     keep = np.isfinite(R[a, b]) & (N[a, b] >= 10)
@@ -563,7 +583,9 @@ def correlations(df: pd.DataFrame, min_r: float = 0.25) -> List[Dict]:
         r[i] = np.clip(np.corrcoef(ranks_among(va, order_a, both),
                                    ranks_among(vb, order_b, both))[0, 1], -1.0, 1.0)
 
-    results = [_corr_entry(cols[i], cols[j], float(x), float(p))
+    if steps is not None:
+        n = n / steps.worth(df)[a, b]
+    results = [_corr_entry(cols[i], cols[j], float(x), float(p), steps.unit if steps else "")
                for i, j, x, p in zip(a, b, r, _p_of_r(r, n))]
     from app.services.stat_guards import FDR_Q, bh_adjust
     for e, q in zip(results, bh_adjust([e["p"] for e in results])):
@@ -572,6 +594,19 @@ def correlations(df: pd.DataFrame, min_r: float = 0.25) -> List[Dict]:
     results = [e for e in results if abs(e["r"]) >= min_r]
     results.sort(key=lambda x: abs(x["r"]), reverse=True)
     return results
+
+
+def correlation(df: pd.DataFrame, a: str, b: str) -> "tuple[float, float, int, dict]":
+    """(r, p, rows compared, the pair) of two named columns, by the same rule
+    as `correlations`, whatever kind of number they are."""
+    from app.services.time_steps import steps_of
+    steps = steps_of(df)
+    table = steps.changes(df, [a, b]) if steps is not None else df[[a, b]].astype(float)
+    both = table.notna().all(axis=1)
+    # Ranked on exactly the rows that have both.
+    r, n = (m[0, 1] for m in _rank_correlations(table[both].reset_index(drop=True), [a, b]))
+    alone = n / steps.worth(table)[0, 1] if steps is not None else n
+    return float(r), float(_p_of_r(r, alone)), int(n), {"step": steps.unit if steps else ""}
 
 
 def build_insight(

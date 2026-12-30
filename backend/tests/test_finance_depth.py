@@ -10,6 +10,8 @@ reporting anything at all would be the failure.
 """
 from __future__ import annotations
 
+import re
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -207,17 +209,53 @@ def segment_loss_df():
 def test_loss_making_segment_is_named_and_sized(segment_loss_df):
     out = _run(_finance_loss_making_segments, segment_loss_df)
     text = _text(out)
-    assert out["findings"], "a segment trading 20% below cost was not reported"
-    assert "Wholesale" in text, "the loss-making segment is not named"
+    assert out["insights"], "a segment trading 20% below cost was not reported"
+    assert re.match(r"'Wholesale' loses [\d,]+, 2\d% of what the others earn$",
+                    out["insights"][0].title), out["insights"][0].title
     assert out["risks"], "no risk raised for a segment trading below cost"
+    # The three groups' own totals, and the sums they add up to.
+    profit = segment_loss_df["revenue"] - segment_loss_df["cost"]
+    by = profit.groupby(segment_loss_df["category"]).sum()
+    assert "{:,.0f}".format(by["Retail"]) in text and "{:,.0f}".format(by["Wholesale"]) in text
+    assert "would be {:,.0f} instead of {:,.0f}.".format(by[by > 0].sum(), by.sum()) in text
 
 
 def test_loss_drag_is_stated_against_the_profitable_segments(segment_loss_df):
     """"Loses 180,000" means nothing without the scale it is measured
     against."""
     out = _run(_finance_loss_making_segments, segment_loss_df)
-    assert any("%" in f for f in out["findings"]), \
+    assert any("% lower" in r for r in out["risks"]), \
         "the drag is reported in absolute terms only"
+
+
+def test_a_region_that_loses_money_is_found_in_whatever_column():
+    """Only the category or department was looked at: a region that lost money
+    for three years stood above "no finding met the evidence threshold"."""
+    from app.engines.story_engine import generate_story
+    rng = np.random.default_rng(3)
+    months = pd.date_range("2021-01-01", periods=36, freq="MS")
+    df = pd.concat([pd.DataFrame({"Month": months, "Region": region,
+                                  "Revenue": (level * rng.normal(1, .05, 36)).round()})
+                    for region, level in (("North", 150_000), ("South", 90_000), ("West", 42_000))])
+    df["Expenses"] = (20_000 + .6 * df["Revenue"] * rng.normal(1, .02, len(df))).round()
+    df = df.reset_index(drop=True)
+    story = generate_story(df)
+    card, = [i for i in story.top_insights if i.category == "finance_segment_loss"]
+    assert card.title.startswith("'West' loses ") and "over 36 months" in card.evidence
+    assert not any("lose money" in i.title or "2021" in i.title for i in story.top_insights)
+
+
+def test_twenty_groups_that_lose_money_by_chance_are_no_finding():
+    """A business that hardly earns anything: about half of its branches end
+    in the red whoever runs them."""
+    told = 0
+    for seed in range(20):
+        rng = np.random.default_rng(seed)
+        df = pd.DataFrame({"Branch": rng.choice(["B%02d" % k for k in range(20)], 2000),
+                           "Revenue": rng.gamma(4, 250, 2000).round(2)})
+        df["Cost"] = (df["Revenue"] - rng.normal(4, 200, 2000)).clip(lower=0).round(2)
+        told += bool(_run(_finance_loss_making_segments, df)["insights"])
+    assert told <= 1
 
 
 def test_all_profitable_segments_produce_no_loss_finding():

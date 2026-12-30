@@ -274,7 +274,7 @@ def test_reps_who_differ_only_by_chance_get_no_coaching_upside():
                        "region": rng.choice(["N", "S"], n)})
     story = generate_story(df)
     text = " ".join(story.key_findings + story.opportunities + [i.title for i in story.top_insights])
-    assert "upside" not in text and "Rep Performance Spread" not in text, text
+    assert "upside" not in text and "times as much" not in text, text
 
 
 def test_a_real_rep_gap_is_still_reported():
@@ -288,4 +288,6 @@ def test_a_real_rep_gap_is_still_reported():
     df = pd.DataFrame({"owner": owner, "revenue": rng.gamma(2, scale).round(0),
                        "region": rng.choice(["N", "S"], n)})
     titles = [i.title for i in generate_story(df).top_insights]
-    assert any("Rep Performance Spread" in t for t in titles), titles
+    # By name: "Highest Rep 2.4x the Lowest" left the reader to find out who.
+    assert any(t.startswith("'Ana' sells 2.") and "times as much per record as '" in t
+               for t in titles), titles

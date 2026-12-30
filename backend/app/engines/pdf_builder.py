@@ -39,15 +39,17 @@ from reportlab.platypus import (
 )
 from reportlab.pdfgen import canvas as CV
 from app.engines.report_blueprints import blueprint_for
-from app.services.columns import event_date
+from app.services.columns import event_date, summary_of
 from app.services.dtypes import is_text_dtype, text_columns
 
-from app.i18n import date_text, month_year, tr, with_stops, without_stops
+from app.i18n import (
+    date_text, month_year, numbered_steps, tr, with_stops, without_stops)
 from app.engines.pdf_fonts import (FONT_BOLD, FONT_ITALIC, FONT_REG, draw_mixed,
                                     mixed_width, script_markup)
 logger = logging.getLogger(__name__)
 
 from app.services.stat_guards import p_eq  # noqa: E402
+from app.services.wording import count  # noqa: E402
 
 W, H = A4
 CW_DEFAULT = W - 36 * mm   # content width (18mm each side)
@@ -215,7 +217,6 @@ def _build_cover(T: dict, config: dict, kpis_preview: list) -> bytes:
     draw_mixed(cv, x0, H * 0.62 + 24*mm, domain_lbl, FONT_BOLD, 8.5)
 
     # Title, wrapped to the cover's width by measured text width.
-    from reportlab.pdfbase.pdfmetrics import stringWidth
     size = 30 if len(title) <= 40 else 24
     max_w = W - x0 - 22*mm
     words, lines, line = title.split(), [], ""
@@ -252,11 +253,11 @@ def _build_cover(T: dict, config: dict, kpis_preview: list) -> bytes:
             kx = x0 + i * bw
             value = str(kpi.get("value", ""))
             vsize = 18
-            while vsize > 10 and stringWidth(value, FONT_BOLD, vsize) > bw - 4*mm:
+            while vsize > 10 and mixed_width(value, FONT_BOLD, vsize) > bw - 4*mm:
                 vsize -= 1
             cv.setFillColor(_c(T["primary"]))
-            cv.setFont(FONT_BOLD, vsize)
-            cv.drawString(kx, ky, value)
+            # Drawn in the Latin font alone, "जन 2023 – दिस 2023" lost its months.
+            draw_mixed(cv, kx, ky, value, FONT_BOLD, vsize)
             cv.setFillColor(_c(T["text_muted"]))
             draw_mixed(cv, kx, ky - 6*mm, tr(str(kpi.get("label", "")))[:24], FONT_REG, 8)
         cv.setStrokeColor(_c(T["border"]))
@@ -715,7 +716,7 @@ def _summary_cards(insights, msgs) -> list:
 
 
 def _exec_summary(story, s, T, summary, findings, risks, opps, CW, scorecard=None,
-                  n_rows=None, insights=None):
+                  n_rows=None, insights=None, totals=None):
     """Key messages first, then the scorecard, then the supporting findings.
 
     A consulting summary states the size and direction of the business and
@@ -723,7 +724,11 @@ def _exec_summary(story, s, T, summary, findings, risks, opps, CW, scorecard=Non
     figure; the statistical findings support them. Without a revenue-like
     measure there is no scorecard and the summary is the analysis's own."""
     _sec(story, s, T, "Executive Summary")
-    if n_rows is not None and n_rows < SMALL_SAMPLE:
+    if totals is not None:
+        # Eighteen months of totals are no sample of eighteen records.
+        story.append(Paragraph(_clean(tr("{}: they show where the figures went, not why.".format(
+            count(len(totals.names), totals.unit) + " of totals"))), s["note"]))
+    elif n_rows is not None and n_rows < SMALL_SAMPLE:
         # Forty rows cannot carry the comparisons a report makes between
         # periods and groups; the reader is told before the first figure.
         story.append(Paragraph(_clean(tr(
@@ -789,25 +794,33 @@ _UP_IS_BAD = {"Average discount", "Budget used", "Estimate used"}
 def _scorecard_table(story, s, T, sc, CW):
     """Headline measures, this period against the last, as one table."""
     from app.engines.scorecard import fmt_change, fmt_value
-    from app.engines.chart_exporter import fmt
+    from app.engines.chart_exporter import fmt_pair
     story.append(Paragraph(_clean(tr("Performance scorecard")), s["h3"]))
     if sc.has_comparison:
-        headers = ["Measure", tr(sc.period), tr(sc.prior_period), "Change"]
+        headers = ["Measure"] + [p[:1].upper() + p[1:] for p in (
+            tr(sc.period), tr(sc.prior_period))] + ["Change"]
         rows = []
         for m in sc.metrics:
-            prior = ("{:.1f}%".format(m.prior * 100) if m.kind == "pct"
-                     else fmt(m.prior)) if m.prior is not None else "—"
+            now, prior = fmt_value(m), "—"
+            if m.prior is not None and m.kind == "pct":
+                prior = "{:.1f}%".format(m.prior * 100)
+            elif m.prior is not None:
+                now, prior = fmt_pair(m.value, m.prior)
             ch = m.change
             colour = T["text_muted"]
             if ch is not None and abs(ch) >= 0.05:
                 good = (ch > 0) != (m.label in _UP_IS_BAD)
                 colour = T["positive"] if good else T["negative"]
-            rows.append([tr(m.label), fmt_value(m), prior,
+            rows.append([tr(m.label), now, prior,
                          _coloured(fmt_change(m), colour)])
         _gtable(story, T, headers, rows, [CW*0.34, CW*0.22, CW*0.22, CW*0.22])
-        story.append(Paragraph(_clean(tr(
-            "Whole calendar months; the change for a percentage is in percentage points.")),
-            s["note"]))
+        if sc.date_col:
+            story.append(Paragraph(_clean(tr(
+                "Whole calendar months; the change for a percentage is in percentage points.")),
+                s["note"]))
+        elif any(m.kind == "pct" for m in sc.metrics):
+            story.append(Paragraph(_clean(tr(
+                "The change for a percentage is in percentage points.")), s["note"]))
     else:
         _gtable(story, T, ["Measure", "Value"],
                 [[tr(m.label), fmt_value(m)] for m in sc.metrics], [CW*0.6, CW*0.4])
@@ -825,7 +838,7 @@ def _scorecard_table(story, s, T, sc, CW):
 #  TOP INSIGHTS
 # ══════════════════════════════════════════════════════════
 
-def _top_insights(story, s, T, insights, CW, domain: str = "general"):
+def _top_insights(story, s, T, insights, CW, domain: str = "general", key_messages: bool = False):
     """Findings under the headings the domain's reader expects.
 
     A flat "Top Insights" list is a tool's default output. A finance
@@ -846,10 +859,14 @@ def _top_insights(story, s, T, insights, CW, domain: str = "general"):
     if not insights:
         _sec(story, s, T, "Findings",
              "What the data shows, why it matters, and what to check next")
+        # Under a key message that a region loses money it said that nothing
+        # had met the threshold.
         story.append(Paragraph(
-            "No finding in this dataset met the evidence threshold for "
-            "inclusion. That is a result, not an omission: the analysis "
-            "ran and found nothing it could support.", s["body"]))
+            ("Beyond the key messages of the executive summary, nothing here stands out "
+             "by more than chance. " if key_messages else
+             "Nothing in this dataset stands out by more than chance. ") +
+            "That is a result too: the trends, the differences between groups and the "
+            "links between measures were all tested.", s["body"]))
         note = withheld_note(guarded)
         if note:
             story.append(Paragraph(_clean(note), s["note"]))
@@ -1351,11 +1368,14 @@ def _dataset_overview(story, s, T, df, profile, CW):
 
     # Identifiers get their own row and stay out of the statistics: the mean
     # of employee_id is not a figure anyone should read.
-    from app.engines.domains.base import is_id_column
+    # So does a year written as a number, whose average is no figure either.
+    from app.engines.domains.base import is_calendar_number, is_id_column
     id_cols  = [c for c in df.columns if is_id_column(c, df[c])]
-    num_cols = [c for c in df.select_dtypes(include="number").columns if c not in id_cols]
+    calendar = [c for c in df.columns if is_calendar_number(c, df[c])]
+    num_cols = [c for c in df.select_dtypes(include="number").columns
+                if c not in id_cols and c not in calendar]
     cat_cols = [c for c in text_columns(df) if c not in id_cols]
-    dt_cols  = df.select_dtypes(include="datetime").columns.tolist()
+    dt_cols  = df.select_dtypes(include="datetime").columns.tolist() + calendar
 
     rows = [[kind, len(cols), ", ".join(map(str, cols[:8]))]
             for kind, cols in (("Measures", num_cols), ("Categories", cat_cols),
@@ -1383,8 +1403,8 @@ def _dataset_overview(story, s, T, df, profile, CW):
         # median is 0, which describes no typical record at all.
         from app.engines.outliers import HEAVY_SKEW, is_discrete
         skewed = [str(c) for c in num_cols[:10]
-                  if abs(float(pd.to_numeric(df[c], errors="coerce").skew() or 0)) > HEAVY_SKEW
-                  and not is_discrete(df[c])]
+                  if summary_of(df) is None and not is_discrete(df[c])
+                  and abs(float(pd.to_numeric(df[c], errors="coerce").skew() or 0)) > HEAVY_SKEW]
         if skewed:
             story.append(Paragraph(
                 "{} {} skewed, so the median describes a typical record better "
@@ -1437,10 +1457,14 @@ def _stats_section(story, s, T, stats_report, CW):
         _gtable(story, T,
                 ["Measure", "With", "Rank r", "Adjusted p", "Strength"],
                 rows, [CW*x for x in [0.28, 0.28, 0.13, 0.15, 0.16]])
+        step = getattr(sig[0], "step", "")
         story.append(Paragraph(
-            "Spearman rank correlation, the measure the exhibits use, with p adjusted "
-            "for the number of pairs tested. Two measures that move together are "
-            "associated; that does not show that one drives the other.", s["note"]))
+            ("Spearman rank correlation of the changes from one {} to the next, with p "
+             "adjusted for the number of pairs tested. ".format(step) if step else
+             "Spearman rank correlation, the measure the exhibits use, with p adjusted "
+             "for the number of pairs tested. ") +
+            "Two measures that move together are associated; that does not show that one "
+            "drives the other.", s["note"]))
 
 
 # ══════════════════════════════════════════════════════════
@@ -1621,7 +1645,6 @@ def _charts_section(story, s, T, chart_data, CW, source: str = ""):
 #  RECOMMENDATIONS
 # ══════════════════════════════════════════════════════════
 
-_STEP_NUMBER = re.compile(r"(?:^|\s+)\d{1,2}\.\s+")
 # Topics a key message and a finding can both be about; the key message's
 # step already covers the topic.
 _STEP_TOPICS = ("discount", "return", "margin")
@@ -1629,7 +1652,7 @@ _STEP_TOPICS = ("discount", "return", "margin")
 
 def _first_step(action: str) -> str:
     """The first of "1. Export …  2. Contact …", or the whole action."""
-    steps = [p.strip() for p in _STEP_NUMBER.split(str(action or "")) if p.strip()]
+    steps = numbered_steps(str(action or ""))
     return steps[0] if steps else ""
 
 
@@ -1986,12 +2009,13 @@ def build_pdf(
 
     _exec_summary(story, s, T, executive_summary,
                   findings, risks, opportunities, CW, scorecard=scorecard,
-                  n_rows=len(df), insights=top_insights)
+                  n_rows=len(df), insights=top_insights, totals=summary_of(df))
     _dq_note(story, s, T, df, profile, CW)
     # Findings come straight after the summary and the data-quality note; the
     # step-by-step preparation and its SQL are reference material and sit at
     # the back (they pushed the findings to page 6 of a ten-page report).
-    _top_insights(story, s, T, top_insights, CW, domain=domain)
+    _top_insights(story, s, T, top_insights, CW, domain=domain,
+                  key_messages=bool(getattr(scorecard, "messages", None)))
     if attrition:
         _attrition_page(story, s, T, attrition, CW)
     _charts_section(story, s, T, chart_data, CW, source=_source_line(df, config))

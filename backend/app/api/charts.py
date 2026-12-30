@@ -111,8 +111,9 @@ def kpis(ds_id: str, body: FiltersBody, owner: str = Depends(current_owner)):
 
 
 _CARD_ORDER = ("Revenue", "Deal value", "Spend", "Amount", "Profit", "Profit margin", "Orders",
-               "Records", "Average order value", "Revenue per record", "Deal value per record",
-               "Spend per record", "Amount per record",
+               "Records", "Months", "Quarters", "Years", "Average order value",
+               *("{} per {}".format(what, each) for what in ("Revenue", "Deal value", "Spend", "Amount")
+                 for each in ("record", "month", "quarter", "year")),
                "Average discount",
                "Customers", "Units")
 _UP_IS_BAD = {"Average discount", "Budget used", "Estimate used"}
@@ -166,8 +167,9 @@ def _scorecard_cards(df: pd.DataFrame, whole: pd.DataFrame = None):
             card["delta_unit"] = "pp" if m.kind == "pct" else "%"
             card["delta_good"] = (ch > 0) != (label in _UP_IS_BAD) if abs(ch) >= 0.05 else None
             prior = ("{:.1f}%".format(m.prior * 100) if m.kind == "pct" else _compact(m.prior))
-            months = sc.prior_period.split(" ")[0]
-            card["sub"] = "vs {} prior {} months".format(prior, months)
+            card["sub"] = ("vs {} prior {}".format(prior, sc.prior_period.split(" to ")[0])
+                           if " to " in sc.prior_period else
+                           "vs {} in the {}".format(prior, sc.prior_period))
         if label in sc.sources:
             # Which column the figure is computed from ("Revenue is the
             # total of 'Sales'."), as the PDF's scorecard states it.
@@ -177,8 +179,10 @@ def _scorecard_cards(df: pd.DataFrame, whole: pd.DataFrame = None):
         cards.append(card)
         if len(cards) == 6:
             break
-    period = ("{} against the {} before".format(sc.period, sc.prior_period.split(" to ")[0])
-              if sc.has_comparison else "")
+    period = ("" if not sc.has_comparison else
+              "{} against the {} before".format(sc.period, sc.prior_period.split(" to ")[0])
+              if " to " in sc.prior_period else
+              "{} against the {}".format(sc.period, sc.prior_period))
     return cards, period
 
 
@@ -232,11 +236,8 @@ def auto_tiles(df: pd.DataFrame) -> List[dict]:
         tiles.append({"title": "{} {} by {}".format(word(m), _label(m).lower(), _label(g).lower()),
                       "type": "bar", "x": g, "y": m, "agg": agg(m)})
     if len(measures) >= 3:
-        corr = df[measures[:8]].corr(method="spearman").abs()
-        np_corr = corr.where(~pd.DataFrame(
-            [[i == j for j in range(len(corr))] for i in range(len(corr))],
-            index=corr.index, columns=corr.columns))
-        if float(np_corr.max().max()) >= 0.3:
+        from app.engines.domains.base import correlations
+        if any(e["significant"] for e in correlations(df, min_r=0.3, of=measures[:8])):
             tiles.append({"title": "How the measures relate", "type": "heatmap"})
     for i, t in enumerate(tiles, 1):
         t["id"] = "t{}".format(i)
@@ -321,7 +322,7 @@ def _figure(df: pd.DataFrame, req: ChartRequest) -> dict:
             fig = chart_engine.make_histogram(df, req.x or req.y, req.nbins, req.title)
         elif t == "heatmap":
             from app.engines.chart_exporter import _measures
-            fig = chart_engine.make_heatmap(df[_measures(df)[:8]])
+            fig = chart_engine.make_heatmap(df, _measures(df)[:8])
         elif t == "scatter":
             fig = chart_engine.make_scatter(df, req.x, req.y, req.color, req.title)
         elif t in ("bar", "line", "area", "pie"):

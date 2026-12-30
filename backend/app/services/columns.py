@@ -17,10 +17,12 @@ asks this module, so they also agree with each other.
 from __future__ import annotations
 
 import logging
+import math
 import re
 from collections import Counter
+from dataclasses import dataclass
 from functools import lru_cache
-from typing import Callable, Iterable, Optional, Tuple
+from typing import Callable, Dict, Iterable, List, Optional, Tuple
 
 import pandas as pd
 
@@ -375,7 +377,11 @@ _AFTERWARDS = ("ship", "shipped", "shipping", "delivery", "delivered", "due", "e
 def event_date(df: pd.DataFrame, at_least: int = 20) -> Optional[str]:
     """The date the rows happened on. The column with the fewest blanks used
     to be taken, and a customer's date of birth has none: a report covered
-    "Jan 1960 to Dec 2004" and compared revenue by year of birth."""
+    "Jan 1960 to Dec 2004" and compared revenue by year of birth.
+
+    `at_least` rows have one, or nearly all rows of a shorter file: a year in
+    twelve rows, one a month, had no date and so no trend."""
+    at_least = min(at_least, max(4, math.ceil(0.9 * len(df))))
     dates = {c: int(df[c].notna().sum()) for c in df.columns
              if pd.api.types.is_datetime64_any_dtype(df[c]) and not named(c, *_BEGAN)}
     dates = {c: n for c, n in dates.items() if n >= at_least}
@@ -409,7 +415,11 @@ def month_numbers(s: pd.Series) -> Optional[pd.Series]:
     """1 to 12 for a column of months, as names or as numbers; None otherwise."""
     if not pd.api.types.is_numeric_dtype(s) and not pd.api.types.is_datetime64_any_dtype(s):
         text = s.astype("string").str.strip().str.lower().str.rstrip(".")
-        s = text.map(_MONTHS).astype("Float64").where(text.isin(list(_MONTHS)), text)
+        n = text.map(_MONTHS).astype("Float64").fillna(
+            pd.to_numeric(text, errors="coerce").astype("Float64"))
+        if (n.isna() & text.notna()).any():
+            return None                       # "Jan-23", or a "Total" below them
+        s = n
     return _within(s, 1, 12)
 
 
@@ -463,21 +473,26 @@ def periods(df: pd.DataFrame, most: int = 60) -> Optional[pd.Series]:
     dates, by whole month or week when there are many; or its year with its
     month, quarter or week; or the months of a file about one year. None when
     the file has none: "month" somewhere in a name does not make one."""
+    return _periods_from(df, most)[0]
+
+
+def _periods_from(df: pd.DataFrame, most: int = 60) -> Tuple[Optional[pd.Series], List[str]]:
+    """(the periods, the columns they are read from)."""
     date = event_date(df, at_least=6)
     if date is not None:
         d = df[date]
         # One date a month, its first or its last day, stands for the month.
         if (d.dt.is_month_start | d.dt.is_month_end)[d.notna()].all():
-            return d.dt.to_period("M")
+            return d.dt.to_period("M"), [date]
         if d.nunique() <= most:
-            return d
+            return d, [date]
         by_month = _whole(d, "M")
-        return by_month if by_month.nunique() >= 6 else _whole(d, "W")
+        return (by_month if by_month.nunique() >= 6 else _whole(d, "W")), [date]
     for c in df.columns:
         if named(c, "period", "quarter", "year", "fy", "month"):
             written = _written_periods(df[c])
             if written is not None and written.nunique() >= 2:
-                return written
+                return written, [c]
     year = pick(df, "year", "fy", where=lambda c: set(words(c)) <= _A_YEAR
                 and _within(df[c], 1900, 2100) is not None)
     y = _within(df[year], 1900, 2100) if year is not None else None
@@ -488,14 +503,139 @@ def periods(df: pd.DataFrame, most: int = 60) -> Optional[pd.Series]:
             continue
         p = read(df[part])
         if y is None:
-            return p if word == "month" else None
+            return (p, [part]) if word == "month" else (None, [])
         known = y.notna() & p.notna()
         out = pd.Series(None, index=df.index, dtype="object")
         for (a, b), rows in df[known].groupby([y[known], p[known]]).groups.items():
             out.loc[rows] = ("{:.0f}-W{:02.0f}".format(a, b) if word == "week" else
                              pd.Period(year=int(a), **{word: int(b)}, freq=word[0].upper()))
-        return out
-    return y
+        return out, [year, part]
+    return y, [year] if year is not None else []
+
+
+def period_word(p: pd.Series) -> str:
+    """What each of these periods is: "month", "quarter", "year", "week",
+    "day", or "period" where nothing says."""
+    known = p.dropna()
+    if known.empty:
+        return "period"
+    if pd.api.types.is_datetime64_any_dtype(known):
+        return "day"
+    first = known.iloc[0]
+    if isinstance(first, pd.Period):
+        return {**_TIMES, "W": "week"}.get(first.freqstr[0], "period")
+    if pd.api.types.is_number(first):
+        return "month" if known.max() <= 12 else "year"
+    return "period"
+
+
+def dated(df: pd.DataFrame) -> pd.DataFrame:
+    """The file with its year and its month as one date where it has no date
+    of its own: columns "Year" and "Month" gave no trend and no forecast. A
+    fiscal year is left alone: its April may lie in the calendar year before."""
+    if event_date(df) is not None:
+        return df
+    p, source = _periods_from(df)
+    if p is None or len(source) != 2 or named(source[0], "fiscal", "financial", "fy", "ay"):
+        return df
+    known = p.dropna()
+    if known.empty or not all(isinstance(v, pd.Period) for v in known.unique()):
+        return df
+    starts = {v: v.start_time for v in known.unique()}
+    return df.assign(**{source[1]: pd.to_datetime(p.map(starts))})
+
+
+_TIMES = {"M": "month", "Q": "quarter", "Y": "year"}
+
+
+@dataclass(frozen=True)
+class Summary:
+    """How a sheet of totals counts time: one row, or one for each region, a
+    month, a quarter or a year."""
+    unit: str
+    at: pd.Series                # each row's place in time; a gap is a missing period
+    names: Dict[int, str]        # what each place is called
+
+    def last(self, k: int, before: int = 0) -> Optional[pd.Series]:
+        """The rows of the latest `k` periods, `before` of them skipped; None
+        when one of those is missing."""
+        end = int(self.at.max()) - before
+        rows = self.at.between(end - k + 1, end)
+        return rows if self.at[rows].nunique() == k else None
+
+    def row(self, of: Optional[pd.Series] = None) -> str:
+        """What one row is: "month" where there is one a month (for each shop,
+        given the column of shops), otherwise "row"."""
+        again = (self.at.duplicated() if of is None else
+                 pd.DataFrame({"at": self.at, "of": of}).duplicated())
+        return "row" if again[self.at.notna()].any() else self.unit
+
+
+def summary_of(df: pd.DataFrame) -> Optional[Summary]:
+    """How the file sums up time, or None for one of single happenings. Read
+    as such, a year of monthly figures was "12 records" with a "revenue per
+    record", without a line by month or a comparison."""
+    if not 4 <= len(df) <= 50_000:
+        return None
+    p, source = _periods_from(df)
+    if p is None or p.isna().mean() > 0.1:
+        return None
+    known = p.dropna()
+    if pd.api.types.is_datetime64_any_dtype(known):
+        if known.nunique() != known.dt.to_period("M").nunique():
+            return None                              # several dates in a month
+        p, known = p.dt.to_period("M"), known.dt.to_period("M")
+    unit = period_word(known)
+    if unit not in _TIMES.values():
+        return None
+    place = (lambda v: v.ordinal) if isinstance(known.iloc[0], pd.Period) else int
+    at = p.map(place, na_action="ignore")
+    names = {place(v): period_name(v) for v in known.unique()}
+    at = pd.to_numeric(at, errors="coerce").astype("Float64")
+    if at.nunique() < 4 or _lists_things(df, source, at):
+        return None
+    if unit == "month":
+        at, unit, names = _longer(at, names)
+    # In the file's own words: "FY23-24", not 2023.
+    if len(source) == 1 and not pd.api.types.is_datetime64_any_dtype(df[source[0]]):
+        own = df[source[0]].astype("string").str.strip().groupby(at).first()
+        names = {int(k): str(v) for k, v in own.items()}
+    return Summary(unit, at, names)
+
+
+def row_word(df: pd.DataFrame, of: Optional[str] = None) -> str:
+    """What a sentence calls one row of the file: "record", or "month" in a
+    sheet of monthly totals: "'North' sells 23% more per record than 'West'"
+    was said of a sheet with a line a quarter for each region."""
+    summary = summary_of(df)
+    return "record" if summary is None else summary.row(df[of] if of else None)
+
+
+def _lists_things(df: pd.DataFrame, source: List[str], at: pd.Series) -> bool:
+    """Whether the rows are orders, films or cars that have a period, not the
+    totals of one: each has its own name or number, or many share both their
+    period and every label."""
+    if order_column(df) is not None:
+        return True
+    labels = [c for c in df.columns if c not in source and _is(df, c, "text")]
+    if any(df[c].nunique() >= max(4, 0.9 * len(df)) for c in labels):
+        return True
+    return bool(df[labels].assign(_at=at).duplicated().mean() > 0.02)
+
+
+def _longer(at: pd.Series, names: Dict[int, str]) -> Tuple[pd.Series, str, Dict[int, str]]:
+    """Months that always lie three or twelve apart are quarters or years."""
+    places = sorted(int(v) for v in at.dropna().unique())
+    steps = {b - a for a, b in zip(places, places[1:])}
+    for size, unit in ((12, "year"), (3, "quarter")):
+        if size in steps and all(s % size == 0 for s in steps):
+            month = places[0] % 12                   # of the calendar year
+            whole = unit == "year" and month in (0, 11) or unit == "quarter" and month % 3 != 1
+            named_by = {(v - places[0]) // size:
+                        period_name(pd.Period(ordinal=v, freq="M").asfreq("Y" if unit == "year" else "Q"))
+                        if whole else names[v] for v in places}
+            return (at - places[0]) // size, unit, named_by
+    return at, "month", names
 
 
 def covered(dates, freq: str = "M") -> Optional[Tuple[pd.Period, pd.Period]]:
@@ -514,6 +654,13 @@ def covered(dates, freq: str = "M") -> Optional[Tuple[pd.Period, pd.Period]]:
         d = d.dt.tz_localize(None)
     days = d.dt.normalize().drop_duplicates().sort_values()
     first, last = days.iloc[0], days.iloc[-1]
+    # One date a quarter or a year stands for all of it.
+    if freq == "M" and len(days) >= 3 and (days.dt.is_month_start.all() or days.dt.is_month_end.all()):
+        months = days.dt.year * 12 + days.dt.month
+        size = next((k for k in (12, 3) if (months.diff().dropna() % k == 0).all()), 1)
+        starts = bool(days.dt.is_month_start.all())
+        return (first.to_period("M") - (0 if starts else size - 1),
+                last.to_period("M") + (size - 1 if starts else 0))
     grace = pd.Timedelta(days=3 if freq == "M" else 0)
     if len(days) > 1:
         usual = min(days.diff().quantile(0.9), pd.Timedelta(days=31))
@@ -543,7 +690,8 @@ def period_name(value) -> str:
         kind = value.freqstr[0]
         if kind == "Q":
             return "Q{} {}".format(value.quarter, value.year)
-        return value.strftime("%b %Y") if kind == "M" else value.start_time.strftime("%d %b %Y")
+        return (value.strftime("%b %Y") if kind == "M" else str(value.year) if kind == "Y"
+                else value.start_time.strftime("%d %b %Y"))
     try:
         n = float(value)
     except (TypeError, ValueError):

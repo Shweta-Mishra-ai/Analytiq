@@ -73,11 +73,11 @@ def test_bi_does_not_call_a_product_price_gap_outperformance():
     from app.engines.bi_engine import run_bi
     text = " ".join(run_bi(_sales()).key_insights)
     assert "outperforms" not in text and "best cohort" not in text
-    assert "mostly reflects what each sells for" in text
+    assert "mostly reflects what is sold" in text
 
 
-def test_the_insight_card_for_product_groups_reads_as_price_mix():
+def test_the_insight_card_for_product_groups_reads_as_product_mix():
     from app.engines.story_engine import generate_story
     titles = [getattr(i, "title", "") for i in generate_story(_sales()).top_insights]
     assert not any("by 'category': the median" in t for t in titles)
-    assert any("(price mix)" in t for t in titles), titles
+    assert any("(product mix)" in t for t in titles), titles

@@ -27,11 +27,15 @@ a sum of orders, so its variance is the sum of their squares). Without
 this a 169 → 140 swing in one region's orders, a fluke, was reported as a
 cause beside the real one. Segments with too few rows in either period are
 not named either; their movement is still in the totals.
+
+A sheet of totals (a row a month for each product) has no orders to measure
+chance by: there each segment's periods are compared with its own a year
+before, or with how much it moves from one to the next.
 """
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import List, Optional
 
 import numpy as np
@@ -118,8 +122,25 @@ def _groupings(data: pd.DataFrame, skip=()) -> List[str]:
     return out
 
 
+def _z_of_totals(data, measure, cur, pri, col, summary) -> pd.Series:
+    """Of a sheet of totals: each segment's change over its chance spread,
+    from its own periods."""
+    from scipy.stats import norm
+    from app.engines.scorecard import _change_p_value
+    at = summary.at.reindex(data.index)
+    every = np.sort(at.dropna().unique())
+    now, before = np.sort(at[cur].dropna().unique()), np.sort(at[pri].dropna().unique())
+    out = {}
+    for name, rows in data.groupby(col, observed=True):
+        line = rows[measure].groupby(at[rows.index]).sum().reindex(every, fill_value=0.0)
+        p = _change_p_value(line.reindex(now), line.reindex(before), line.astype(float))
+        out[name] = 0.0 if p is None else float(norm.isf(max(p, 1e-300) / 2)) * float(
+            np.sign(line.reindex(now).sum() - line.reindex(before).sum()))
+    return pd.Series(out, dtype=float)
+
+
 def _breakdown(data, measure, cur, pri, col, direction, z_cut=MIN_Z,
-               order=None) -> Optional[Breakdown]:
+               order=None, summary=None) -> Optional[Breakdown]:
     sq = data[measure] ** 2
     work = data.assign(_sq=sq)
     c = work.loc[cur].groupby(col, observed=True).agg(sum=(measure, "sum"), size=(measure, "size"),
@@ -158,6 +179,9 @@ def _breakdown(data, measure, cur, pri, col, direction, z_cut=MIN_Z,
     by_count = (zn.abs() >= z_cut) & (np.sign(zn) == np.sign(both["delta"]))
     both["z"] = np.where(by_count & (zn.abs() > both["z"].abs()), zn, both["z"])
     real = big & ((both["z"].abs() >= z_cut) | by_count)
+    if summary is not None:
+        both["z"] = _z_of_totals(data, measure, cur, pri, col, summary).reindex(both.index)
+        real = both["z"].abs() >= z_cut
     rows = both[real].sort_values("delta", key=lambda s: -s * direction)
     contribs = [Contribution(str(k), float(r["sum_p"]), float(r["sum_c"]),
                              float(r["delta"]), float(abs(r["delta"]) / gross), float(r["z"]))
@@ -174,19 +198,19 @@ def _breakdown(data, measure, cur, pri, col, direction, z_cut=MIN_Z,
 
 
 def _best(data, measure, cur, pri, direction, skip=(), order=None,
-          alpha: float = 0.05) -> Optional[Breakdown]:
+          alpha: float = 0.05, summary=None) -> Optional[Breakdown]:
     from scipy.stats import norm
     cols = _groupings(data, skip)
     # Every segment of every grouping is a test, twice (its value and its
     # number of orders); the bar rises with their number (Bonferroni, 5%
     # overall). At a flat 2, 6 of 40 datasets of pure noise had a "cause"
     # named.
-    m = 2 * sum(int(data[c].nunique()) for c in cols)
+    m = (2 if summary is None else 1) * sum(int(data[c].nunique()) for c in cols)
     z_cut = max(MIN_Z, float(norm.isf(alpha / (2 * max(m, 1)))))
     best = None
     for col in cols:
         try:
-            b = _breakdown(data, measure, cur, pri, col, direction, z_cut, order)
+            b = _breakdown(data, measure, cur, pri, col, direction, z_cut, order, summary)
         except Exception:
             logger.debug("breakdown failed for %s", col, exc_info=True)
             continue
@@ -203,16 +227,17 @@ def explain_change(df: pd.DataFrame) -> Optional[ChangeExplanation]:
 
 def explain_change_or_reason(df: pd.DataFrame):
     """(explanation, None) or (None, the reason there is none, in words)."""
-    from app.engines.scorecard import (_change_p_value, _monthly_pair, _periods,
-                                       build_scorecard)
+    from app.engines.scorecard import (_change_p_value, _monthly_pair, _periods, _summed,
+                                       build_scorecard, goes_on, within_swings)
     from app.engines.domains.plans import readable
-    from app.services.columns import order_column
+    from app.services.columns import order_column, summary_of
     df, _plan, _left_out = readable(df)
     sc = build_scorecard(df)
     if not sc.revenue_col:
         return None, ("No change to explain: there is no money measure, such as sales or "
                       "revenue, to follow.")
-    if not sc.date_col:
+    summary = summary_of(df)
+    if not sc.date_col and summary is None:
         return None, "No change to explain: there is no date column to compare periods by."
     measure = sc.revenue_col
     data = df.copy()
@@ -220,12 +245,17 @@ def explain_change_or_reason(df: pd.DataFrame):
     data = data[data[measure].notna()]
     order = order_column(df)
     headline, described = None, None
-    periods = _periods(data[sc.date_col]) if sc.period else None
+    if summary is not None:
+        summary = replace(summary, at=summary.at[data.index])
+    periods = (None if not sc.period else
+               _periods(data[sc.date_col], None, summary) if sc.date_col else _summed(summary))
     if periods:
+        # Of a sheet of totals the latest month is one figure: one look only.
         e = explain_periods(data, measure, periods[0], periods[1], sc.period,
-                            sc.prior_period, order, alpha=_LOOK_ALPHA)
+                            sc.prior_period, order, summary=summary,
+                            alpha=_LOOK_ALPHA if summary is None else 2 * _LOOK_ALPHA)
         if e is not None:
-            e.months = 12 if sc.period.startswith("12") else 3
+            e.months = 3 if sc.period.startswith("3 ") else 12
             if e.where is not None:
                 return e, None
             # The total moved but no group beyond chance: a description,
@@ -237,20 +267,19 @@ def explain_change_or_reason(df: pd.DataFrame):
             if pri:
                 headline = "'{}' changed {:+.1f}% between the {} and the {}".format(
                     measure, (cur - pri) / abs(pri) * 100, sc.period, sc.prior_period)
-    recent = _latest_month(data, measure, sc.date_col, order)
+    recent = _latest_month(data, measure, sc.date_col, order) if summary is None else None
     if recent is not None:
         return recent, None
     if described is not None:
         # As the report says of the same change; the page showed it in green.
-        pair = _monthly_pair(data, measure, sc.date_col, periods)
+        pair = _monthly_pair(data, measure, sc.date_col, periods, summary)
         p = _change_p_value(*pair) if pair else None
-        if p is not None and p >= 0.05:
+        if p is not None and p >= 0.05 and not goes_on(pair, summary):
             described.usual = True
-            described.sentences.append(
-                "A change this size is within what this data's month-to-month swings produce "
-                "(p={:.2f}); treat it as a fluctuation, not a trend, until more months confirm "
-                "it.".format(p))
+            described.sentences.append(within_swings(p, summary.unit if summary else "month"))
         return described, None
+    if headline and summary is not None:
+        return None, headline + ": too little to explain."
     if headline:
         return None, (headline + ", too little to explain, and in the latest month no "
                       "group moved by more than chance produces.")
@@ -301,10 +330,10 @@ def _latest_month(data, measure, date_col, order) -> Optional[ChangeExplanation]
 def explain_periods(data: pd.DataFrame, measure: str, cur, pri, period: str,
                     prior_period: str, order: Optional[str] = None,
                     where_only: bool = False,
-                    alpha: float = 0.05) -> Optional[ChangeExplanation]:
+                    alpha: float = 0.05, summary=None) -> Optional[ChangeExplanation]:
     """The explanation for given period masks. The scorecard calls this
     with its own periods (`where_only` for just the segments: it states
-    volume and value itself)."""
+    volume and value itself). `summary`: of a sheet of totals."""
     from app.engines.transactions import cancellation_mask
     now, before = float(data.loc[cur, measure].sum()), float(data.loc[pri, measure].sum())
     out = ChangeExplanation(measure, period, prior_period, before, now)
@@ -327,13 +356,15 @@ def explain_periods(data: pd.DataFrame, measure: str, cur, pri, period: str,
             out.orders_change = (n1 - n0) / n0 * 100
             out.value_change = (v1 - v0) / abs(v0) * 100 if v0 else None
 
-    out.where = _best(data, measure, cur, pri, direction, order=order, alpha=alpha)
+    out.where = _best(data, measure, cur, pri, direction, order=order, alpha=alpha,
+                      summary=summary)
     if out.where and out.where.contributions:
         lead = out.where.contributions[0]
         if np.sign(lead.delta) == direction:
             inside = data[data[out.where.column].astype(str) == lead.segment]
             within = _best(inside, measure, cur.loc[inside.index], pri.loc[inside.index],
-                           direction, skip=(out.where.column,), order=order, alpha=alpha)
+                           direction, skip=(out.where.column,), order=order, alpha=alpha,
+                           summary=summary)
             if within and within.concentration >= 0.4:
                 out.within, out.within_segment = within, lead.segment
     out.sentences = _sentences(out)
