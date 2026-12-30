@@ -12,6 +12,7 @@ host with health checks keeps the version before it running.
 """
 import json
 import logging
+import re
 from typing import Annotated, Literal
 from zoneinfo import ZoneInfo
 
@@ -24,6 +25,11 @@ logger = logging.getLogger(__name__)
 # What costs credits (services/credits.py).
 Charged = Literal["pdf_report", "health_report", "ml_train", "chat", "kb_answer", "kb_report",
                   "ai_reading"]
+
+
+# What .env.example had in place of two keys. Copied as it was, it switched
+# chat on with a key that every request failed with.
+_NOT_A_KEY = {"gsk_your_key_here", "your_gemini_key_here"}
 
 
 class Pack(TypedDict):
@@ -39,8 +45,9 @@ class AppConfig(BaseSettings):
     # ── LLM providers ────────────────────────────────────
     groq_api_key: str = Field(default="", alias="GROQ_API_KEY")
     gemini_api_key: str = Field(default="", alias="GEMINI_API_KEY")
-    # Anthropic Claude: tried first for chat, narratives and knowledge-base
-    # answers when the key is set.
+    # Anthropic Claude: asked first in chat, and for answers and reports from
+    # a knowledge base. No report of a dataset uses any of these: the engines
+    # write their findings themselves, from the figures.
     anthropic_api_key: str = Field(default="", alias="ANTHROPIC_API_KEY")
     claude_model: str = Field(default="claude-opus-5-5", alias="CLAUDE_MODEL")
     claude_timeout_sec: int = Field(default=90, alias="CLAUDE_TIMEOUT", ge=1)
@@ -62,22 +69,19 @@ class AppConfig(BaseSettings):
     # LM Studio. Point LOCAL_LLM_URL at the base (e.g.
     # http://localhost:11434) and name the model you have pulled.
     #
-    # Model choice is the client's, but for narrative work over tabular
-    # findings an instruction-tuned model in the 7-14B class is enough on
-    # a laptop, and a 30B+ one is noticeably better on a workstation with
-    # the memory for it. The app never depends on the model: the domain
-    # engines write their findings themselves and the LLM only adds prose.
+    # It answers from a client's documents before any cloud provider is
+    # asked, and in chat when none of those answers. An instruction-tuned
+    # model in the 7-14B class is enough on a laptop; a 30B+ one is
+    # noticeably better on a workstation with the memory for it.
     local_llm_url: str = Field(default="", alias="LOCAL_LLM_URL")
-    # Gemma is the default because it is openly licensed, ships in sizes
-    # that run on a laptop as well as a workstation, and is instruction-
-    # tuned for exactly this kind of work — turning computed figures into
-    # a paragraph. Set LOCAL_LLM_MODEL to whatever tag you have actually
-    # pulled; this default only saves naming it when it matches.
+    # Gemma is the default because it is openly licensed and ships in sizes
+    # that run on a laptop as well as a workstation. Set LOCAL_LLM_MODEL to
+    # whatever tag you have actually pulled.
     local_llm_model: str = Field(default="gemma3:12b", alias="LOCAL_LLM_MODEL")
     local_llm_timeout_sec: int = Field(default=120, alias="LOCAL_LLM_TIMEOUT", ge=1)
     # When on, no client data may be sent to a third-party API. Cloud
     # calls are refused rather than skipped, so a misconfiguration is
-    # visible immediately instead of showing up as slightly worse prose.
+    # visible immediately.
     llm_privacy_mode: bool = Field(default=False, alias="LLM_PRIVACY_MODE")
 
     # ── Upload limits ────────────────────────────────────
@@ -306,6 +310,10 @@ class AppConfig(BaseSettings):
         if not isinstance(value, str):
             return value
         value, field = value.strip(), cls.model_fields[info.field_name]
+        if info.field_name.endswith("_api_key"):
+            # The example had a note after each key on the same line, which
+            # docker run --env-file takes for part of it.
+            value = "" if not value or value.split()[0] in _NOT_A_KEY else value.split()[0]
         return field.default if not value and field.annotation is not bool else value
 
     @field_validator("credits_timezone")
@@ -328,6 +336,15 @@ class AppConfig(BaseSettings):
     @classmethod
     def _capitals(cls, value):
         return value.upper()
+
+    @field_validator("invoice_prefix")
+    @classmethod
+    def _part_of_an_address(cls, value):
+        # The number is in the address an invoice is downloaded from: with
+        # "AQ/IN" no buyer could open theirs.
+        if not re.fullmatch(r"[A-Za-z0-9-]+", value):
+            raise ValueError("use letters, digits and hyphens only")
+        return value
 
     @property
     def effective_admin_key(self) -> str:

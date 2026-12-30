@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 import shutil
 import threading
 import time
@@ -49,6 +50,70 @@ _STORAGE_PROBLEMS = {
 }
 
 
+# Of these, one without the other does something else than was meant.
+_TOGETHER = (
+    ("RAZORPAY_KEY_ID", "RAZORPAY_KEY_SECRET", "paying with Razorpay is off"),
+    ("PAYPAL_CLIENT_ID", "PAYPAL_CLIENT_SECRET", "paying with PayPal is off"),
+    ("TURNSTILE_SITE_KEY", "TURNSTILE_SECRET", "the robot check on the sign-up form is off"),
+    ("S3_ACCESS_KEY_ID", "S3_SECRET_ACCESS_KEY",
+     "the file storage is opened with whatever other credentials this machine has, or none"),
+    ("SMTP_USER", "SMTP_PASSWORD", "the mail server will refuse to send"),
+)
+
+
+def _quiet_mistakes() -> List[str]:
+    """Settings that are accepted and then do not do what was meant: found
+    out by a client, or in the accounts at the end of the month."""
+    from app.services import billing, emails, invoices
+    out: List[str] = []
+
+    def filled(name: str) -> bool:
+        return bool(getattr(config, name.lower()))
+
+    for a, b, effect in _TOGETHER:
+        if filled(a) != filled(b):
+            here, missing = (a, b) if filled(a) else (b, a)
+            out.append(f"{here} is set but {missing} is not, so {effect}.")
+    on = billing.providers()
+    stripe = config.stripe_secret_key
+    if stripe.startswith("pk_"):
+        out.append("STRIPE_SECRET_KEY holds the publishable key (pk_...), and no payment can be "
+                   "started with it. Copy the secret key or a restricted key (sk_... or rk_...).")
+    testing = [name for name, test in (
+        ("Razorpay (RAZORPAY_KEY_ID starts with rzp_test_)",
+         on["razorpay"] and config.razorpay_key_id.startswith("rzp_test_")),
+        ("Stripe (STRIPE_SECRET_KEY is a test key)", stripe.startswith(("sk_test_", "rk_test_"))),
+        ("PayPal (PAYPAL_MODE is sandbox)", on["paypal"] and config.paypal_mode == "sandbox"),
+    ) if test]
+    if testing:
+        out.append("Payments are in test mode: " + ", ".join(testing) + ". No money is taken, and "
+                   "anyone can get credits with a test card or account. Set the live keys "
+                   "before clients use this server.")
+    if config.upi_id and not re.fullmatch(r"[A-Za-z0-9._-]+@[A-Za-z][A-Za-z0-9.-]*", config.upi_id):
+        out.append(f"UPI_ID is {config.upi_id!r}, which is not a UPI address (name@bank): "
+                   "payment apps will refuse it.")
+    unnamed = [n for n in ("BUSINESS_NAME", "BUSINESS_ADDRESS", "SUPPORT_EMAIL") if not filled(n)]
+    if any(on.values()) and unnamed:
+        out.append("Payments are on, but " + " and ".join([", ".join(unnamed[:-1]), unnamed[-1]]
+                                                          if len(unnamed) > 1 else unnamed)
+                   + (" are" if len(unnamed) > 1 else " is") + " not set. The contact and policy "
+                   "pages say so to buyers, and payment providers check those pages.")
+    if config.gstin and not invoices.is_gstin(config.gstin):
+        out.append(f"GSTIN {config.gstin} is not a valid number (its check digit does not fit): "
+                   "a character is missing or mistyped. It is printed on every tax invoice.")
+    longest = len(config.invoice_prefix) + len("-2627-00001")
+    if config.gstin and longest > 16:
+        out.append(f"INVOICE_PREFIX makes invoice numbers of {longest} characters. On a tax "
+                   "invoice 16 are allowed: use a prefix of at most 5.")
+    if emails.enabled() and "@" not in (config.smtp_from or config.smtp_user):
+        out.append("Email is set up without an address to send from: set SMTP_FROM.")
+    for name in ("ALERT_WEBHOOK_URL", "S3_ENDPOINT_URL", "LOCAL_LLM_URL"):
+        value = getattr(config, name.lower())
+        if value and not re.match(r"https?://[^/\s]+", value):
+            out.append(f"{name} is not a web address (https://...), so it cannot be used.")
+    return out
+
+
 def problems() -> List[str]:
     """What is wrong with how this server is set up, in words for whoever
     runs it."""
@@ -67,11 +132,12 @@ def problems() -> List[str]:
     if emails.enabled() and not links.known():
         out.append("Email is set up, but APP_PUBLIC_URL is not: confirmation and password reset "
                    "emails are not sent, because they need this server's address for their links.")
+    out += _quiet_mistakes()
     if db.enabled():
         try:
             db.engine()
         except Exception as e:
-            return [f"The shared database (DATABASE_URL) cannot be reached: {reason(e)}"]
+            return [f"The shared database (DATABASE_URL) cannot be reached: {reason(e)}"] + out
     if setup_required() and not key:
         out.append("APP_ADMIN_KEY is not set and there are no accounts: every request is "
                    "refused until it is set (REQUIRE_AUTH is on).")

@@ -1,7 +1,8 @@
 """
 api/reports.py — report generation & data export (mirrors page 8, Reports).
 Reproduces the full senior-analyst PDF pipeline:
-profile → domain → story → insights → stats → BI → charts+narratives → PDF.
+profile → domain → story → insights → stats → BI → charts → PDF. Every
+sentence is the engines' own; no AI model is asked.
 """
 from __future__ import annotations
 

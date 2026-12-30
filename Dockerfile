@@ -32,4 +32,7 @@ ENV DATA_DIR=/srv/data \
 RUN mkdir -p /srv/data
 
 EXPOSE 8000
-CMD ["sh", "-c", "uvicorn app.main:app --host 0.0.0.0 --port ${PORT}"]
+# exec: a stop reaches the server itself, which then finishes what it is
+# doing. --no-proxy-headers: whose address a request comes from is worked out
+# in services/callers.py; uvicorn would believe one the caller wrote.
+CMD ["sh", "-c", "exec uvicorn app.main:app --host 0.0.0.0 --port ${PORT} --no-proxy-headers"]

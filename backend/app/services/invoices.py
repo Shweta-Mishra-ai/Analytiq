@@ -38,6 +38,19 @@ def _local(ts: float) -> datetime:
     return datetime.fromtimestamp(ts, IST)
 
 
+def is_gstin(number: str) -> bool:
+    """Whether the last of its 15 characters, a check digit, fits the others:
+    it does not when one is mistyped or two are swapped."""
+    chars = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    if len(number) != 15 or any(c not in chars for c in number):
+        return False
+    total = 0
+    for i, c in enumerate(number[:14]):
+        product = chars.index(c) * (i % 2 + 1)
+        total += product // 36 + product % 36
+    return chars[-total % 36] == number[14]
+
+
 def _fy(ts: float) -> str:
     d = _local(ts)
     start = d.year if d.month >= 4 else d.year - 1

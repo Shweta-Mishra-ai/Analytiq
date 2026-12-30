@@ -115,8 +115,9 @@ uses their own Analytiq account and sees only their own datasets.
   person (README → *Multi-tenant clients*). Without accounts the endpoint only
   serves callers on the same machine and refuses anything that arrives through
   a proxy.
-- Set `APP_PUBLIC_URL` (for example `https://analytiq.example.com`) so report
-  download links use your public address.
+- On a domain of your own, or a host other than Render and Railway, set
+  `APP_PUBLIC_URL` (for example `https://analytiq.example.com`): the connector
+  address and report download links use it.
 
 **Each person's key**
 

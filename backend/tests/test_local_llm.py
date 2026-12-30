@@ -234,5 +234,6 @@ def test_health_endpoint_exposes_the_llm_posture(monkeypatch):
     monkeypatch.setattr(config, "llm_privacy_mode", True)
     with TestClient(app) as c:
         body = c.get("/api/health").json()
+    assert "local_url" not in body["llm"], "anyone can read this answer"
     assert body["llm"]["privacy_mode"] is True
     assert body["llm"]["cloud_allowed"] is False

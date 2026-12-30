@@ -561,9 +561,10 @@ async def health():
         "email_required": bool(config.smtp_host and config.require_email_verification),
         "business": {"name": config.business_name, "address": config.business_address,
                      "phone": config.business_phone, "email": config.support_email},
-        # What will actually happen to a narrative request, so a client
-        # running in privacy mode can confirm it from outside the app.
-        "llm": _llm_status(),
+        # Which models data may be sent to, so a client on a server in
+        # privacy mode can confirm it from outside the app. Anyone may ask,
+        # so not where in the operator's network the local model is.
+        "llm": {k: v for k, v in _llm_status().items() if k != "local_url"},
     }
 
 

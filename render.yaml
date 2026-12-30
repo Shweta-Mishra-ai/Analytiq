@@ -13,11 +13,11 @@ services:
       - key: GEMINI_API_KEY
         sync: false        # set in Render dashboard
       - key: ANTHROPIC_API_KEY
-        sync: false        # optional: Claude for chat and report text
+        sync: false        # optional: Claude for chat and knowledge bases
       - key: SUPPORT_EMAIL
         sync: false        # shown to clients on error screens
       - key: APP_PUBLIC_URL
-        sync: false        # https://your-address: used in the Claude connector address and report links
+        sync: false        # your own domain (https://...): emailed links, report links, payment returns
       - key: ALERT_WEBHOOK_URL
         sync: false        # optional: unexpected errors are posted here (Slack-style webhook)
       - key: MAX_FILE_MB
@@ -47,7 +47,7 @@ services:
       - key: PAYPAL_CLIENT_SECRET
         sync: false
       - key: PAYPAL_MODE
-        value: sandbox     # switch to live after a test purchase
+        sync: false        # sandbox (no money is taken) or live
       - key: SMTP_HOST
         sync: false        # email: verification, password reset, receipts
       - key: SMTP_USER

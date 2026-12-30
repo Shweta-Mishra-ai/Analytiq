@@ -4,9 +4,10 @@ hardware, for work that must not leave it.
 
 Two jobs:
 
-1. **Privacy.** Every narrative in this app was written by sending the
-   client's column names, sample values and computed figures to Groq or
-   Google. For a lot of consulting work that is simply not allowed —
+1. **Privacy.** A chat question sends the client's column names, sample
+   values and computed figures to the model, and a knowledge-base answer
+   passages of their documents. For a lot of consulting work that is
+   simply not allowed when the model is somebody else's —
    employee records, patient data, anything under an NDA that names a
    third-party processor. Setting LLM_PRIVACY_MODE=1 makes cloud calls
    impossible rather than merely unlikely: they are refused at the client
@@ -21,11 +22,10 @@ what Ollama, llama.cpp's server, vLLM, LM Studio and text-generation-webui
 all expose. Nothing here is specific to one of them, and no new dependency
 is added — it is a plain HTTP POST.
 
-The app is designed so that no LLM is ever load-bearing: every domain
-engine writes its findings deterministically, and the LLM only adds
-prose. Privacy mode with no local model configured is therefore a
-supported configuration, not a broken one — the reports still build, they
-just carry the engine's own wording.
+No LLM is ever load-bearing: the engines calculate every finding and
+sentence of a dataset's reports themselves. Privacy mode with no local model
+is therefore a supported configuration: chat is off, knowledge bases quote
+the matching passages, and everything else works as usual.
 """
 from __future__ import annotations
 
@@ -63,8 +63,8 @@ def assert_cloud_allowed(provider: str) -> None:
     """Raise if a cloud provider is about to be called in privacy mode.
 
     Deliberately an exception rather than a silent skip. A silent skip
-    means a misconfiguration shows up as slightly worse prose; an
-    exception means it shows up immediately, which is the correct
+    means a misconfiguration goes unnoticed; an exception means it shows
+    up immediately, which is the correct
     trade-off when the alternative is client data on someone else's
     server.
     """
@@ -72,7 +72,7 @@ def assert_cloud_allowed(provider: str) -> None:
         raise LocalLLMError(
             f"LLM_PRIVACY_MODE is on: {provider} was not called and no data "
             f"left this machine. Configure LOCAL_LLM_URL/LOCAL_LLM_MODEL to "
-            f"generate narratives locally, or turn privacy mode off if this "
+            f"answer on this machine, or turn privacy mode off if this "
             f"dataset may be sent to a third-party API.")
 
 
@@ -130,7 +130,7 @@ def generate(system: str, user: str, max_tokens: int = 1024,
 
 
 def status() -> dict:
-    """What the app will actually do with a narrative request."""
+    """Which models a client's data may be sent to."""
     return {
         "privacy_mode": privacy_mode(),
         "local_configured": is_configured(),

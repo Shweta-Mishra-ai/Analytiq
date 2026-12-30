@@ -52,9 +52,8 @@ graph TD
     subgraph AI_Services [AI & LLM Services]
         RAG --> GeminiEmbed["Gemini embeddings"]
         ChatUI --> ToolDispatch["Safe Tool Dispatcher"]
-        ToolDispatch --> Groq["Groq (Llama 3.3)"]
-        PDF --> Narrator["AI Chart Narrator"]
-        Narrator --> Groq
+        ToolDispatch --> Models["Claude / Groq / Gemini / a local model"]
+        RAG --> Models
     end
 
     subgraph Data_Sources [Data Sources & KB]
@@ -74,7 +73,7 @@ graph TD
 
 | Category | Feature | Description |
 |---|---|---|
-| 📥 **Smart Ingestion** | **Robust Upload** | Handles CSV, Multi-Sheet Excel, and JSON files up to 200 MB with strict dirty-data tolerance. |
+| 📥 **Smart Ingestion** | **Robust Upload** | Handles CSV, Multi-Sheet Excel, and JSON files up to 50 MB (`MAX_FILE_MB`) with strict dirty-data tolerance. |
 | 🧹 **Data Sanitization** | **Data Quality Hub** | Instant per-column quality profiling, outlier detection, and one-click auto-cleaning with undo features. |
 | 📊 **BI & Analytics** | **Power BI Dashboard** | Draggable, resizable layout tiles, dynamic KPI strip, custom tile builder, and automatic cross-filtering. |
 | 🔬 **Statistical Suite** | **Deep EDA** | Normality testing, distribution fitting, time-series stationarity checks, ANOVA, and VIF calculations. |
@@ -82,7 +81,7 @@ graph TD
 | 🤖 **Automated ML** | **Predictive modeling** | Auto task detection (Classification/Regression), CV leaderboard scoring, and feature importance mappings. |
 | 💬 **AI Copilot** | **Safe Chat Agent** | Plain-English query processor -> secure tool dispatcher (no code execution) -> interactive charts and tables. |
 | 🧠 **Knowledge Store** | **RAG Studio** | Custom local vector index ingestion of PDFs, DOCX, CSVs, and video/images via Gemini Vision embeddings. |
-| 📄 **Executive Reports** | **Document Generator** | Beautifully styled ReportLab PDF reports (cover page, TOC, benchmarks, and AI-narrated chart guides). |
+| 📄 **Executive Reports** | **Document Generator** | Beautifully styled ReportLab PDF reports in English or Hindi: cover page, contents, findings, benchmarks and charts, each with its explanation. Every figure and sentence is calculated from the data; no AI model writes any of it. |
 
 ---
 
@@ -91,7 +90,7 @@ graph TD
 ```
 Backend ──── FastAPI · pandas · scikit-learn · scipy · statsmodels · ReportLab
 Frontend ─── React 19 · TypeScript · Tailwind CSS 4 · Plotly.js · Zustand
-AI ───────── Groq (Llama 3.3) · Google Gemini (Vision, Embeddings)
+AI ───────── Claude · Groq · Google Gemini (vision, embeddings) · a local model; all optional
 RAG ──────── Custom NumPy Vector Store · Gemini embeddings (local fallback)
 Deployment ─ Docker · Render / Railway
 ```
@@ -111,7 +110,7 @@ cd backend
 pip install -r requirements.txt
 
 # Create environment configuration
-cp .env.example .env          # Update with your actual API keys
+cp .env.example .env          # then set what you need: every line is optional
 
 # Start the server (runs on http://localhost:8000)
 uvicorn app.main:app --reload --port 8000
@@ -130,39 +129,40 @@ npm run dev
 ```
 
 ### 3. Running Automated Tests
-Run the 37-point end-to-end integration and smoke test suite:
 ```bash
-cd backend
-python tests/smoke_test.py
+cd backend && pip install -r requirements-dev.txt && python -m pytest -q
+cd frontend && npm run lint && npm test
+cd frontend && npx playwright test     # the whole app in a browser
 ```
 
 ---
 
 ## 🔑 Configuration & Keys
 
-The application remains fully functional locally without keys (AI modules degrade gracefully and show setup alerts). Add these to your `.env` to activate intelligence features:
+The app runs without any key: every analysis, dashboard, forecast, model and PDF report is calculated by the app itself. Keys add AI Chat, answers and reports from your documents, and reading tables out of photos and videos. The main settings are below; [`backend/.env.example`](backend/.env.example) lists all of them with their defaults. A value that cannot be right stops the server with the name of the setting, and settings that would quietly do something else than you meant are listed on `/admin`.
 
 | Environment Variable | Source | Functionality |
 |---|---|---|
-| `ANTHROPIC_API_KEY` | [console.anthropic.com](https://console.anthropic.com) | Claude answers AI Chat, writes report narratives and answers knowledge-base questions, tried before the other providers (which remain fallbacks). `CLAUDE_MODEL` defaults to `claude-opus-5-5`. Paid per use; refused in `LLM_PRIVACY_MODE` like every cloud model. |
-| `GROQ_API_KEY` | [console.groq.com](https://console.groq.com) | Powering the AI Chat copilot and chart generation narratives |
-| `GEMINI_API_KEY` | [aistudio.google.com](https://aistudio.google.com) | Powering image/video analysis, RAG indexing, and executive summaries |
+| `ANTHROPIC_API_KEY` | [console.anthropic.com](https://console.anthropic.com) | Claude answers AI Chat and writes answers and reports from a knowledge base, before the other cloud providers (which remain fallbacks). `CLAUDE_MODEL` defaults to `claude-opus-5-5`. Paid per use; refused in `LLM_PRIVACY_MODE` like every cloud model. |
+| `GROQ_API_KEY` | [console.groq.com](https://console.groq.com) | AI Chat, and answers from a knowledge base when no other model gives one. `GROQ_MODEL` defaults to `openai/gpt-oss-120b`. |
+| `GEMINI_API_KEY` | [aistudio.google.com](https://aistudio.google.com) | Reading photos and videos (nothing else can), a better search in knowledge bases, and chat and document answers. `GEMINI_MODEL` defaults to `gemini-3.6-flash`. |
 | `APP_ADMIN_KEY` | you choose | Master key for account management (`/api/admin/*`). Unset + zero accounts created = open/no-auth (local dev only), unless `REQUIRE_AUTH=1`. `APP_PASSWORD` also works as a fallback name. |
 | `REQUIRE_AUTH` | set by the Docker image | `1` never runs without sign-in: a server with no admin key and no accounts refuses every request (and `/api/health` reports `setup_required`) instead of opening to anyone. |
 | `DATA_TTL_DAYS` | you choose | Days before an uploaded dataset or RAG knowledge base is auto-deleted. Default `30`. Set `0` to disable expiry entirely. |
 | `CLEANUP_INTERVAL_HOURS` | you choose | How often the expiry sweep runs in the background. Default `6`. A sweep also runs once at startup, and can be triggered manually via `POST /api/admin/cleanup`. |
-| `APP_SECRET` | you choose | Signs client login tokens. Optional — auto-generated and persisted to `DATA_DIR/.secret_key` if unset. Set explicitly if you run multiple backend instances behind a load balancer, so they all validate the same tokens. |
+| `APP_SECRET` | you choose | Signs client login tokens. Optional: made on the first start and kept in `DATA_DIR/.secret_key`, or in the shared database when `DATABASE_URL` is set, so that all servers accept the same tokens. |
 | `TOKEN_TTL_DAYS` | you choose | How long a client's login session lasts before they must sign in again. Default `30`. |
-| `APP_PUBLIC_URL` | your deployment | Public base URL (e.g. `https://analytiq.example.com`) used in report download links returned by the remote MCP endpoint. Optional; the request's host is used if unset. |
+| `APP_PUBLIC_URL` | your deployment | The address clients use (e.g. `https://analytiq.example.com`), for the links in emails, report downloads, the connector address and the return from a payment. Known by itself on Render and Railway unless you use your own domain. Elsewhere, confirmation and password reset emails are not sent until it is set: an address taken from the request could be somebody else's. |
+| `DATABASE_URL`, `S3_BUCKET`, `S3_*` | your database and bucket | Running more than one server: a PostgreSQL database they share, and S3-compatible storage for clients' files. See [docs/OPERATIONS.md](docs/OPERATIONS.md). |
 | `CLAMD_HOST` / `CLAMD_PORT` / `CLAMD_SOCKET` | your ClamAV daemon | Optional antivirus scan of every upload (e.g. the `clamav/clamav` Docker image on port 3310). Content checks — renamed programs, macro workbooks, compression bombs, encrypted workbooks — always run; with these set, each file is also scanned and refused if flagged. A configured scanner that is down makes uploads fail closed (503). |
-| `FREE_DAILY_CREDITS`, `CREDIT_COSTS`, `CREDIT_PACKS`, `FREE_USERS`, `SIGNUP_ENABLED` | you choose | Free credits a day (5), what reports/training/chat cost, the packs on sale, usernames never charged, and whether anyone may sign up. See [docs/OPERATIONS.md](docs/OPERATIONS.md#credits-and-payments). |
+| `FREE_DAILY_CREDITS`, `CREDIT_COSTS`, `CREDIT_PACKS`, `FREE_USERS`, `SIGNUP_ENABLED` | you choose | Free credits a day (5), what reports/training/chat cost, the packs on sale, usernames never charged, and whether anyone may sign up. Mistyped prices stop the server instead of selling at the built-in ones. See [docs/OPERATIONS.md](docs/OPERATIONS.md#credits-and-payments). |
 | `RAZORPAY_*`, `STRIPE_*`, `PAYPAL_*` | the provider's dashboard | Selling credit packs: Razorpay (UPI, cards, netbanking), Stripe Checkout, PayPal. Each is on once its keys are set. |
 | `TURNSTILE_SITE_KEY`, `TURNSTILE_SECRET`, `FREE_CREDITS_PER_NETWORK` | Cloudflare / you | Robot check on sign-up, and the daily free credits shared by accounts from one network (30). |
 | `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASSWORD`, `SMTP_FROM` | your mail service | Email confirmation at sign-up (free credits start after it), password reset by email, and receipts. |
 | `UPI_ID`, `UPI_PAYEE_NAME` | your UPI | Direct UPI transfers: the buyer enters the UTR and you approve it on `/admin`. |
 | `GSTIN`, `GST_RATE`, `INVOICE_SAC`, `INVOICE_PREFIX` | you / your CA | Numbered tax invoices (with GSTIN) or receipts for every purchase. |
 | `BUSINESS_NAME`, `BUSINESS_ADDRESS`, `BUSINESS_PHONE` | you | Shown on the public Contact, Terms, Privacy and Refund pages that payment providers check. |
-| `LLM_PRIVACY_MODE` | you choose | `1` forbids sending client data to any cloud model: narratives, AI chat and RAG answers use only the local model (`LOCAL_LLM_URL` / `LOCAL_LLM_MODEL`), and RAG indexes documents with the local embedder. Chat answers 503 if no local model is configured. |
+| `LLM_PRIVACY_MODE` | you choose | `1` forbids sending client data to any cloud model: AI Chat and knowledge-base answers use only the local model (`LOCAL_LLM_URL` / `LOCAL_LLM_MODEL`), documents are indexed on the server, and photos and videos are refused. |
 
 ### 🎬 Video-to-dataset extraction
 
@@ -171,7 +171,7 @@ Uploading a video of a table/spreadsheet/dashboard (`POST /api/datasets/extract-
 
 ### 👥 Multi-tenant clients
 
-Each client gets their own account and only ever sees their own datasets and RAG knowledge bases — enforced both by an ownership check on every request and by physically separate storage directories per client. Onboard a client:
+Each client gets their own account and only ever sees their own datasets and RAG knowledge bases — enforced both by an ownership check on every request and by separate storage for each client. Onboard a client:
 
 ```bash
 curl -X POST https://your-deployment/api/admin/users \
@@ -254,10 +254,10 @@ The Blueprint creates a service named `analytiq` with a disk named `analytiq-dat
 # Build the container
 docker build -t analytiq-platform .
 
-# Run the container
+# Run the container with the settings in backend/.env. APP_ADMIN_KEY must be
+# one of them: the image refuses every request without it.
 docker run -p 8000:8000 \
-  -e GROQ_API_KEY=your_key \
-  -e GEMINI_API_KEY=your_key \
+  --env-file backend/.env \
   -v analytiq-data:/srv/data \
   analytiq-platform
 ```

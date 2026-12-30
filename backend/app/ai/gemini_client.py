@@ -1,7 +1,7 @@
 """
 ai/gemini_client.py — single shared wrapper around the `google-genai`
-SDK, used by every Gemini call site in this app (llm_client, RAG
-extractors/service, table_extractor, embeddings).
+SDK, used by every Gemini call in this app (chat, documents, tables read
+from pictures, embeddings).
 
 Why this exists instead of each call site importing google.genai
 directly:

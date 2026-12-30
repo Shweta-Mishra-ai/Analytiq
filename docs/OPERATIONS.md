@@ -21,9 +21,18 @@ figures are measurements of this app, not estimates.
    and all client data live there.
 5. **Set `SUPPORT_EMAIL`** so error screens tell clients whom to contact.
 6. **Set `APP_PUBLIC_URL`** to the address clients use
-   (`https://analytics.example.com`). The account page shows it as the Claude
-   connector address, and report links use it.
-7. **Agree terms with each client in writing.** The licence forbids any use
+   (`https://analytics.example.com`). Links in emails, report links, the
+   Claude connector address and the return from a payment use it. Render and
+   Railway tell the app the address they gave it, so there it is needed only
+   for a domain of your own. Anywhere else, confirmation and password reset
+   emails are not sent until it is set.
+7. **Open `/admin` and read the top of the page.** It lists what is wrong
+   with the settings: half a pair of keys, payments still in test mode, a
+   mistyped GSTIN, email without an address. Below, **your address** should be
+   your own; if it is not, every visitor looks the same to the sign-up and
+   sign-in limits: set `CLIENT_IP_HEADER` to the header your proxy puts the
+   visitor's address in.
+8. **Agree terms with each client in writing.** The licence forbids any use
    without written authorization, and you hold their business data.
 
 ## Sizing
@@ -85,7 +94,14 @@ Looking at data, dashboards, charts and insights is free. These cost credits
 | Data health PDF | `health_report` | 2 |
 | Model training | `ml_train` | 1 |
 | AI chat answer | `chat` | 1 |
-| Knowledge-base report | `kb_report` | 1 |
+| AI answer from a client's documents | `kb_answer` | 1 |
+| AI report from a client's documents | `kb_report` | 1 |
+| Table read from a photo or video by AI | `ai_reading` | 1 |
+
+The last three cost you money with every use. To give them away all the
+same: `CREDIT_COSTS={"kb_answer": 0, "kb_report": 0, "ai_reading": 0}`.
+Answers that only quote the documents, without a model, are free, and so are
+the first ten chat questions a day the app finds no analysis for.
 
 The Claude connector's report and training tools are charged the same way.
 A charge is taken when the action starts and returned automatically if it
@@ -100,7 +116,8 @@ and cents): Starter 50 credits ₹199 / $5, Pro 150 ₹499 / $12, Business 600
 
 Each one is on as soon as its keys are set; set none, and the Billing page
 says to contact support. **Use each provider's test mode first**, buy a pack
-end to end, then swap in the live keys.
+end to end, then swap in the live keys: a card for testing buys real credits,
+so `/admin` keeps saying so while a provider is in test mode.
 
 | Provider | Settings | Webhook to add in its dashboard |
 |---|---|---|
@@ -132,7 +149,8 @@ another payment. You are told of each reported payment by email to
 ### Invoices
 
 Every purchase gets a PDF numbered without gaps within the financial year
-(`INVOICE_PREFIX`-2627-00001, ...), on the buyer's Billing page and emailed
+(`INVOICE_PREFIX`-2627-00001, ...; a tax invoice's number may have 16
+characters, so at most 5 of them are the prefix), on the buyer's Billing page and emailed
 to them when email is set up. With `GSTIN` set, rupee purchases get a **tax
 invoice** showing the GST included in the price at `GST_RATE` (18) and the
 `INVOICE_SAC` code; other purchases get a receipt. Whether IGST or

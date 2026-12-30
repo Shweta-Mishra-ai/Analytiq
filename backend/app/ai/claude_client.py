@@ -1,9 +1,9 @@
 """
 ai/claude_client.py — Anthropic Claude as the app's language model.
 
-When ANTHROPIC_API_KEY is set, Claude is tried first for chat answers,
-report narratives and knowledge-base answers; Groq, Gemini and a local
-model remain the fallbacks. Privacy mode refuses it like any cloud
+When ANTHROPIC_API_KEY is set, Claude is asked first in chat, and before the
+other cloud providers for answers and reports from a knowledge base
+(ai/writer.py has the order). Privacy mode refuses it like any cloud
 provider: the prompts carry the client's data.
 
 On a provider failure every function returns None, so a caller can move
@@ -78,7 +78,7 @@ def chat(system: str, messages: List[dict], max_tokens: int = 2048,
             system=system or anthropic.NOT_GIVEN,
             messages=turns,
             # Effort is the depth/cost lever on current models; "low" suits
-            # chat and short narratives, "medium" longer analysis.
+            # chat and short answers, "medium" longer writing.
             output_config={"effort": effort},
             # If a safety classifier declines, the API re-runs the request
             # on Anthropic's recommended fallback model instead of failing.
@@ -102,7 +102,7 @@ def chat(system: str, messages: List[dict], max_tokens: int = 2048,
 
 def generate(system: str, user: str, max_tokens: int = 1024,
              effort: str = "low") -> Optional[str]:
-    """A single-prompt completion (narratives, knowledge-base answers)."""
+    """A single-prompt completion."""
     return chat(system, [{"role": "user", "content": user}],
                 max_tokens=max_tokens, effort=effort)
 

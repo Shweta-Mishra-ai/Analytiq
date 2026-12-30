@@ -564,7 +564,8 @@ def load_signed(store_: BlobStore, key: str, eng=None) -> Any:
         if not hmac.compare_digest(mac.digest(), f.read(_MAC_BYTES)):
             raise BadSignature(f"{key} has been altered, or was signed by another installation")
         f.seek(len(_MAGIC))
-        return pickle.load(f)  # nosec B301 - the signature was checked just above
+        # The signature was checked just above.
+        return pickle.load(f)  # nosec B301
 
 
 def stream(f: BinaryIO, chunk: int = 1 << 20) -> Iterator[bytes]:
