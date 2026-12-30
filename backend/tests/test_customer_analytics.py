@@ -430,7 +430,7 @@ def test_a_customer_churn_file_is_about_customers_not_employees(col, yes, no):
     assert "Churn is {:.1f}%".format(churn.mean() * 100) in text, text[:300]
     basic = churn[plan == "Basic"].mean() * 100
     assert "'plan' = 'Basic' churn at {:.0f}%".format(basic) in text, text
-    assert "segments differ on" not in text
+    assert "differs by '{}'".format(col) not in text
 
 
 def test_a_workforce_file_is_still_hr():

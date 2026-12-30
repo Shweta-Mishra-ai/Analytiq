@@ -160,14 +160,16 @@ def build_insights(df: pd.DataFrame, niche: str) -> list:
 
         if sat_col:
             from app.engines.domains.base import scale_bounds
+            from app.engines.domains.hr import lowest_satisfaction, unit_column
             s = df[sat_col].dropna()
             lo, hi = scale_bounds(s)
             pct = (float(s.mean()) - lo) / (hi - lo) * 100 if hi > lo else 0.0
+            by_dept, ask = lowest_satisfaction(df, unit_column(df), sat_col, lo, hi)
             insights.append(_ins(
                 "EMPLOYEE SATISFACTION",
                 "Satisfaction averages {:.0f}% of the scale".format(pct),
-                "Mean {:.2f} on a {:.0f}–{:.0f} scale.".format(float(s.mean()), lo, hi),
-                "Break the scores down by department to see where they are lowest.",
+                "Mean {:.2f} on a {:.0f}–{:.0f} scale.".format(float(s.mean()), lo, hi) + by_dept,
+                ask,
                 "warning" if pct < 55 else "info"
             ))
 
@@ -219,21 +221,20 @@ def build_insights(df: pd.DataFrame, niche: str) -> list:
                     "warning"
                 ))
 
-        # Flight risk is a label (bottom quartile of satisfaction); it is a
-        # finding only if that group is measured to leave more.
+        # Low satisfaction is a risk of leaving only where that group is
+        # measured to leave more.
         if sat_col and left is not None:
-            from app.engines.domains.hr import compute_flight_risk
-            n_flight, risk_pct, _ = compute_flight_risk(df, left_mask=left)
-            q25 = float(df.loc[~left, sat_col].quantile(0.25))
-            exits = _segment_exit_rates(df, df[sat_col] < q25)
-            if n_flight and exits and exits[2] < HEADLINE_P and exits[0] > exits[1]:
+            from app.engines.domains.hr import low_satisfaction, low_satisfaction_now
+            n_low, low_pct, _ = low_satisfaction_now(df, left)
+            exits = _segment_exit_rates(df, low_satisfaction(df, sat_col)[0])
+            if n_low and exits and exits[2] < HEADLINE_P and exits[0] > exits[1]:
                 insights.append(_ins(
                     "FLIGHT RISK",
                     "{:,} current employees sit in the satisfaction group that leaves most".format(
-                        n_flight),
-                    "{} {:,} current employees ({:.0f}%) score in that bottom quarter.".format(
-                        _exit_sentence("Employees in the bottom quarter of satisfaction", exits),
-                        n_flight, risk_pct),
+                        n_low),
+                    "{} {:,} current employees ({:.0f}%) score in that band.".format(
+                        _exit_sentence("Employees in the bottom band of satisfaction", exits),
+                        n_low, low_pct),
                     "Start retention conversations with this group.",
                     "warning"
                 ))
@@ -390,7 +391,7 @@ _TAG_LABELS = {
     "repeat_purchase": "Repeat Purchase", "customer_churn": "Churn",
     "category_performance": "Category Performance", "data_quality": "Data Quality",
     "quality": "Data Quality", "regional": "Regions", "department": "Departments",
-    "rating": "Ratings", "target": "Targets",
+    "rating": "Ratings", "target": "Targets", "mix": "Revenue Mix",
 }
 
 _SEVERITY_TO_CARD = {

@@ -228,7 +228,9 @@ def _insights_ecommerce(df: pd.DataFrame, stats: Dict, corrs: List) -> Dict:
             ))
 
     # ── Category Performance (significance-tested, scale-aware) ──────
+    compared = set()                 # (grouping, measure) a card below tells of
     if cat_col and rating_col and rating_col in df.columns and rating_col in stats:
+        compared.add((cat_col, rating_col))
         cat_perf = df.groupby(cat_col)[rating_col].agg(["mean", "count"]).sort_values("mean")
         cat_perf = cat_perf[cat_perf["count"] >= 5]
         if len(cat_perf) >= 2:
@@ -353,7 +355,7 @@ def _insights_ecommerce(df: pd.DataFrame, stats: Dict, corrs: List) -> Dict:
         actions.append("Compare the first orders of repeat and one-time buyers.")
 
     return {"findings":findings, "risks":risks, "opportunities":opps,
-            "actions":actions, "insights":insights}
+            "actions":actions, "insights":insights, "compared": compared}
 
 
 # ══════════════════════════════════════════════════════════

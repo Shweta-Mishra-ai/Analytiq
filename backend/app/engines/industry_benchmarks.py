@@ -503,18 +503,3 @@ def _same_unit(bm: BenchmarkRange, name: str, series) -> bool:
     if bm.unit.startswith("/"):
         return "/{:g}".format(scale_bounds(v)[1]) == bm.unit
     return True
-
-
-def format_benchmark_context(bm: BenchmarkRange) -> str:
-    """Render a BenchmarkRange as the 'Context / Reference' table cell text
-    used throughout the Performance vs Benchmark PDF section."""
-    unit = bm.unit
-    # Symbol-style units (%, x, /5) attach directly; word-style units
-    # (days, months, hrs/year) get a space.
-    if unit in ("%", "x") or unit.startswith("/"):
-        range_str = f"{bm.low:g}-{bm.high:g}{unit}"
-    elif unit:
-        range_str = f"{bm.low:g}-{bm.high:g} {unit}"
-    else:
-        range_str = f"{bm.low:g}-{bm.high:g}"
-    return f"General guidance: {range_str} — {bm.note}"

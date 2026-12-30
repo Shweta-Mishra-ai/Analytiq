@@ -52,7 +52,7 @@ _HEDGES = (
     "confirm which", "requires", "verify", "association", "correlat",
     "consistent with", "may ", "suggests", "appears", "not evidence",
     "not, on its own", "does not establish", "hypothesis", "worth checking",
-    "not in this data", "records orders only", "not tested",
+    "not in this data", "not in the data", "records orders only", "not tested",
 )
 # "will <verb>" asserts an outcome the data cannot observe. Matched as a
 # pattern rather than a list of verbs: an enumeration missed "will

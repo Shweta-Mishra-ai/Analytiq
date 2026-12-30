@@ -13,7 +13,7 @@ from app.engines.domains.base import build_insight
 from app.engines.domains.general_depth import run_general_depth
 from app.engines.chart_exporter import fmt_pair
 from app.engines.outliers import is_discrete
-from app.services.columns import money_column, named, words
+from app.services.columns import PLANS, money_column, named, words
 from app.services.stat_guards import p_eq
 
 logger = logging.getLogger(__name__)
@@ -22,6 +22,9 @@ logger = logging.getLogger(__name__)
 # either the groups differ by a quarter, or by a quarter of the column's own
 # spread. Below both, the difference is real and irrelevant.
 MIN_SEGMENT_RATIO = 1.25
+MIN_SEGMENT_EFFECT = 0.25
+MAX_TIMES = 20              # beyond it the two medians say more than "300 times"
+MOST_DIFFERENCES = 3        # cards of a report
 
 
 def _num(x: float) -> str:
@@ -32,7 +35,6 @@ def _num(x: float) -> str:
     if abs(x) >= 1:
         return "{:,.2f}".format(x).rstrip("0").rstrip(".")
     return "{:.3g}".format(x)
-MIN_SEGMENT_EFFECT = 0.25
 
 
 def _quoted(names: List[str], most: int = 3) -> str:
@@ -41,7 +43,8 @@ def _quoted(names: List[str], most: int = 3) -> str:
     return ", ".join("'{}'".format(n) for n in names[:most])
 
 
-def _insights_general(df: pd.DataFrame, stats: Dict, corrs: List) -> Dict:
+def _insights_general(df: pd.DataFrame, stats: Dict, corrs: List, compared=()) -> Dict:
+    """`compared`: the (grouping, measure) pairs a card tells of already."""
     from app.engines.domains.base import measure_columns
     findings, risks, opps, actions = [], [], [], []
     insights = []
@@ -147,12 +150,14 @@ def _insights_general(df: pd.DataFrame, stats: Dict, corrs: List) -> Dict:
     # ── Segment-difference insight — works on ANY dataset ────────────────
     # Best categorical × numeric pair, tested with Kruskal-Wallis so the
     # report can say "segment X outperforms Y" with a defensible p-value.
-    # Not split by a churn column: "'Churn' segments differ on tenure"
-    # restated the churn analysis as a puzzle about which end is better.
+    # Not split by who left, customers or staff: "'Churn' segments differ on
+    # tenure" restated that analysis as a puzzle about which end is better.
+    from app.engines.benchmarking import metric_direction
     from app.engines.domains.customer_analytics import find_churn_col
-    outcome = find_churn_col(df)
-    seg, mixed = _best_segment_difference(
-        df.drop(columns=[outcome]) if outcome else df, num_cols)
+    from app.engines.domains.hr import attrition_column
+    from app.engines.domains.separates import outcome_insights
+    outcomes = {c for c in (find_churn_col(df), attrition_column(df)) if c is not None}
+    segs, mixed = _segment_differences(df.drop(columns=list(outcomes)), num_cols, compared)
     if mixed:
         mixed = {**mixed, "lo_txt": _num(mixed["lo"]), "hi_txt": _num(mixed["hi"])}
         insights.append(build_insight(
@@ -175,11 +180,15 @@ def _insights_general(df: pd.DataFrame, stats: Dict, corrs: List) -> Dict:
         findings.append(
             "'{hi_seg}' leads '{lo_seg}' on '{num}' overall but trails it within every "
             "'{z}' group: the pooled gap is a mix effect.".format(**mixed))
-    if seg:
+    for seg in segs:
         seg = {**seg, "lo_txt": _num(seg["lo"]), "hi_txt": _num(seg["hi"])}
         # NOTE: neutral highest/lowest labels — whether high is good or bad
         # depends on the metric (revenue vs delay), which we cannot know here.
         mix = _is_product_mix(seg["cat"])
+        # Which end is weak depends on the metric: the lowest-delay segment is
+        # the strong one. Unknown direction gets neutral wording.
+        direction = metric_direction(seg["num"], df[seg["num"]]) or int(
+            money_column(df) == (seg["num"], "Revenue"))
         evidence = ("Kruskal-Wallis H={h:.1f}, {ptxt} after adjusting for {m} tests, "
                     "{k} groups, n={n:,}. "
                     "Highest: '{hi_seg}' (median {hi_txt}) | Lowest: '{lo_seg}' "
@@ -203,14 +212,22 @@ def _insights_general(df: pd.DataFrame, stats: Dict, corrs: List) -> Dict:
                 action=("Compare the '{cat}' groups on margin, volume or growth rather "
                         "than on value per record.".format(**seg)),
                 impact="",
-                severity="info", category="segmentation",
+                severity="info", category="mix",
             ))
         else:
+            # "'Store' Segments Differ Significantly on 'Sales'" left out who
+            # is ahead and by how much. "Times" says something of an amount
+            # only: a median of 0 made it 999 times, and a score of 4 is not
+            # twice a 2.
+            as_times = (seg["lo"] > 0 and MIN_SEGMENT_RATIO <= seg["ratio"] <= MAX_TIMES
+                        and not is_discrete(df[seg["num"]]))
             insights.append(build_insight(
-                title="'{cat}' Segments Differ Significantly on '{num}'".format(**seg),
-                problem=("Median '{num}' ranges from {lo_txt} in '{lo_seg}' to {hi_txt} "
-                         "in '{hi_seg}' — a {ratio:.1f}× spread across '{cat}' segments."
-                         .format(**seg)),
+                title=("'{num}' by '{cat}': the median in '{hi_seg}' is {ratio:.1f} times "
+                       "that in '{lo_seg}'" if as_times else
+                       "'{num}' by '{cat}': the median is {hi_txt} in '{hi_seg}' and {lo_txt} "
+                       "in '{lo_seg}'").format(**seg),
+                problem=("Across {k} '{cat}' groups, the median '{num}' runs from {lo_txt} in "
+                         "'{lo_seg}' to {hi_txt} in '{hi_seg}'.".format(**seg)),
                 cause="A gap this size is unlikely to be chance. What causes it is not "
                       "in the data.",
                 evidence=evidence,
@@ -218,13 +235,10 @@ def _insights_general(df: pd.DataFrame, stats: Dict, corrs: List) -> Dict:
                         "whether the gap holds once record size or volume is allowed for."
                         .format(**seg)),
                 impact="",
-                severity="warning", category="segmentation",
+                # Nobody is warned of a gap of which either end may be wanted.
+                severity="warning" if direction else "info", category="segmentation",
             ))
-        # Which end is weak depends on the metric: the lowest-delay segment is
-        # the strong one. Unknown direction gets neutral wording.
-        from app.engines.benchmarking import metric_direction
-        direction = metric_direction(seg["num"], df[seg["num"]])
-        if _is_product_mix(seg["cat"]):
+        if mix:
             # Product categories differ in what they sell for; "'Office
             # Supplies' trails on sales" was a price difference reported as
             # an underperformance risk.
@@ -243,13 +257,16 @@ def _insights_general(df: pd.DataFrame, stats: Dict, corrs: List) -> Dict:
             weak_v, strong_v = ((seg["lo_txt"], seg["hi_txt"]) if direction > 0
                                 else (seg["hi_txt"], seg["lo_txt"]))
             risks.append(
-                "'{}' trails on '{}' ({} vs {} in '{}'), a statistically significant "
-                "{:.1f}× gap.".format(weak, seg["num"], weak_v, strong_v, strong, seg["ratio"]))
+                "'{}' trails on '{}': a median of {} against {} in '{}', more than chance "
+                "explains.".format(weak, seg["num"], weak_v, strong_v, strong))
         else:
-            risks.append(
-                "'{cat}' segments differ on '{num}' ({lo_txt} in '{lo_seg}' vs {hi_txt} "
-                "in '{hi_seg}'), a statistically significant {ratio:.1f}× gap — decide "
-                "which end is desirable before acting.".format(**seg))
+            findings.append(
+                "'{num}' differs by '{cat}' more than chance explains: a median of {lo_txt} "
+                "in '{lo_seg}' against {hi_txt} in '{hi_seg}'. Decide which end is wanted "
+                "before acting.".format(**seg))
+
+    # ── Yes/no outcomes: what separates the returned, the late ───────────
+    outcome_insights(df, outcomes, insights, findings, risks)
 
     # ── Concentration (Pareto) risk on categorical columns ───────────────
     for col in df.select_dtypes(include=["object", "string"]).columns[:6]:
@@ -275,9 +292,10 @@ def _insights_general(df: pd.DataFrame, stats: Dict, corrs: List) -> Dict:
     if said:
         actions.append("Quote the median rather than the average for {}.".format(
             _quoted([c for c in analysable if c in said])))
-    if seg and not _is_product_mix(seg["cat"]):
+    apart = next((s for s in segs if not _is_product_mix(s["cat"])), None)
+    if apart:
         actions.append("Find out what separates '{hi_seg}' from '{lo_seg}' on "
-                       "'{num}'.".format(**seg))
+                       "'{num}'.".format(**apart))
     return {"findings": findings, "risks": risks, "opportunities": opps,
             "actions": actions, "insights": insights}
 
@@ -338,28 +356,49 @@ def _reverses_within(df: pd.DataFrame, seg: dict, min_rows: int = 10) -> str | N
     return None
 
 
-def _best_segment_difference(df: pd.DataFrame, num_cols: List[str]
-                             ) -> tuple[dict | None, dict | None]:
+def _told(df: pd.DataFrame, cat: str, num: str, others) -> bool:
+    """Whether one of the (grouping, measure) pairs says the same: the same
+    measure, or by the same groups one that moves with it."""
+    for c, m in others:
+        if m == num or c == cat and m in df.columns:
+            if m == num or abs(float(df[[m, num]].corr(method="spearman").iloc[0, 1])) >= 0.7:
+                return True
+    return False
+
+
+def _segment_differences(df: pd.DataFrame, num_cols: List[str], compared=()
+                         ) -> tuple[List[dict], dict | None]:
     """
-    The measure and grouping with the largest difference between groups that
-    is more than chance and large enough to act on, as a dict of display
-    fields; and the largest one that reverses within another column
-    (Simpson's paradox). None for either when there is none.
+    The measures that differ most between groups, each by the grouping that
+    shows it best, where the difference is more than chance and large enough
+    to act on: up to MOST_DIFFERENCES, as dicts of display fields. And the
+    largest one that reverses within another column (Simpson's paradox), or
+    None.
+
+    Only the largest was told. A shop whose web orders are rated a point
+    lower never read that its app's orders are worth nearly twice as much.
 
     Every measure is compared across every grouping by the same test as on
     the other pages, with p adjusted for all of them. The first five
     groupings and six measures of the file were compared, up to twelve
-    groups each: 45 shops with very different sales were not.
+    groups each: 45 shops with very different sales were not. A plan is not
+    a result, so budgets and targets are not compared.
     """
     from app.engines.domains.base import group_columns
     from app.engines.eda_engine import compare_groups
-    pairs, tested, _ = compare_groups(df, num_cols, group_columns(df))
-    best = reversal = None
+    results = [c for c in num_cols if not named(c, *PLANS)]
+    pairs, tested, _ = compare_groups(df, results, group_columns(df))
+    found: List[dict] = []
+    reversal = None
     for r in pairs:                          # the largest effect first
-        if best and reversal:
-            break
         cat, num = r.group_col, r.numeric_col
+        if (cat, num) in compared:
+            continue
         if not r.is_significant or r.p_value >= 0.01 or _is_obvious_segment_pair(str(cat), str(num)):
+            continue
+        # One card about what products sell for is enough.
+        if len(found) == MOST_DIFFERENCES or _is_product_mix(cat) and any(
+                _is_product_mix(f["cat"]) for f in found):
             continue
         large = {name: g for name, g in r.group_stats.items() if g["n"] >= 15}
         n = sum(g["n"] for g in large.values())
@@ -386,16 +425,16 @@ def _best_segment_difference(df: pd.DataFrame, num_cols: List[str]
             "cat": cat, "num": num, "h": r.statistic, "ptxt": "p" + p_eq(r.p_value),
             "m": tested, "k": len(large), "n": n,
             "lo_seg": lo_key[:30], "hi_seg": hi_key[:30], "lo_key": lo_key, "hi_key": hi_key,
-            "lo": lo, "hi": hi, "ratio": min(ratio, 999.0),
+            "lo": lo, "hi": hi, "ratio": ratio,
         }
         # A gap that reverses inside every group of another column is a mix
         # effect; headlined, it named the wrong segment as the weak one.
         z = _reverses_within(df, cand)
         if z:
             reversal = reversal or {**cand, "z": z}
-        else:
-            best = best or cand
-    return best, reversal
+        elif not _told(df, cat, num, list(compared) + [(f["cat"], f["num"]) for f in found]):
+            found.append(cand)
+    return found, reversal
 
 
 # ══════════════════════════════════════════════════════════

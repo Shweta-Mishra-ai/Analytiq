@@ -28,7 +28,6 @@ import pypdf
 import pytest
 
 from app.engines.industry_benchmarks import (DOMAIN_BENCHMARKS,
-                                             format_benchmark_context,
                                              lookup_benchmark)
 
 
@@ -114,11 +113,10 @@ def test_a_column_with_no_match_returns_nothing():
     assert lookup_benchmark("hr", "employee_favourite_colour") is None
 
 
-def test_format_includes_the_range_and_the_caveat():
+def test_a_range_carries_its_caveat():
     bm = lookup_benchmark("hr", "attrition_rate")
-    text = format_benchmark_context(bm)
-    assert "23-30%" in text
-    assert "differ widely" in text.lower()
+    assert (bm.low, bm.high, bm.unit) == (23, 30, "%")
+    assert "differ widely" in bm.note.lower()
 
 
 def test_only_checked_ranges_reach_the_published_ranges_table():

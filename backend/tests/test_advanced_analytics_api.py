@@ -72,13 +72,15 @@ def test_survival_duration_excludes_binary_columns(client, uploaded_dataset_id):
 
 def test_industry_benchmark_range_is_an_object(client, uploaded_dataset_id):
     """The range must arrive keyed (low/high/unit/note), not as a
-    positional array — see test_serialize.py for the underlying fix."""
+    positional array — see test_serialize.py for the underlying fix. The
+    page names its source, or says that there is none."""
     body = client.get(
         f"/api/analytics/{uploaded_dataset_id}/industry-benchmarks").json()
     for entry in body["benchmarks"]:
         bm = entry["benchmark"]
         assert isinstance(bm, dict), f"benchmark serialised as {type(bm)}"
-        assert {"low", "high", "unit"} <= set(bm)
+        assert {"low", "high", "unit", "note", "source", "published"} <= set(bm)
+    assert body["benchmarks"]
 
 
 def test_ab_test_endpoint_continuous(client, uploaded_dataset_id):

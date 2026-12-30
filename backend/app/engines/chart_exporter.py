@@ -39,7 +39,7 @@ from app.engines.domains.base import (  # noqa: E402
     group_columns, is_calendar_number, is_id_column, labels_as_text)
 from app.i18n import column_name, month_year, tr  # noqa: E402
 from app.services.columns import (  # noqa: E402
-    PERSONAL, event_date, is_rate, money_column, named, words)
+    PERSONAL, PLANS, event_date, is_rate, money_column, named, words)
 from app.services.dtypes import MONTH_END, text_columns  # noqa: E402
 
 logger = logging.getLogger(__name__)
@@ -586,19 +586,95 @@ def _trend(df, T, metric, date_col) -> Optional[ReportChart]:
             lambda v, _: month_year(mdates.num2date(v)) if len(monthly) <= 36
             else str(mdates.num2date(v).year)))
         png = _png(fig)
-    change = (monthly.iloc[-1] - monthly.iloc[0]) / abs(monthly.iloc[0]) * 100 \
-        if monthly.iloc[0] else float("nan")
-    peak = monthly.idxmax()
-    caption = tr("{what} went from {first} in {first_month} to {last} in {last_month}"
-                 "{change}. The highest month was {peak_month} ({peak}). Months the data "
-                 "only partly covers are left out.",
-                 what=what, first=fmt(monthly.iloc[0]),
-                 first_month=month_year(monthly.index[0]), last=fmt(monthly.iloc[-1]),
-                 last_month=month_year(monthly.index[-1]),
-                 change=" ({:+.0f}%)".format(change) if np.isfinite(change) else "",
-                 peak_month=month_year(peak), peak=fmt(monthly.max()))
-    return ReportChart(title=what, png=png, caption=caption, kind="trend",
+    return ReportChart(title=what, png=png, caption=_trend_caption(what, monthly), kind="trend",
                        columns=(metric, date_col))
+
+
+def _trend_caption(what: str, monthly: pd.Series) -> str:
+    """Where the line went, when it went anywhere."""
+    from app.services.stat_guards import series_move
+    peak, low = monthly.idxmax(), monthly.idxmin()
+    move = series_move(monthly.to_numpy())
+    if move is None:
+        return tr("{what} shows no clear trend: it ranged from {low} ({low_month}) to {peak} "
+                  "({peak_month}). Months the data only partly covers are left out.",
+                  what=what, low=fmt(monthly.min()), low_month=month_year(low),
+                  peak=fmt(monthly.max()), peak_month=month_year(peak))
+    up, by = move.last > move.first, "" if move.pct is None else " {:.0f}%".format(move.pct)
+    said = dict(what=what, by=by, first=fmt(move.first), last=fmt(move.last),
+                peak=fmt(monthly.max()), peak_month=month_year(peak))
+    if move.ends == 1:
+        said.update(first_month=month_year(monthly.index[0]), last_month=month_year(monthly.index[-1]))
+        return (tr("{what} rose{by}, from {first} in {first_month} to {last} in {last_month}. "
+                   "Months the data only partly covers are left out.", **said) if up else
+                tr("{what} fell{by}, from {first} in {first_month} to {last} in {last_month}. "
+                   "Months the data only partly covers are left out.", **said))
+    said["k"] = said["last_k"] = move.ends
+    return (tr("{what} rose{by}: {first} on average over the first {k} months, {last} over the "
+               "last {last_k}. The highest month was {peak_month} ({peak}). Months the data only "
+               "partly covers are left out.", **said) if up else
+            tr("{what} fell{by}: {first} on average over the first {k} months, {last} over the "
+               "last {last_k}. The highest month was {peak_month} ({peak}). Months the data only "
+               "partly covers are left out.", **said))
+
+
+def _against_budget(df, T) -> Optional[ReportChart]:
+    """How far each group is from its budget, the furthest over first."""
+    from app.engines.domains.finance import _actual_column, _detect_finance_cols, _is_income
+    cols = _detect_finance_cols(df)
+    budget, actual, cat = cols["budget"], _actual_column(df, cols), cols["cat"]
+    if not (budget and actual and cat):
+        return None
+    g = df[[cat, budget, actual]].dropna().groupby(cat, observed=True)[[budget, actual]].sum()
+    g = g[g[budget] > 0]
+    if len(g) < 2:
+        return None
+    total = g[actual].sum() / g[budget].sum() * 100 - 100
+    off = (g[actual] / g[budget] * 100 - 100).loc[g[budget].nlargest(12).index]
+    off = off.sort_values(ascending=False)
+    income = _is_income(budget, actual)
+    # Over budget is bad of a cost, short of the plan of an income.
+    bad = -off if income else off
+    said = "{:+.1f}%".format
+    if off.abs().max() < 2:
+        head = tr("Every group is within {far}% of its budget", far="{:.1f}".format(off.abs().max()))
+    else:
+        k = bad.idxmax() if bad.max() >= 2 else off.abs().idxmax()
+        rest, pct = off.drop(k), "{:.0f}".format(abs(off[k]))
+        head = (tr("{group} is {pct}% short of its plan", group=k, pct=pct) if income and off[k] < 0
+                else tr("{group} is {pct}% above its plan", group=k, pct=pct) if income
+                else tr("{group} is {pct}% over budget", group=k, pct=pct) if off[k] > 0
+                else tr("{group} is {pct}% under budget", group=k, pct=pct))
+        tail = (tr("{group} is at {pct}", group=rest.index[0], pct=said(rest.iloc[0])) if len(rest) == 1
+                else tr("the others run from {low} to {high}", low=said(rest.min()), high=said(rest.max())))
+        head = head + "; " + tail
+    n = len(off)
+    with _drawing(T):
+        fig, ax = plt.subplots(figsize=(7.6, max(1.6, 0.36 * n + 0.7)))
+        y = np.arange(n)[::-1]
+        ax.barh(y, off.values, height=0.62,
+                color=[T["negative"] if b >= 10 else T["accent"] for b in bad])
+        ax.set_yticks(y)
+        ax.set_yticklabels([str(l)[:28] for l in off.index])
+        far = max(float(off.abs().max()), 1.0)
+        for yi, v in zip(y, off.values):
+            ax.text(v + (0.015 if v >= 0 else -0.015) * far, yi, said(v), va="center",
+                    ha="left" if v >= 0 else "right", fontsize=8.5, color=T["text"])
+        ax.axvline(0, color=T["text_muted"], linewidth=0.9)
+        ax.set_xlim(min(float(off.min()), 0) - 0.18 * far, max(float(off.max()), 0) + 0.18 * far)
+        ax.set_xlabel(tr("% from budget"))
+        _value_axis(ax, T, horizontal=True)
+        from matplotlib.ticker import FuncFormatter
+        ax.xaxis.set_major_formatter(FuncFormatter(lambda v, _: "{:+.0f}%".format(v) if v else "0%"))
+        ax.spines["left"].set_visible(False)
+        ax.tick_params(axis="y", length=0)
+        png = _png(fig)
+    caption = tr("{said}. Overall, {actual} is {total} against {budget}.", said=head,
+                 actual=_label(actual).lower(), budget=_label(budget).lower(), total=said(total))
+    return ReportChart(
+        title=tr("{actual} against {budget} by {group}", actual=_label(actual),
+                 budget=_label(budget).lower(), group=_label(cat).lower()),
+        png=png, caption=caption, kind="budget", columns=(actual, budget, cat))
 
 
 def _distribution(df, T, metric) -> Optional[ReportChart]:
@@ -780,6 +856,9 @@ def build_report_charts(df: pd.DataFrame, theme_name: str = "", domain: str = "g
     from app.engines import report_theme
     T = report_theme.get(theme_name, domain)
     measures = _measures(df)
+    # A plan is not a result: "Monthly total budget" and its distribution
+    # were the exhibits of a file about what was spent.
+    measures = [m for m in measures if not named(m, *PLANS)] or measures
     # The key messages are about revenue when there is a revenue column:
     # ranked by spread alone, profit led every exhibit of a sales file whose
     # first message was "Revenue fell 7.8%".
@@ -804,6 +883,8 @@ def build_report_charts(df: pd.DataFrame, theme_name: str = "", domain: str = "g
         logger.warning("choosing the exhibits failed", exc_info=True)
 
     plan = []
+    if domain == "finance":
+        plan.append(lambda: _against_budget(df, T))
     if outcome and (factor or group):
         plan.append(lambda: _rate_by_group(df, T, outcome, factor or group))
     item = _item_column(df)

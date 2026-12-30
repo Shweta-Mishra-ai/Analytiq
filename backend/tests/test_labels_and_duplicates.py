@@ -123,7 +123,7 @@ def test_every_page_compares_the_numbered_shops_and_averages_no_code(shops):
     assert any("'Store'" in f and "highest" in f for f in eda.key_findings)
     assert analyze(shops).numeric_cols == ["Weekly_Sales", "Temperature"]
     assert not any("Holiday" in i["title"] or "Month" in i["title"] for i in generate_insights(shops))
-    assert "'Store' Segments Differ" in generate_story(shops).headline
+    assert "'Weekly_Sales' by 'Store': the median" in generate_story(shops).headline
 
 
 def test_an_even_split_is_not_reported_as_a_finding(shops):

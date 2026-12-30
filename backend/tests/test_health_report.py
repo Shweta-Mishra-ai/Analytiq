@@ -133,13 +133,24 @@ def test_full_insights_are_deeper_than_the_quality_cards_alone(signal_sales_df):
 
 
 def test_full_insights_surface_planted_critical_findings(signal_sales_df):
-    """The regional gap and the loss-making deals are both real and severe;
-    they must appear, and must be ranked critical rather than demoted."""
-    full = build_full_insights(signal_sales_df, "sales")
-    blob = " ".join(f"{c['title']} {c['body']}" for c in full).lower()
-    assert "region" in blob, "the planted regional performance gap was missed"
-    assert any(c["severity"] == "critical" for c in full), \
-        "no finding ranked critical despite planted severe signal"
+    """The regional gap and the loss-making deals are both real: they must
+    appear, above the cards that only inform. How serious losses are goes by
+    the money: here they cost 4% of what the other deals earn."""
+    def cards(df):
+        full = build_full_insights(df, "sales")
+        gap = next((i for i, c in enumerate(full) if "'West'" in c["title"]), None)
+        loss = next((i for i, c in enumerate(full) if "loss-making" in c["title"]), None)
+        assert gap is not None, "the planted regional performance gap was missed"
+        assert loss is not None, "the planted loss-making deals were missed"
+        only_inform = [i for i, c in enumerate(full) if c["severity"] == "info"]
+        assert max(gap, loss) < min(only_inform, default=len(full))
+        return full[loss]["severity"]
+
+    assert cards(signal_sales_df) == "warning"
+    rng = np.random.default_rng(8)
+    worse = signal_sales_df.assign(profit=(
+        signal_sales_df.revenue * rng.uniform(-0.15, 0.2, len(signal_sales_df))).round(2))
+    assert cards(worse) == "critical", "losses of a third of the earnings were played down"
 
 
 def test_full_insights_keep_the_card_contract(signal_sales_df, hr_df):

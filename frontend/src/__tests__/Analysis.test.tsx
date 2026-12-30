@@ -207,6 +207,26 @@ describe('AbTestPage', () => {
 })
 
 describe('DeepAnalysisPage', () => {
+  it('names the source of a reference range, or says there is none', async () => {
+    const range = { low: 23, high: 30, unit: '%', note: 'Average annual turnover', source: 'SHRM 2022', published: true }
+    serve({
+      'GET /api/analytics/d1/benchmarks': { benchmarks: [] },
+      'GET /api/analytics/d1/industry-benchmarks': {
+        domain: 'hr',
+        benchmarks: [
+          { column: 'Attrition', benchmark: range },
+          { column: 'eNPS', benchmark: { ...range, note: 'Usual score', source: 'General industry commentary', published: false } },
+        ],
+      },
+      'GET /api/analytics/d1/drivers/fields': { candidates: [], default: null },
+      'GET /api/analytics/d1/scenario/fields': { numeric_columns: [] },
+    })
+    render(<DeepAnalysisPage />)
+    expect(await screen.findByText('Industry reference ranges — HR')).toBeInTheDocument()
+    expect(screen.getByRole('row', { name: /Attrition 23–30% Average annual turnover SHRM 2022/ })).toBeInTheDocument()
+    expect(screen.getByRole('row', { name: /eNPS .* Rule of thumb, not checked against a publication/ })).toBeInTheDocument()
+  })
+
   it('says when the drivers were worked out on part of the rows', async () => {
     serve({
       'GET /api/analytics/d1/benchmarks': { benchmarks: [] },

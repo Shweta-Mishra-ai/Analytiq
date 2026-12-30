@@ -241,6 +241,10 @@ def money_column(df: pd.DataFrame) -> Tuple[Optional[str], str]:
     return None, ""
 
 
+# What was meant to happen, not what did.
+PLANS = ("budget", "budgeted", "target", "quota", "goal", "plan", "planned", "forecast")
+
+
 def revenue_column(df: pd.DataFrame) -> Optional[str]:
     """What the rows bring in, or None."""
     col, what = money_column(df)

@@ -105,11 +105,11 @@ def test_lookup_benchmark_returns_none_for_unknown_metric():
 
 
 def test_lookup_benchmark_finds_known_hr_metric():
-    from app.engines.industry_benchmarks import lookup_benchmark, format_benchmark_context
+    from app.engines.industry_benchmarks import lookup_benchmark
     bm = lookup_benchmark("hr", "attrition")
     if bm is not None:  # table is domain-specific; only assert shape when present
         assert bm.low <= bm.high
-        assert isinstance(format_benchmark_context(bm), str)
+        assert bm.note and bm.source
 
 
 # ══════════════════════════════════════════════════════════

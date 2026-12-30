@@ -114,7 +114,7 @@ def test_no_satisfaction_card_without_a_satisfaction_column(hr_df):
                     findings=[], risks=[], opportunities=[], recommendations=[],
                     top_insights=[], attrition=rep, domain="hr")
     text = "".join(p.extract_text() or "" for p in pypdf.PdfReader(io.BytesIO(pdf)).pages)
-    assert "LOWEST-QUARTER SATISFACTION" not in text.upper()
+    assert "THOSE REMAINING" not in text.upper()
 
 
 def test_hindi_hr_report_with_department_lists_is_fully_translated(client):

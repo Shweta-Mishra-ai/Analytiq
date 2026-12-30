@@ -62,6 +62,11 @@ def department_column(df: pd.DataFrame) -> Optional[str]:
     return pick(df, "department", "division", "business unit", kind="group")
 
 
+def unit_column(df: pd.DataFrame) -> Optional[str]:
+    """Departments, or teams or units where a file has none."""
+    return department_column(df) or pick(df, "team", "function", "unit", kind="group")
+
+
 _NOT_PAY = RATES + ("hike", "increase", "increment", "raise", "hour", "hourly", "daily", "day",
                     "frequency", "payment", "method", "cycle", "grade", "band", "level",
                     "household", "bonus", "stock")
@@ -162,42 +167,72 @@ def group_exit_gap(groups: pd.Series, left_mask: pd.Series, min_n: int = 20):
         return None
 
 
+def average_gap(groups: pd.Series, values: pd.Series, least: float, min_n: int = 20):
+    """The average per group, lowest first, and whether one stands out: the
+    groups differ by more than chance, and the ends by at least `least`.
+    None unless two groups have ``min_n`` values."""
+    d = pd.DataFrame({"g": groups, "v": pd.to_numeric(values, errors="coerce")}).dropna()
+    parts = {str(k): v for k, v in d.groupby("g", observed=True)["v"] if len(v) >= min_n}
+    if len(parts) < 2:
+        return None
+    try:
+        p = float(scipy_stats.kruskal(*parts.values()).pvalue)
+    except ValueError:                       # every value is the same
+        p = 1.0
+    means = pd.Series({k: v.mean() for k, v in parts.items()}).sort_values()
+    return {"means": means, "low": (means.index[0], means.iloc[0]),
+            "high": (means.index[-1], means.iloc[-1]), "p": p,
+            "clear": p < HEADLINE_P and means.iloc[-1] - means.iloc[0] >= least}
+
+
+def lowest_satisfaction(df: pd.DataFrame, by: Optional[str], sat_col: str,
+                        lo: float, hi: float) -> tuple:
+    """(" By 'Department', the lowest average is in …", what to do next). The
+    card told the reader to break the scores down by department, with the
+    departments in the same file, or with none in it."""
+    ask = "Find out what lies behind the low scores from survey comments and exit interviews"
+    where = average_gap(df[by], df[sat_col], .05 * (hi - lo)) if by else None
+    if where is None:
+        return "", ask + "."
+    if where["clear"]:
+        return (" By '{}', the lowest average is in '{}' ({:.2f}), the highest in '{}' ({:.2f}, "
+                "p{}).".format(by, *where["low"], *where["high"], p_eq(where["p"])),
+                ask + ", starting with '{}'.".format(where["low"][0]))
+    return (" By '{}', the averages run from {:.2f} to {:.2f}, no clear difference (p{}).".format(
+        by, where["low"][1], where["high"][1], p_eq(where["p"])), ask + ".")
+
+
 def describe_rates(gap: dict) -> str:
     """'HR 23% (n=120) · Sales 19% (n=131)' — the figures behind a gap."""
     return " · ".join("{} {:.0f}% (n={:,})".format(k, v, int(gap["sizes"][k]))
                       for k, v in gap["rates"].items())
 
 
-def compute_flight_risk(df: pd.DataFrame, left_mask=None):
-    """Single source of truth for 'flight risk' headcount.
+def low_satisfaction(df: pd.DataFrame, sat_col: str):
+    """Who scores in the bottom band, the lowest 40% of the scale; the score
+    it ends below; and the (lowest, highest) score of the scale."""
+    lo, hi = scale_bounds(df[sat_col])
+    below = lo + 0.4 * (hi - lo)
+    return df[sat_col] < below, below, (lo, hi)
 
-    Definition: among CURRENT (not-left) employees, those whose satisfaction
-    score falls below the bottom-25th-percentile of current employees'
-    satisfaction. Single-factor (satisfaction only) — this used to be
-    computed a second, different way (satisfaction below p25 AND tenure
-    above median) in the Health Report, which produced a different headcount
-    for the same dataset. Both reports now call this one function.
 
-    Returns (n_flight, flight_pct, sat_col). n_flight/flight_pct are 0 if no
-    satisfaction column exists. flight_pct is a percentage of current
-    (not-left) employees.
-    """
+def low_satisfaction_now(df: pd.DataFrame, left_mask=None):
+    """(current employees in the bottom band, their share of all current ones
+    in %, the satisfaction column); (0, 0.0, None) without such a column.
+
+    The band is the one the satisfaction card describes. This was the count
+    below the lowest quarter's cut-off: on a 1 to 4 scale nobody, printed
+    beside "664 employees in the bottom band", and on a fine scale about a
+    quarter of any staff, whatever they had answered. It was called "flight
+    risk" too, which only the exit rates can say."""
+    sat_col = satisfaction_column(df)
+    if sat_col is None:
+        return 0, 0.0, None
     if left_mask is None:
         left_mask = _find_left_mask(df)
-        if left_mask is None:
-            left_mask = pd.Series(False, index=df.index)
-
-    n_total = len(df)
-    n_left = int(left_mask.sum())
-    sat_col = satisfaction_column(df)
-    n_flight = 0
-    if sat_col:
-        sv = df.loc[~left_mask, sat_col].dropna()
-        thresh = float(sv.quantile(0.25)) if len(sv) > 0 else 0.4
-        n_flight = int((sv < thresh).sum())
-
-    flight_pct = round(n_flight / max(n_total - n_left, 1) * 100, 1)
-    return n_flight, flight_pct, sat_col
+    here = ~left_mask if left_mask is not None else pd.Series(True, index=df.index)
+    low = int((low_satisfaction(df, sat_col)[0] & here).sum())
+    return low, round(low / max(int(here.sum()), 1) * 100, 1), sat_col
 
 
 def _driver_test(values: pd.Series, left: pd.Series, col: str) -> list:
@@ -280,8 +315,7 @@ def _run_attrition(df: pd.DataFrame) -> Optional[AttritionAnalysis]:
             m = df[sal_col]==s
             salary_attrition[str(s)] = round(left_mask[m].mean()*100,1)
 
-    # Flight risk — single shared definition, see compute_flight_risk().
-    n_flight, flight_pct, _sat_col = compute_flight_risk(df, left_mask=left_mask)
+    n_low, low_pct, _sat_col = low_satisfaction_now(df, left_mask)
     # Gallup puts the cost of replacing an employee at one-half to two times
     # their annual salary. The figure is general, so the text says so.
     cost_str   = ("Gallup estimates replacing an employee at one-half to two times "
@@ -313,7 +347,7 @@ def _run_attrition(df: pd.DataFrame) -> Optional[AttritionAnalysis]:
         severity=severity, top_drivers=top_drivers[:8],
         dept_attrition=dept_attrition,
         salary_attrition=salary_attrition,
-        n_flight_risk=n_flight, flight_risk_pct=flight_pct,
+        n_low_satisfaction=n_low, low_satisfaction_pct=low_pct,
         cost_estimate=cost_str,
         cost_low=cost_low, cost_high=cost_high,
         dept_p=dept_gap["p"] if dept_gap else None,
@@ -383,7 +417,8 @@ def _insights_hr(df: pd.DataFrame, stats: Dict,
                         "overtime", "absence", "extra"),
                    where=lambda c: named(c, "monthly", "month")
                    or 120 <= float(df[c].median()) <= 320)
-    dept_col = (department_column(df) or pick(df, "team", "function", "unit", kind="group"))
+    dept_col = unit_column(df)
+    compared = set()                 # (grouping, measure) a card below tells of
     # How many projects a person has, not a project's budget.
     proj_col = pick(df, "project", kind="number", where=lambda c: set(words(c)) <= {
         "project", "projects", "number", "num", "no", "of", "count", "active", "assigned",
@@ -508,22 +543,17 @@ def _insights_hr(df: pd.DataFrame, stats: Dict,
         # Infer the THEORETICAL scale bounds, not the observed ones. If everyone
         # scores 4-5 on a 1-5 Likert, the floor is still 1 — using observed min
         # (4) would wrongly report genuine high satisfaction as ~57%.
-        min_s, max_s = scale_bounds(df[sat_col])
+        low_mask, low_thresh, (min_s, max_s) = low_satisfaction(df, sat_col)
         rng    = max_s - min_s
         # Scale-aware normalisation: express the mean as % of the scale RANGE,
         # so it reads correctly whether the data is a 0-1, 1-5, 1-10 or 0-100
         # scale. (A raw mean/max is wrong for scales that don't start at 0 —
         # e.g. a 1-5 Likert midpoint of 3.0 is 50% of range, not 60%.)
         pct = ((mean_s - min_s) / rng * 100) if rng > 0 else 0
-        # "Critically dissatisfied" = bottom 40% of the scale range (bottom-box
-        # responses). Threshold and count use the SAME scale-relative cutoff,
-        # so the number is never a spurious 0 on non-0-1 scales.
-        low_thresh = min_s + 0.4 * rng
-        low_mask   = df[sat_col].dropna() < low_thresh
-        low_n      = int(low_mask.sum()) if sat_col in df.columns else 0
+        low_n      = int(low_mask.sum())
         low_pct    = round(low_n / len(df) * 100, 1) if len(df) else 0.0
 
-        exits = _segment_exit_rates(df, df[sat_col] < low_thresh)
+        exits = _segment_exit_rates(df, low_mask)
         drives_exits = bool(exits and exits[0] > exits[1] and exits[2] < HEADLINE_P)
         if exits is None:
             exit_impact = ("This data has no record of who left, so the effect of low "
@@ -545,6 +575,8 @@ def _insights_hr(df: pd.DataFrame, stats: Dict,
             exit_impact = ("Employees in the bottom band leave at {:.1f}% against {:.1f}% "
                            "for everyone else, a gap that could still be chance.".format(
                                exits[0], exits[1]))
+        by_dept, ask = lowest_satisfaction(df, dept_col, sat_col, min_s, max_s)
+        compared.add((dept_col, sat_col))
         if pct < 55:
             insights.append(build_insight(
                 # What it costs comes first where the file shows it.
@@ -560,10 +592,9 @@ def _insights_hr(df: pd.DataFrame, stats: Dict,
                 # of unfounded claim that gets a report dismissed.
                 cause="This dataset records the score, not its drivers.",
                 evidence="'{}': mean {:.2f} on a {:.0f}–{:.0f} scale; the bottom band is "
-                         "below {:.2f}.".format(sat_col, mean_s, min_s, max_s, low_thresh),
-                action="Find out what lies behind the low scores from survey comments "
-                       "and exit interviews, and break the scores down by department "
-                       "to see where they are lowest.",
+                         "below {:.2f}.".format(sat_col, mean_s, min_s, max_s,
+                                                low_thresh) + by_dept,
+                action=ask,
                 impact=exit_impact,
                 severity="critical" if (pct < 40 or drives_exits) else "warning",
                 category="satisfaction"
@@ -577,8 +608,9 @@ def _insights_hr(df: pd.DataFrame, stats: Dict,
                         "({:.0f}%) are in its bottom band.".format(pct, low_n, low_pct),
                 cause="This dataset records the score, not its drivers.",
                 evidence="'{}': mean {:.2f} on a {:.0f}–{:.0f} scale; the bottom band is "
-                         "below {:.2f}.".format(sat_col, mean_s, min_s, max_s, low_thresh),
-                action="Break the scores down by department to see where they are lowest.",
+                         "below {:.2f}.".format(sat_col, mean_s, min_s, max_s,
+                                                low_thresh) + by_dept,
+                action=ask,
                 impact=exit_impact,
                 severity="warning" if drives_exits else "info", category="satisfaction"
             ))
@@ -607,15 +639,29 @@ def _insights_hr(df: pd.DataFrame, stats: Dict,
         if mean_hrs > 220:
             exits = _segment_exit_rates(df, long_mask)
             leaves_more = bool(exits and exits[0] > exits[1] and exits[2] < HEADLINE_P)
+            where = average_gap(df[dept_col], df[hrs_col], .05 * mean_hrs) if dept_col else None
+            compared.add((dept_col, hrs_col))
+            by_dept, look = "", ("Find out which roles work the long hours before deciding "
+                                 "whether to rebalance work or hire.")
+            if where and where["clear"]:
+                by_dept = (" By '{}', the longest average is in '{}' ({:.0f} hours a month), the "
+                           "shortest in '{}' ({:.0f}, p{}).".format(
+                               dept_col, *where["high"], *where["low"], p_eq(where["p"])))
+                look = ("Look at the workload in '{}' first, before deciding whether to "
+                        "rebalance work or hire.".format(where["high"][0]))
+            elif where:
+                by_dept = (" By '{}', the averages run from {:.0f} to {:.0f} hours a month, no "
+                           "clear difference (p{}).".format(dept_col, where["low"][1],
+                                                            where["high"][1], p_eq(where["p"])))
             insights.append(build_insight(
                 title="Employees average {:.0f} hours a month; {:,} work more than 260".format(
                     mean_hrs, high_n),
                 problem="Average monthly hours are {:.0f}, against a typical full-time "
                         "160–200.".format(mean_hrs),
                 cause="This dataset records the hours, not why they are worked.",
-                evidence=_exit_sentence("Those working more than 260 hours", exits),
-                action="Look at where the long hours are concentrated, by department "
-                       "or role, before deciding whether to rebalance work or hire.",
+                evidence=(_exit_sentence("Those working more than 260 hours", exits)
+                          + by_dept).strip(),
+                action=look,
                 impact=("The long-hours group's higher exit rate is the measured cost here."
                         if leaves_more else ""),
                 severity="critical" if (mean_hrs >= 240 and leaves_more) else "warning",
@@ -657,19 +703,14 @@ def _insights_hr(df: pd.DataFrame, stats: Dict,
 
     # Department performance gap — only when the departments really differ.
     if dept_col and eval_col and eval_col in df.columns:
-        groups = [g[eval_col].dropna() for _, g in df.groupby(dept_col)]
-        groups = [g for g in groups if len(g) >= 20]
-        dept_eval = df.groupby(dept_col)[eval_col].mean().sort_values()
-        if len(groups) >= 2 and len(dept_eval) >= 2:
-            try:
-                p_kw = float(scipy_stats.kruskal(*groups).pvalue)
-            except ValueError:
-                p_kw = 1.0
-            if p_kw < 0.05:
-                findings.append(
-                    "'{}' scores {:.2f} on '{}' against {:.2f} in '{}' (Kruskal-Wallis "
-                    "p{}).".format(dept_eval.index[0], dept_eval.iloc[0], eval_col,
-                                      dept_eval.iloc[-1], dept_eval.index[-1], p_eq(p_kw)))
+        # The groups named are the groups tested: the lowest and highest of all
+        # departments could be one of three people the test left out.
+        where = average_gap(df[dept_col], df[eval_col], 0)
+        compared.add((dept_col, eval_col))
+        if where and where["p"] < 0.05:
+            (low, a), (high, b) = where["low"], where["high"]
+            findings.append("'{}' scores {:.2f} on '{}' against {:.2f} in '{}' (Kruskal-Wallis "
+                            "p{}).".format(low, a, eval_col, b, high, p_eq(where["p"])))
 
     # Actions follow from what this dataset holds and what was found in it.
     # The fixed list recommended a promotion profile and a manager breakdown
@@ -687,17 +728,20 @@ def _insights_hr(df: pd.DataFrame, stats: Dict,
     if sat_col is not None and attrition is not None:
         actions.append("Track exit rates by satisfaction band at each survey, so a "
                        "change in who leaves shows early.")
-    if attrition is not None and pick(df, "promotion", "promoted"):
-        actions.append("Test whether time since last promotion separates leavers from "
-                       "stayers before treating it as a retention lever.")
     # A column saying who the manager is, not the years spent with them.
-    if sat_col is not None and pick(df, "manager", "supervisor", where=lambda c: set(
-            words(c)) <= {"manager", "supervisor", "id", "name", "line", "reporting", "direct"}):
-        actions.append("Break satisfaction down by manager to find where scores are "
-                       "lowest.")
+    boss = pick(df, "manager", "supervisor", where=lambda c: set(
+        words(c)) <= {"manager", "supervisor", "id", "name", "line", "reporting", "direct"})
+    if sat_col is not None and boss:
+        lo, hi = scale_bounds(df[sat_col])
+        where = average_gap(df[boss], df[sat_col], .05 * (hi - lo))
+        if where and where["clear"]:
+            actions.append("By '{}', satisfaction averages {:.2f} under '{}' and {:.2f} under "
+                           "'{}' (p{}): start with the first.".format(
+                               boss, where["low"][1], where["low"][0], where["high"][1],
+                               where["high"][0], p_eq(where["p"])))
 
     return {"findings":findings, "risks":risks, "opportunities":opps,
-            "actions":actions, "insights":insights}
+            "actions":actions, "insights":insights, "compared": compared}
 
 
 # ══════════════════════════════════════════════════════════

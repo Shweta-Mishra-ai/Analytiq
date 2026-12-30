@@ -86,8 +86,16 @@ def test_a_trend_leaves_out_part_months_and_names_real_ones():
     df = _orders()          # starts 1 Jan, ends part-way through a month
     trend = next(c for c in build_report_charts(df, domain="sales") if c.kind == "trend")
     last = df["order_date"].max()
-    assert last.strftime("%b %Y") not in trend.caption.split("The highest")[0]
-    assert "Jan 2025" in trend.caption
+    assert last.strftime("%b %Y") not in trend.caption
+    # Amounts drawn at random go nowhere, whatever their first month and last.
+    assert "shows no clear trend: it ranged from" in trend.caption
+
+    growing = df.assign(amount=(df.order_date - df.order_date.min()).dt.days + 1)
+    trend = next(c for c in build_report_charts(growing, domain="sales") if c.kind == "trend")
+    assert " rose " in trend.caption and "over the first 2 months" in trend.caption
+    whole = (last.to_period("M") - 1).strftime("%b %Y")
+    assert f"The highest month was {whole}" in trend.caption
+    assert last.strftime("%b %Y") not in trend.caption
 
 
 def test_no_correlation_grid_when_nothing_correlates():

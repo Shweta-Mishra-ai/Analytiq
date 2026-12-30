@@ -89,6 +89,27 @@ _COMMON_CLOSING = (
 )
 
 
+# Sections any report can need: customers, groups and trends are looked at in
+# every kind of file. A card without a section of its own was printed under
+# the first heading there was: the loss-making orders as "Bookings & Revenue:
+# what was sold", a channel's cost per conversion as "Relationships &
+# Drivers: what moves with what".
+_CUSTOMERS = Section("customers", "Customer Base & Retention",
+                     "Who buys, who comes back, and where the revenue "
+                     "concentrates.",
+                     ("ecommerce_retention", "ecommerce_rfm",
+                      "ecommerce_concentration", "repeat_purchase", "customer_churn"))
+_GROUPS = Section("groups", "Differences Between Groups",
+                  "What differs between groups of records by more than chance.",
+                  ("segmentation", "mix"))
+_CHANGE = Section("change", "Change over Time",
+                  "How the measures moved over the period covered.",
+                  ("trend",))
+_DATA = Section("data", "Data Observations",
+                "What to know about the data before relying on a figure.",
+                ("data_quality", "quality"))
+
+
 FINANCE = Blueprint(
     domain="finance",
     label="Financial Performance Review",
@@ -97,7 +118,7 @@ FINANCE = Blueprint(
     sections=_COMMON_OPENING + (
         Section("position", "Financial Position",
                 "Revenue, cost and margin for the period covered.",
-                ("finance_margin", "finance_trend")),
+                ("finance_margin", "finance_trend", "trend")),
         Section("structure", "Cost Structure & Operating Leverage",
                 "How much of the cost base moves with trading, and what "
                 "that implies for break-even.",
@@ -108,10 +129,11 @@ FINANCE = Blueprint(
         Section("segments", "Segment Profitability",
                 "Which parts of the business earn and which consume.",
                 ("finance_segment_loss", "finance_concentration")),
+        _GROUPS, _CUSTOMERS,
         Section("controls", "Data Integrity Observations",
                 "Patterns in the ledger worth a second look before the "
                 "figures are relied on.",
-                ("finance_integrity",)),
+                ("finance_integrity", "data_quality", "quality")),
         Section("charts", "Supporting Analysis",
                 "The figures above, plotted."),
     ) + _COMMON_CLOSING,
@@ -143,16 +165,17 @@ HR = Blueprint(
         Section("attrition", "Attrition & Retention",
                 "Who is leaving, from where, and what the data can and "
                 "cannot say about why.",
-                ("attrition", "retention", "hr_attrition")),
+                ("attrition", "retention", "hr_attrition", "department")),
         Section("engagement", "Engagement & Satisfaction",
                 "What the survey and behavioural measures show.",
-                ("satisfaction", "engagement", "hr_engagement")),
+                ("satisfaction", "engagement", "hr_engagement", "workload")),
         Section("reward", "Compensation & Equity",
                 "Pay distribution and differences between groups.",
                 ("compensation", "pay", "hr_pay")),
         Section("risk", "Talent Risk",
                 "Where the workforce data points to exposure.",
                 ("hr_risk", "risk")),
+        _GROUPS, _CHANGE, _DATA,
         Section("charts", "Supporting Analysis",
                 "The figures above, plotted."),
     ) + _COMMON_CLOSING,
@@ -177,18 +200,25 @@ SALES = Blueprint(
     sections=_COMMON_OPENING + (
         Section("bookings", "Bookings & Revenue",
                 "What was sold, and how it is distributed.",
-                ("revenue", "sales_revenue")),
+                ("revenue", "sales_revenue", "trend")),
+        Section("profitability", "Profitability",
+                "What the sales earn, and which of them lose money.",
+                ("profitability", "pricing")),
+        Section("plan", "Targets & Pipeline",
+                "What was planned, what is closed and what is still open.",
+                ("target", "pipeline_attainment", "pipeline_risk")),
         Section("conversion", "Win Rates & Conversion",
                 "What converts, and whether differences between people "
                 "and segments are larger than deal volume explains.",
-                ("sales_rep_performance", "conversion", "target")),
+                ("sales_rep_performance", "rep_performance", "conversion")),
         Section("velocity", "Pipeline Velocity",
                 "How long deals take, and what separates the ones that "
                 "close from the ones that do not.",
                 ("sales_cycle", "sales_cycle_outcome")),
         Section("coverage", "Territory & Segment Performance",
                 "Where performance concentrates.",
-                ("regional", "segment", "product")),
+                ("regional", "segment", "product", "segmentation", "mix")),
+        _CUSTOMERS, _DATA,
         Section("charts", "Supporting Analysis",
                 "The figures above, plotted."),
     ) + _COMMON_CLOSING,
@@ -212,18 +242,15 @@ ECOMMERCE = Blueprint(
     sections=_COMMON_OPENING + (
         Section("demand", "Demand & Revenue",
                 "What sold, at what value, and how that moved.",
-                ("revenue", "pricing", "aov")),
-        Section("customers", "Customer Base & Retention",
-                "Who buys, who comes back, and where the revenue "
-                "concentrates.",
-                ("ecommerce_retention", "ecommerce_rfm",
-                 "ecommerce_concentration", "repeat_purchase")),
+                ("revenue", "pricing", "aov", "trend")),
+        _CUSTOMERS,
         Section("catalogue", "Product & Category Performance",
                 "Which categories carry the business and which drag.",
-                ("category", "product", "rating")),
+                ("category", "category_performance", "product")),
         Section("experience", "Rating & Experience Signals",
                 "What the review and rating data indicates.",
                 ("rating", "review", "satisfaction")),
+        _GROUPS, _DATA,
         Section("charts", "Supporting Analysis",
                 "The figures above, plotted."),
     ) + _COMMON_CLOSING,
@@ -239,6 +266,32 @@ ECOMMERCE = Blueprint(
 )
 
 
+MARKETING = Blueprint(
+    domain="marketing",
+    label="Marketing Performance Review",
+    headline_metrics=("spend", "cost per conversion", "return on ad spend"),
+    sections=_COMMON_OPENING + (
+        Section("cost", "Cost & Conversion",
+                "What a conversion costs, and where it costs the most.",
+                ("marketing_cpa",)),
+        Section("return", "Return on Spend",
+                "What each unit of spend brought in.",
+                ("marketing_roas", "revenue")),
+        _CHANGE, _GROUPS, _CUSTOMERS, _DATA,
+        Section("charts", "Supporting Analysis",
+                "The figures above, plotted."),
+    ) + _COMMON_CLOSING,
+    references=(
+        "Click-through rate, cost per conversion and return on ad spend are "
+        "computed from totals, never averaged over rows.",
+    ),
+    reference_note=(
+        "Costs and returns differ sharply by sector, season and the way "
+        "conversions are attributed, so the channels of this data are the "
+        "comparison to rely on."),
+)
+
+
 GENERAL = Blueprint(
     domain="general",
     label="Data Analysis Report",
@@ -248,9 +301,11 @@ GENERAL = Blueprint(
                 "What the data describes and how it is distributed."),
         Section("findings", "Findings",
                 "What the analysis established, strongest first."),
+        _CUSTOMERS, _GROUPS, _CHANGE,
         Section("relationships", "Relationships & Drivers",
                 "What moves with what, and how strongly.",
                 ("correlation", "driver")),
+        _DATA,
         Section("charts", "Supporting Analysis",
                 "The figures above, plotted."),
     ) + _COMMON_CLOSING,
@@ -270,6 +325,7 @@ BLUEPRINTS: Dict[str, Blueprint] = {
     "hr": HR,
     "sales": SALES,
     "ecommerce": ECOMMERCE,
+    "marketing": MARKETING,
     "general": GENERAL,
 }
 
@@ -279,8 +335,15 @@ def blueprint_for(domain: str) -> Blueprint:
     return BLUEPRINTS.get(str(domain or "").strip().lower(), GENERAL)
 
 
+_WORST_FIRST = {"critical": 0, "high": 1, "warning": 2, "medium": 2, "info": 3, "low": 3,
+                "positive": 4}
+
+
 def group_insights(blueprint: Blueprint, insights: List) -> List:
-    """Assign each insight to its section, keeping the blueprint's order.
+    """Assign each insight to its section, keeping the blueprint's order,
+    the most serious first within each. Sections that only inform come after
+    those with something to act on: a report whose sales lose money opened its
+    findings on the median size of an order.
 
     Returns [(Section, [insight, ...])] for sections that have something
     to show. Anything whose category matches no section is appended to
@@ -318,4 +381,11 @@ def group_insights(blueprint: Blueprint, insights: List) -> List:
                 fallback = Section("findings", "Findings",
                                    "What the analysis established.")
             grouped.append((fallback, leftovers))
+
+    def rank(ins) -> int:
+        return _WORST_FIRST.get(str(getattr(ins, "severity", "")).lower(), 3)
+
+    for _section, items in grouped:
+        items.sort(key=rank)
+    grouped.sort(key=lambda g: rank(g[1][0]) >= _WORST_FIRST["info"])
     return grouped

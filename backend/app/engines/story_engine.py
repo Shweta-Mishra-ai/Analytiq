@@ -31,7 +31,7 @@ from app.engines.domains.sales     import _insights_sales
 from app.engines.domains.finance   import _insights_finance
 from app.engines.domains.marketing import _insights_marketing
 from app.engines.domains.general   import _insights_general
-from app.services.columns import (PERSONAL, cost_column, money_column, named, order_column,
+from app.services.columns import (PERSONAL, PLANS, cost_column, money_column, named, order_column,
                                   words)
 
 logger = logging.getLogger(__name__)
@@ -225,6 +225,12 @@ def _is_tautological_pair(a: str, b: str) -> bool:
     if (has(a, qty) and has(b, price + ("sales", "total"))) or \
             (has(b, qty) and has(a, price + ("sales", "total"))):
         return True
+    # A plan beside what became of it.
+    results = price + ("actual", "sales", "spend", "spent", "achieved", "expense", "expenditure")
+    for plan, other in ((a, b), (b, a)):
+        if has(plan, PLANS) and has(other, results) and not (
+                has(plan, ("budget",)) and has(other, _REVENUE_WORDS)):
+            return True                      # a film's budget and its takings
     # Both are counts of the same thing
     return (has(a, ("count",)) and has(b, ("count",))
             or has(a, ("total",)) and has(b, ("total",)))
@@ -323,7 +329,7 @@ def _build_narrative_summary(
              if i.severity in ("high", "warning")
              and i.category not in ("correlation", "data_quality")),
             None,
-        )
+        ) or next((i for i in deduped if i.category == "segmentation"), None)
         if top_business is not None:
             headline = f"{top_business.problem}."
             headline = headline.replace("..", ".")
@@ -364,10 +370,10 @@ def _build_narrative_summary(
     if attrition is not None and headline and "attrition" not in headline.lower()[:80]:
         support.append(f"Attrition is {attrition.rate:.1f}%.")
 
-    if miss > 0 and miss <= 15:
+    # Whether any matter: "No values are missing." stood between the finding
+    # and what follows from it, a page before the section on data quality.
+    if 5 < miss <= 15:
         support.append(f"{100-miss:.1f}% of cells are filled.")
-    elif miss == 0:
-        support.append("No values are missing.")
 
     if "Spearman r=" not in (headline or ""):
         # First correlation that is real (not NaN from a constant column) and
@@ -451,7 +457,7 @@ def generate_story(df: pd.DataFrame) -> StoryReport:
     # outright when the domain WAS general).
     if domain != "general":
         try:
-            gen = _insights_general(df, all_stats, corrs)
+            gen = _insights_general(df, all_stats, corrs, raw.get("compared", ()))
             if len(raw.get("findings", [])) < 2:
                 raw.setdefault("findings", []).extend(gen["findings"])
             if len(raw.get("risks", [])) < 2:

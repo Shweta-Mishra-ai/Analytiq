@@ -219,6 +219,14 @@ def _actual_column(df, cols) -> Optional[str]:
                 "total", "value", kind="number", but=RATES, where=lambda c: c != budget)
 
 
+# What comes in. A plan for it is missed by falling short, not by going over.
+_INCOME = ("revenue", "sales", "income", "turnover", "booking", "receipt")
+
+
+def _is_income(budget_col, actual_col) -> bool:
+    return named(budget_col, *_INCOME) or named(actual_col, *_INCOME)
+
+
 def _variance_breakdown(df, budget_col, actual_col, cols, insights, findings, risks) -> None:
     """Which categories are over budget, and which moved in the latest
     quarter. An overall variance near zero can hide one category 30% over
@@ -244,18 +252,66 @@ def _variance_breakdown(df, budget_col, actual_col, cols, insights, findings, ri
         top = worst.head(3)
         findings.append("Budget variance by '{}': {}.".format(cat, " · ".join(
             "{} {:+.1f}% ({:+,.0f})".format(k, r["pct"], r["over"]) for k, r in top.iterrows())))
-    # Latest three months against the months before, per category.
+    income = _is_income(budget_col, actual_col)
+    # More revenue than planned is no overspending.
+    drifted = None if income else _overspend_since(
+        df, cat, budget_col, actual_col, total_budget, insights, risks)
+    _off_budget(g, cat, budget_col, actual_col, income, drifted, insights, risks)
+
+
+def _off_budget(g, cat, budget_col, actual_col, income, told, insights, risks) -> None:
+    """The category furthest from its budget the wrong way, by 10% and 1% of
+    the whole budget or more, unless the card before is about it. An IT
+    department 30% over its budget all year was a bullet in a list, under a
+    headline that compared the departments' typical invoice."""
+    sign = -1 if income else 1
+    off = g[(sign * g["pct"] >= 10) & (sign * g["over"] >= 0.01 * g[budget_col].sum())]
+    if off.empty:
+        return
+    off = off.sort_values("over", ascending=income)
+    k, row = off.index[0], off.iloc[0]
+    if k == told:
+        return
+    rest = g.drop(index=k)
+    left = float(rest["over"].sum() / rest[budget_col].sum() * 100) if len(rest) else 0.0
+    title = ("'{}' is {:.0f}% short of its plan: {:,.0f} less than planned" if income else
+             "'{}' is {:.0f}% over budget: {:,.0f} more than planned").format(
+                 k, abs(row["pct"]), abs(row["over"]))
+    risks.insert(0, title + ".")
+    worst = g.sort_values("over", ascending=income).head(5)
+    insights.append(build_insight(
+        title=title,
+        problem="'{}' in '{}' comes to {:,.0f}, {:.0f}% {} than the {:,.0f} in '{}'.".format(
+            actual_col, k, row[actual_col], abs(row["pct"]), "less" if income else "more",
+            row[budget_col], budget_col),
+        cause="The data shows the gap, not whether the budget or the trading "
+              "moved; that needs the assumptions behind the budget.",
+        evidence=" · ".join("{}: {:+.1f}% ({:+,.0f})".format(i, r["pct"], r["over"])
+                            for i, r in worst.iterrows()),
+        action=("1. List the '{}' lines by how far each falls short  2. Check whether volume "
+                "or price is behind it  3. Re-forecast if the plan no longer holds" if income else
+                "1. List the '{}' lines by how far each is over  2. Check them against the "
+                "commitments behind the budget  3. Decide whether to rein the spending in or "
+                "re-forecast").format(k),
+        impact="Without '{}', the total is {:+.1f}% against budget.".format(k, left)
+               if len(rest) else "",
+        severity="high" if abs(row["pct"]) >= 20 else "warning", category="finance_budget"))
+
+
+def _overspend_since(df, cat, budget_col, actual_col, total_budget, insights, risks):
+    """The category whose spending left its budget in the latest three
+    months, with a card about it; or None."""
     date = event_date(df)
     if date is None:
-        return
+        return None
     when = df[date]
     last = when.max()
     if pd.isna(last):
-        return
+        return None
     start = (last - pd.DateOffset(months=3)).normalize()
     recent = when > start
     if recent.sum() < 10 or (~recent).sum() < 10:
-        return
+        return None
     # A category has drifted when its lines' actual-to-budget ratios in the
     # latest three months differ from its earlier ones beyond line-to-line
     # noise (Mann-Whitney, Bonferroni over the categories), by 10 points or
@@ -281,26 +337,28 @@ def _variance_breakdown(df, budget_col, actual_col, cols, insights, findings, ri
     drift = [x for x in rows if x[1] - x[2] >= 10 and x[4] < 0.01
              and x[3] >= 0.001 * total_budget]
     drift.sort(key=lambda x: -(x[1] - x[2]))
-    if drift:
-        k, now, before, amt, _p = drift[0]
-        line = ("'{}' ran {:+.1f}% against budget in the latest three months (to {}), "
-                "against {:+.1f}% before: {:+,.0f} over in those months.").format(
-                    k, now, last.strftime("%d %b %Y"), before, amt)
-        risks.insert(0, line)
-        insights.append(build_insight(
-            title="'{}' overspending since {}: {:+.1f}% against budget".format(
-                k, (start + pd.Timedelta(days=1)).strftime("%b %Y"), now),
-            problem=line,
-            cause="The data shows when the spending moved away from its budget, not why: "
-                  "a price rise, more volume, or a budget set too low.",
-            evidence=" · ".join("{}: {:+.1f}% recent vs {:+.1f}% before".format(a, b, c)
-                               for a, b, c, _, _ in sorted(rows, key=lambda x: -(x[1] - x[2]))[:5]),
-            action="1. List the '{}' lines in the latest three months by size  "
-                   "2. Check them against the commitments behind the budget  "
-                   "3. Decide whether to rein the spending in or re-forecast".format(k),
-            impact="{:,.0f} over budget in three months; at that rate about {:,.0f} a "
-                   "year.".format(amt, amt * 4),
-            severity="high" if now >= 20 else "warning", category="finance_budget"))
+    if not drift:
+        return None
+    k, now, before, amt, _p = drift[0]
+    line = ("'{}' ran {:+.1f}% against budget in the latest three months (to {}), "
+            "against {:+.1f}% before: {:+,.0f} over in those months.").format(
+                k, now, last.strftime("%d %b %Y"), before, amt)
+    risks.insert(0, line)
+    insights.append(build_insight(
+        title="'{}' overspending since {}: {:+.1f}% against budget".format(
+            k, (start + pd.Timedelta(days=1)).strftime("%b %Y"), now),
+        problem=line,
+        cause="The data shows when the spending moved away from its budget, not why: "
+              "a price rise, more volume, or a budget set too low.",
+        evidence=" · ".join("{}: {:+.1f}% recent vs {:+.1f}% before".format(a, b, c)
+                           for a, b, c, _, _ in sorted(rows, key=lambda x: -(x[1] - x[2]))[:5]),
+        action="1. List the '{}' lines in the latest three months by size  "
+               "2. Check them against the commitments behind the budget  "
+               "3. Decide whether to rein the spending in or re-forecast".format(k),
+        impact="{:,.0f} over budget in three months; at that rate about {:,.0f} a "
+               "year.".format(amt, amt * 4),
+        severity="high" if now >= 20 else "warning", category="finance_budget"))
+    return k
 
 
 def _finance_budget_variance(df, cols, stats, insights, findings, risks, opps) -> None:
@@ -322,7 +380,7 @@ def _finance_budget_variance(df, cols, stats, insights, findings, risks, opps) -
         under = int((df[actual_col] < df[budget_col]).sum())
         findings.append(
             f"Budget vs Actual: {variance_pct:+.1f}% overall "
-            f"({over} over-budget, {under} under-budget periods/items)"
+            f"({over:,} lines over budget, {under:,} under)"
         )
         sev = "critical" if abs(variance_pct) > 20 else "warning" if abs(variance_pct) > 10 else "info"
         if abs(variance_pct) > 10:
@@ -886,5 +944,10 @@ def _insights_finance(df: pd.DataFrame, stats: Dict, corrs: List) -> Dict:
         actions.append("Check whether the unusual leading digits cluster at a threshold or "
                        "standard price before sampling records.")
 
+    # Set against a budget, what matters of an amount is how far it is from it:
+    # that salaries are twelve times travel is no finding.
+    from app.engines.domains.base import group_columns
+    spent = _actual_column(df, cols)
     return {"findings": findings[:8], "risks": risks[:5], "opportunities": opps[:4],
-            "actions": actions, "insights": insights}
+            "actions": actions, "insights": insights,
+            "compared": {(c, spent) for c in group_columns(df)} if spent else set()}

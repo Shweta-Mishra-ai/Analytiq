@@ -36,6 +36,7 @@ from scipy import stats as sps
 
 from app.engines.domains.base import build_insight
 from app.services.columns import RATES, event_date, pick, words
+from app.services.stat_guards import HEADLINE_P
 
 logger = logging.getLogger(__name__)
 
@@ -224,8 +225,29 @@ def _channel_conversion_test(rows: List[GroupRow]):
     return use, float(p_all), dict(zip([r.name for r in use], adj))
 
 
+def _returns_by_chance(df: pd.DataFrame, by: str, c: MarketingColumns) -> Optional[float]:
+    """p when the groups' rows return alike for what was spent on them, more
+    than chance not telling them apart; None when they differ, or when there
+    are too few rows in each to say. Ten campaigns drawn from the same mix
+    always range from a best to a worst."""
+    if not c.revenue:
+        return None
+    spend = pd.to_numeric(df[c.spend], errors="coerce")
+    back = (pd.to_numeric(df[c.revenue], errors="coerce") / spend.where(spend > 0)).dropna()
+    parts = [v for _, v in back.groupby(df[by], observed=True) if len(v) >= 5]
+    if len(parts) < 2:
+        return None
+    try:
+        p = float(sps.kruskal(*parts).pvalue)
+    except ValueError:                       # every row returned the same
+        return None
+    return p if p >= HEADLINE_P else None
+
+
 def channel_insights(rep: MarketingReport, label: str, rows: List[GroupRow],
-                     insights: List, findings: List, risks: List, opps: List) -> None:
+                     insights: List, findings: List, risks: List, opps: List,
+                     by_chance: Optional[float] = None) -> None:
+    """`by_chance`: p of returns that do not differ by more than chance."""
     c, t = rep.columns, rep.total
     elig = _eligible(rows, t.spend)
     if len(elig) < 2:
@@ -247,7 +269,7 @@ def channel_insights(rep: MarketingReport, label: str, rows: List[GroupRow],
                         label.capitalize() + "s", ", ".join(r.name for r in losing[:5]),
                         _money(lost_spend), lost_spend / t.spend * 100))
             # Under-funded winners: a bigger share of revenue than of spend.
-            if np.isfinite(t.revenue) and t.revenue > 0:
+            if np.isfinite(t.revenue) and t.revenue > 0 and by_chance is None:
                 under = [r for r in ranked if r.roas >= 1.5 * t.roas
                          and r.spend / t.spend < r.revenue / t.revenue]
                 for r in under[:2]:
@@ -257,26 +279,31 @@ def channel_insights(rep: MarketingReport, label: str, rows: List[GroupRow],
                         "in steps, watching whether its return holds.".format(
                             r.name, r.revenue / t.revenue * 100, r.spend / t.spend * 100,
                             r.roas, t.roas))
-            insights.append(build_insight(
-                title="Return on ad spend ranges from {:.2f} ({}) to {:.2f} ({})".format(
-                    best.roas, best.name, worst.roas, worst.name),
-                problem="Across {}s with at least {:.0f}% of spend, every unit spent on "
-                        "'{}' returned {:.2f} in revenue against {:.2f} on '{}'.".format(
-                            label, MIN_SPEND_SHARE * 100, best.name, best.roas,
-                            worst.roas, worst.name),
-                cause=("{} of spend went to {}s returning less than they cost."
-                       .format(_money(lost_spend), label) if losing else
-                       "Every ranked {} returned more than it cost.".format(label)),
-                evidence="ROAS (revenue ÷ spend, from totals) by {}: {}.".format(label, detail),
-                action="1. Move budget in steps from the lowest-ROAS {} to the highest and "
-                       "re-measure after each step  2. Check that revenue is attributed the "
-                       "same way for every {} before comparing  3. Keep a floor on "
-                       "awareness channels judged on reach, not revenue".format(label, label),
-                impact="Returns fall as spend rises, so {:.2f} is the most the next unit "
-                       "spent on '{}' can earn, not a promise.".format(best.roas, best.name),
-                severity="high" if losing and lost_spend / t.spend >= 0.2 else "warning"
-                if losing else "info",
-                category="marketing_roas"))
+            if by_chance is not None and not losing:
+                findings.append(
+                    "Return on ad spend runs from {:.2f} to {:.2f} across {}s, no more than "
+                    "chance explains (p={:.2f}).".format(worst.roas, best.roas, label, by_chance))
+            else:
+                insights.append(build_insight(
+                    title="Return on ad spend ranges from {:.2f} ({}) to {:.2f} ({})".format(
+                        best.roas, best.name, worst.roas, worst.name),
+                    problem="Across {}s with at least {:.0f}% of spend, every unit spent on "
+                            "'{}' returned {:.2f} in revenue against {:.2f} on '{}'.".format(
+                                label, MIN_SPEND_SHARE * 100, best.name, best.roas,
+                                worst.roas, worst.name),
+                    cause=("{} of spend went to {}s returning less than they cost."
+                           .format(_money(lost_spend), label) if losing else
+                           "Every ranked {} returned more than it cost.".format(label)),
+                    evidence="ROAS (revenue ÷ spend, from totals) by {}: {}.".format(label, detail),
+                    action="1. Move budget in steps from the lowest-ROAS {} to the highest and "
+                           "re-measure after each step  2. Check that revenue is attributed the "
+                           "same way for every {} before comparing  3. Keep a floor on "
+                           "awareness channels judged on reach, not revenue".format(label, label),
+                    impact="Returns fall as spend rises, so {:.2f} is the most the next unit "
+                           "spent on '{}' can earn, not a promise.".format(best.roas, best.name),
+                    severity="high" if losing and lost_spend / t.spend >= 0.2 else "warning"
+                    if losing else "info",
+                    category="marketing_roas"))
 
     # Cost per conversion and whether conversion rates truly differ.
     if c.conversions:
@@ -408,10 +435,13 @@ def run_marketing(df: pd.DataFrame, insights: List, findings: List, risks: List,
     if rep is None:
         return None
     findings.append(_summary_finding(rep))
+    c = rep.columns
     if rep.by_channel:
-        channel_insights(rep, "channel", rep.by_channel, insights, findings, risks, opps)
+        channel_insights(rep, "channel", rep.by_channel, insights, findings, risks, opps,
+                         _returns_by_chance(df, c.channel, c))
     if rep.by_campaign:
-        channel_insights(rep, "campaign", rep.by_campaign, insights, findings, risks, opps)
+        channel_insights(rep, "campaign", rep.by_campaign, insights, findings, risks, opps,
+                         _returns_by_chance(df, c.campaign, c))
     try:
         trend_insight(df, rep, insights, findings, risks)
     except Exception:
@@ -421,6 +451,12 @@ def run_marketing(df: pd.DataFrame, insights: List, findings: List, risks: List,
 
 def _insights_marketing(df: pd.DataFrame, stats: Dict, corrs: List) -> Dict:
     insights, findings, risks, opps = [], [], [], []
-    run_marketing(df, insights, findings, risks, opps)
+    rep = run_marketing(df, insights, findings, risks, opps)
+    # Channels are compared above by what each unit spent brings; clicks per
+    # row only say on which the most was spent.
+    c = rep.columns if rep else None
     return {"insights": insights, "findings": findings, "risks": risks,
-            "opportunities": opps, "actions": []}
+            "opportunities": opps, "actions": [],
+            "compared": {(g, m) for g in (c.channel, c.campaign) if g
+                         for m in (c.spend, c.impressions, c.clicks, c.conversions, c.revenue)
+                         if m} if c else set()}

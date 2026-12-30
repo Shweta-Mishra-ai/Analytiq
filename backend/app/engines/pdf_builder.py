@@ -78,7 +78,7 @@ def _styles(T: dict) -> dict:
         # Headings travel with what follows them, so none is left at the
         # foot of a page with its content overleaf.
         "h2":    ps("h2",   fontName=FONT_BOLD, fontSize=15, leading=19,
-                    textColor=_c(T["primary"]),    spaceBefore=4, spaceAfter=2,
+                    textColor=_c(T["primary"]),    spaceBefore=16, spaceAfter=2,
                     keepWithNext=1),
         "h3":    ps("h3",   fontName=FONT_BOLD, fontSize=10.5, leading=14,
                     textColor=_c(T["primary"]),    spaceBefore=8, spaceAfter=3,
@@ -295,33 +295,37 @@ def _sec(story: list, s: dict, T: dict, title: str, sub: str = ""):
 
 
 def _kpi_row(story: list, s: dict, T: dict, kpis: list, CW: float):
+    # Each style needs its own leading: on ReportLab's default of 12 points
+    # the 17-point figures stood on the line drawn under them.
     cols = min(4, len(kpis))
     cw   = CW / cols
     vals = [Paragraph(
                 "<b>{}</b>".format(_clean(k.get("value", ""))),
-                ParagraphStyle("kv", fontName=FONT_BOLD, fontSize=17,
+                ParagraphStyle("kv", fontName=FONT_BOLD, fontSize=17, leading=21,
                                textColor=HexColor(k.get("color", T["primary"])),
                                alignment=TA_CENTER))
             for k in kpis[:cols]]
     lbls = [Paragraph(
                 _clean(k.get("label", "")),
-                ParagraphStyle("kl", fontName=FONT_BOLD, fontSize=7.5,
+                ParagraphStyle("kl", fontName=FONT_BOLD, fontSize=7.5, leading=10,
                                textColor=_c(T["text_muted"]), alignment=TA_CENTER))
             for k in kpis[:cols]]
     subs = [Paragraph(
                 _clean(k.get("sub", "")),
-                ParagraphStyle("ks", fontName=FONT_REG, fontSize=7,
+                ParagraphStyle("ks", fontName=FONT_REG, fontSize=7, leading=9,
                                textColor=_c(T["text_muted"]), alignment=TA_CENTER))
             for k in kpis[:cols]]
     t = Table([vals, lbls, subs], colWidths=[cw]*cols)
     t.setStyle(TableStyle([
         ("BACKGROUND",    (0,0), (-1,-1), _c(T["bg_card"])),
         ("ALIGN",         (0,0), (-1,-1), "CENTER"),
-        ("VALIGN",        (0,0), (-1,-1), "MIDDLE"),
-        ("TOPPADDING",    (0,0), (-1,-1), 6),
-        ("BOTTOMPADDING", (0,0), (-1,-1), 5),
+        ("VALIGN",        (0,0), (-1,-1), "TOP"),
+        ("TOPPADDING",    (0,0), (-1,-1), 1),
+        ("BOTTOMPADDING", (0,0), (-1,-1), 1),
+        ("TOPPADDING",    (0,0), (-1,0),  7),
+        ("BOTTOMPADDING", (0,-1), (-1,-1), 8),
         ("BOX",           (0,0), (-1,-1), 0.5, _c(T["border"])),
-        ("INNERGRID",     (0,0), (-1,-1), 0.3, _c(T["border"])),
+        ("LINEAFTER",     (0,0), (-2,-1), 0.3, _c(T["border"])),
     ]))
     story.append(t)
     story.append(Spacer(1, 3*mm))
@@ -629,6 +633,16 @@ def _omitted_box(story, s, T, omitted):
     story.append(box)
 
 
+def _together(flowables: list) -> KeepTogether:
+    """These on one page. ReportLab gives a KeepTogether inside another a
+    height of 16 million points, so the outer one never fitted: the findings
+    always took a new page, below the half page left empty before them."""
+    flat: list = []
+    for f in flowables:
+        flat += _together(f._content)._content if isinstance(f, KeepTogether) else [f]
+    return KeepTogether(flat)
+
+
 def _bind_headings(story: list) -> list:
     """Join each run of headings to the block that follows it.
 
@@ -643,12 +657,7 @@ def _bind_headings(story: list) -> list:
                 isinstance(f, Paragraph) and getattr(f.style, "keepWithNext", 0)):
             run.append(f)
             continue
-        if run and isinstance(f, KeepTogether):
-            out.append(KeepTogether(run + list(f._content)))
-        elif run:
-            out.append(KeepTogether(run + [f]))
-        else:
-            out.append(f)
+        out.append(_together(run + [f]) if run else f)
         run = []
     out.extend(run)
     return out
@@ -712,7 +721,7 @@ def _exec_summary(story, s, T, summary, findings, risks, opps, CW, scorecard=Non
         for i, m in enumerate(msgs[:4], 1):
             block = Table([[
                 Paragraph("<b>{}</b>".format(i), ParagraphStyle(
-                    "kmn", fontName=FONT_BOLD, fontSize=13, textColor=_c(T["accent"]),
+                    "kmn", fontName=FONT_BOLD, fontSize=13, leading=16, textColor=_c(T["accent"]),
                     alignment=TA_CENTER)),
                 [Paragraph("<b>{}</b>".format(_clean(tr(m.title))), s["body"]),
                  Paragraph(_clean(tr(m.detail)), s["detail"])],
@@ -838,7 +847,7 @@ def _top_insights(story, s, T, insights, CW, domain: str = "general"):
                 Paragraph(section.purpose, s["sm"])]
         first: list = []
         _insight_card(first, s, T, items[0], CW, num=num + 1)
-        story.append(KeepTogether(head + first))
+        story.append(_together(head + first))
         num += 1
 
         for ins in items[1:6]:
@@ -1261,9 +1270,9 @@ def _attrition_page(story, s, T, attrition, CW):
         # Shown only when there is a satisfaction column: without one the
         # count is 0 by construction, and printed as a figure it read as
         # "nobody is dissatisfied".
-        kpis.append({"label": "LOWEST-QUARTER SATISFACTION",
-                     "value": "{:,}".format(attrition.n_flight_risk),
-                     "sub": "{:.0f}% of those remaining".format(attrition.flight_risk_pct)})
+        kpis.append({"label": "LOW SATISFACTION",
+                     "value": "{:,}".format(attrition.n_low_satisfaction),
+                     "sub": "{:.0f}% of those remaining".format(attrition.low_satisfaction_pct)})
     if top_dept:
         kpis.append({"label": "HIGHEST DEPARTMENT", "value": "{:.1f}%".format(top_dept[1]),
                      "sub": str(top_dept[0])[:24]})

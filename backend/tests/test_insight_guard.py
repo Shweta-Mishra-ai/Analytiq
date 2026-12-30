@@ -18,9 +18,14 @@ one.
 """
 from __future__ import annotations
 
+import re
+
+import numpy as np
+import pandas as pd
 import pytest
 
 from app.engines.insight_guard import guard_insights, withheld_note
+from app.engines.story_engine import generate_story
 
 
 class _Ins:
@@ -177,6 +182,32 @@ def test_dict_findings_are_supported():
         {"title": "Margin fell 8.2 points", "problem": "22.1% to 13.9%",
          "evidence": "n=240"}])
     assert len(result.kept) == 1
+
+
+def test_a_gap_between_groups_reaches_the_report():
+    """"What causes it is not in the data" was read as claiming a cause: the
+    main finding of any such file was left out, under a note that it lacked
+    evidence."""
+    rng = np.random.default_rng(3)
+    shop = rng.choice(["Pune", "Delhi", "Agra"], 900)
+    df = pd.DataFrame({"shop": shop, "wait_minutes": rng.gamma(4, np.where(shop == "Agra", 6, 3))})
+    result = guard_insights(generate_story(df).top_insights)
+    assert not result.dropped
+    titles = [i.title for i in result.kept]
+    assert any(re.match(r"'wait_minutes' by 'shop': the median in 'Agra' is [12]\.\d times that in ",
+                        t) for t in titles), titles
+
+
+@pytest.mark.parametrize("col", ["scrap", "quality_score"])
+def test_times_as_much_is_said_of_amounts_only(col):
+    """A median of 0 made the gap "999.0×", and a score of 4 is not twice a 2."""
+    rng = np.random.default_rng(4)
+    plant = rng.choice(["A", "B"], 900)
+    values = (np.where(plant == "A", 0, rng.gamma(4, 30, 900)).round(1) if col == "scrap" else
+              np.where(plant == "A", 2, 4) + rng.integers(-1, 2, 900))
+    titles = [i.title for i in generate_story(pd.DataFrame({"plant": plant, col: values})).top_insights]
+    said = [t for t in titles if "by 'plant'" in t]
+    assert said and all("the median is" in t and "times" not in t for t in said), titles
 
 
 # ══════════════════════════════════════════════════════════

@@ -248,6 +248,75 @@ def test_random_staff_files_have_no_critical_finding():
     assert len(critical) <= 3, critical
 
 
+def _satisfaction_card(df):
+    return next(i for i in generate_story(df).top_insights if i.category == "satisfaction")
+
+
+def test_the_card_says_where_the_scores_are_lowest_itself():
+    """It told the reader to break the scores down by department, with the
+    departments in the same file, and in files that have none."""
+    df = _staff(4, n=1500)
+    even = _satisfaction_card(df)
+    assert re.search(r"By 'Department', the averages run from 2\.\d\d to 3\.\d\d, no clear "
+                     r"difference \(p=", even.evidence), even.evidence
+    assert even.action.endswith("and exit interviews.")
+    df.loc[df["Department"] == "B", "JobSatisfaction"] = \
+        df.loc[df["Department"] == "B", "JobSatisfaction"].sub(1).clip(lower=1)
+    low = _satisfaction_card(df)
+    assert re.search(r"the lowest average is in 'B' \(2\.\d\d\), the highest in '[AC]' "
+                     r"\([23]\.\d\d, p<0\.001\)", low.evidence), low.evidence
+    assert low.action.endswith("starting with 'B'.")
+    without = _satisfaction_card(df.drop(columns="Department"))
+    assert "department" not in (without.evidence + without.action).lower()
+
+
+def test_a_department_is_named_by_chance_at_most_one_time_in_a_hundred():
+    named = sum("starting with" in _satisfaction_card(_staff(s)).action for s in range(60))
+    assert named <= 2, named
+
+
+def test_low_satisfaction_is_counted_as_the_card_describes_it():
+    """The page showed "0 at flight risk", the people below the lowest
+    quarter's cut-off (nobody, on a 1 to 4 scale), beside a card on hundreds
+    in the bottom band."""
+    df = _staff(4, n=1500)
+    df["JobSatisfaction"] = np.random.default_rng(40).integers(1, 5, len(df))
+    here = df[df["Attrition"] == "No"]
+    low = int((here["JobSatisfaction"] <= 2).sum())
+    a = generate_story(df).attrition
+    assert (a.n_low_satisfaction, a.satisfaction_col) == (low, "JobSatisfaction")
+    assert a.low_satisfaction_pct == round(low / len(here) * 100, 1)
+    assert generate_story(df.drop(columns="JobSatisfaction")).attrition.satisfaction_col is None
+
+
+def test_a_comparison_a_card_has_made_is_not_made_again():
+    """"Hours by department" stood on two cards of one page."""
+    r = np.random.default_rng(60)
+    df = _staff(6, n=1500)
+    df["average_monthly_hours"] = (r.normal(225, 15, 1500) + 25 * (df["Department"] == "B")).round()
+    cards = generate_story(df).top_insights
+    assert any("the longest average is in 'B'" in c.evidence for c in cards)
+    assert not any("'average_monthly_hours' by 'Department'" in c.title for c in cards)
+
+
+def test_the_manager_to_start_with_is_named_only_when_one_stands_out():
+    r = np.random.default_rng(70)
+    df = _staff(7, n=1500).assign(ManagerName=r.choice(list("PQRS"), 1500))
+    assert not [a for a in generate_story(df).recommended_actions if "ManagerName" in a]
+    low = df["ManagerName"] == "Q"
+    df.loc[low, "JobSatisfaction"] = df.loc[low, "JobSatisfaction"].sub(1).clip(lower=1)
+    said = [a for a in generate_story(df).recommended_actions if "ManagerName" in a]
+    assert said and re.match(r"By 'ManagerName', satisfaction averages 2\.\d\d under 'Q' and ", said[0])
+
+
+def test_no_action_asks_for_a_test_the_report_has_done():
+    """Every column is tested against leaving, promotions as well."""
+    df = _staff(5)
+    df["YearsSinceLastPromotion"] = np.random.default_rng(5).integers(0, 15, len(df))
+    story = generate_story(df)
+    assert not [a for a in story.recommended_actions if a.startswith("Test whether")]
+
+
 def test_what_drives_exits_comes_before_the_average():
     story = generate_story(_staff(1, by_score=.3))
     assert re.match(r"Of the least satisfied employees \d+% left, against \d+% of the rest",

@@ -116,8 +116,13 @@ def test_a_pie_of_what_does_not_add_up_is_a_bar_chart(orders):
 def test_a_line_over_time_says_where_it_went(orders):
     growing = orders.assign(units=(orders.ordered.dt.year - 2021) * 10)
     r = _ask(growing, "plot_line", x="ordered", y="units", agg="mean")
-    assert r.text_output.startswith("The average units per month went from **10 in January 2022** "
-                                    "to **30 in December 2024**")
+    assert r.text_output == ("The average units per month **rose 200%**: 10 on average over the "
+                             "first 9 months, 30 over the last 9. Its highest is 30 in January 2024.")
+    # Prices drawn at random differ between the first month and the last too:
+    # that is not where they "went".
+    r = _ask(orders, "plot_line", x="ordered", y="unit_price", agg="mean")
+    assert r.text_output.startswith("The average unit_price per month shows no clear trend: it "
+                                    "ranged from **"), r.text_output
     # A line through 3,000 different prices would be a scribble.
     assert _ask(orders, "plot_line", x="unit_price", y="units").figure.data[0].mode == "markers"
 

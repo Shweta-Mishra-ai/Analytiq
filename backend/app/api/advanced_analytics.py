@@ -352,11 +352,11 @@ def benchmarks(ds_id: str, max_metrics: int = Query(5, ge=1, le=20),
 
 @router.get("/{ds_id}/industry-benchmarks")
 def industry_benchmarks(ds_id: str, owner: str = Depends(current_owner)):
-    """Looks up published industry reference ranges for recognised metric
-    names in the detected domain. Only returns columns with a known
-    reference range — never invents one."""
+    """Looks up industry reference ranges for recognised metric names in the
+    detected domain, each with its source and whether it was checked against
+    it. Only returns columns with a known range — never invents one."""
     df = _df_or_404(owner, ds_id)
-    from app.engines.industry_benchmarks import lookup_benchmark, format_benchmark_context
+    from app.engines.industry_benchmarks import lookup_benchmark
     from app.engines.story_engine import detect_domain
 
     domain, _confidence = detect_domain(df)
@@ -364,8 +364,7 @@ def industry_benchmarks(ds_id: str, owner: str = Depends(current_owner)):
     for col in df.columns:
         bm = lookup_benchmark(domain, col, series=df[col])
         if bm is not None:
-            out.append({"column": col, "benchmark": to_jsonable(bm),
-                        "context": format_benchmark_context(bm)})
+            out.append({"column": col, "benchmark": to_jsonable(bm)})
     return {"domain": domain, "benchmarks": out}
 
 

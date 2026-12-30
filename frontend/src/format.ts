@@ -17,6 +17,11 @@ export function change(v: number | null | undefined, digits = 1): string {
   return v == null ? '—' : `${v > 0 ? '+' : ''}${v.toFixed(digits)}%`
 }
 
+/** The kind of business a file was read as, the way people write it. */
+export const domainName = (d: string) =>
+  ({ hr: 'HR', ecommerce: 'E-commerce', saas: 'SaaS' } as Record<string, string>)[d] ??
+  d.charAt(0).toUpperCase() + d.slice(1)
+
 // Whole amounts without decimals, others with both: ₹199, ₹2.50.
 const price = (hundredths: number, locale: string) =>
   (hundredths / 100)

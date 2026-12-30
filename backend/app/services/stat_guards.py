@@ -253,6 +253,35 @@ def fit_trend(dates, values) -> Optional[Trend]:
                  bool(p < TREND_P and far and (last > first) == (slope > 0)))
 
 
+@dataclass
+class Move:
+    """How far a line of evenly spaced points went from end to end."""
+    first: float             # the average of the first `ends` points
+    last: float
+    ends: int
+    pct: Optional[float]     # None where a percentage would mean nothing
+
+
+def series_move(values) -> Optional[Move]:
+    """Where the points of a line went, or None when they show no direction
+    beyond chance. The first point and the last of a line that only wobbles
+    always differ: "went from 15,814 in Jan 2023 to 13,979 in Nov 2024 (-12%)"
+    was the title over sales without any trend."""
+    from scipy import stats as scipy_stats
+    y = np.asarray(values, dtype=float)
+    if len(y) < 4 or not np.isfinite(y).all() or np.ptp(y) == 0:
+        return None
+    fit = scipy_stats.linregress(np.arange(len(y)), y)
+    ends = max(1, len(y) // 4)
+    first, last = float(y[:ends].mean()), float(y[-ends:].mean())
+    pct = gap_pct(last, first)
+    far = pct >= MIN_MOVE_PCT if pct is not None \
+        else abs(last - first) >= MIN_MOVE_SD * float(y.std())
+    if not (fit.pvalue < TREND_P and far and (last > first) == (fit.slope > 0)):
+        return None
+    return Move(first, last, ends, pct)
+
+
 def value_gap(here: np.ndarray, rest: np.ndarray) -> Optional[Tuple[float, Optional[dict]]]:
     """A measure on some records against the others: (p, gap), by the
     Mann-Whitney test. None with fewer than five values on either side.

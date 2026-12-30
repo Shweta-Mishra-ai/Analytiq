@@ -11,6 +11,7 @@ from typing import Optional, Any
 from app.engines import chart_engine
 from app.services.dtypes import is_categorical_like
 from app.services.filters import FilterError, matches
+from app.services.stat_guards import series_move
 
 logger = logging.getLogger(__name__)
 
@@ -120,8 +121,19 @@ def _finding(df, res, grp, val, agg) -> str:
             return "{} {} {}".format(fmt(row[val]), "on" if period == "day" else "in",
                                      _group(row[grp], period))
         first, last, top = res.iloc[0], res.iloc[-1], res.loc[res[val].idxmax()]
-        text = (f"The {what} {val} per {period} went from **{at(first)}** to **{at(last)}**, "
-                f"with its highest, {at(top)}.")
+        named = f"The {what} {val} per {period}"
+        move = series_move(res[val])
+        if move and move.ends > 1:
+            by = "" if move.pct is None else f" {move.pct:.0f}%"
+            text = (f"{named} **{'rose' if move.last > move.first else 'fell'}{by}**: "
+                    f"{fmt(move.first)} on average over the first {move.ends} {period}s, "
+                    f"{fmt(move.last)} over the last {move.ends}. Its highest is {at(top)}.")
+        elif move or len(res) < 4:
+            text = (f"{named} went from **{at(first)}** to **{at(last)}**, "
+                    f"with its highest, {at(top)}.")
+        else:
+            low = res.loc[res[val].idxmin()]
+            text = f"{named} shows no clear trend: it ranged from **{at(low)}** to **{at(top)}**."
         left_out = res.attrs.get("left_out")
         return text + (f" ({left_out[0].upper()}{left_out[1:]}.)" if left_out else "")
     top, low = res.iloc[0], res.iloc[-1]

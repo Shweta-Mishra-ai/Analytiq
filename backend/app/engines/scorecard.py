@@ -112,9 +112,19 @@ def fmt_change(m: Metric) -> str:
     ch = m.change
     if ch is None:
         return "—"
-    if m.kind == "pct":
-        return "{:+.1f} pp".format(ch)
-    return "{:+.1f}%".format(ch)
+    unit = " pp" if m.kind == "pct" else "%"
+    return ("0.0" if moved(ch) == "held steady" else "{:+.1f}".format(ch)) + unit
+
+
+def moved(change: float) -> str:
+    """In words, at the one decimal it is printed with: "fell from 10.1% to
+    10.1%" and "-0.0 pp" were what the figure's fifth decimal said."""
+    return "held steady" if abs(change) < 0.05 else "rose" if change > 0 else "fell"
+
+
+def _by_how_much(change: float) -> str:
+    said = moved(change)
+    return said if said == "held steady" else "{} {:.1f}%".format(said, abs(change))
 
 
 # ── periods ──────────────────────────────────────────────────────────────
@@ -328,15 +338,15 @@ def _messages(sc, data, rev, profit, disc, customer, periods):
         detail = "{} against {} in the {}.".format(fmt(r.value), fmt(r.prior), sc.prior_period)
         pm = by.get("Profit margin")
         if pm and pm.change is not None:
-            detail += " Profit margin {} from {:.1f}% to {:.1f}%.".format(
-                "rose" if pm.change > 0 else "fell" if pm.change < 0 else "held",
-                pm.prior * 100, pm.value * 100)
+            detail += (" Profit margin held at {:.1f}%.".format(pm.value * 100)
+                       if moved(pm.change) == "held steady" else
+                       " Profit margin {} from {:.1f}% to {:.1f}%.".format(
+                           moved(pm.change), pm.prior * 100, pm.value * 100))
         o, aov = by.get("Orders"), by.get("Average order value")
         if o and aov and o.change is not None and aov.change is not None:
             # Volume or value: the first question about any revenue change.
-            detail += " Orders {} {:.1f}% and average order value {} {:.1f}%.".format(
-                "rose" if o.change >= 0 else "fell", abs(o.change),
-                "rose" if aov.change >= 0 else "fell", abs(aov.change))
+            detail += " Orders {} and average order value {}.".format(
+                _by_how_much(o.change), _by_how_much(aov.change))
         e = _growth_drivers(data, rev, periods)
         drivers = " ".join(e.sentences[1:]) if e else ""
         if drivers:

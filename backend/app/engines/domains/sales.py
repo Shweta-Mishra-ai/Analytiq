@@ -11,9 +11,10 @@ import pandas as pd
 from app.engines.domains.base import build_insight
 from app.engines.domains.pipeline import deal_dates, detect_columns, run_pipeline
 from app.engines.domains.sales_performance import find_rep_col, run_sales_performance
+from app.engines.domains.separates import describe, factors, where_to_look
 from app.engines.industry_benchmarks import lookup_benchmark
-from app.services.columns import (RATES, customer_column, order_column, pick, profit_column,
-                                  revenue_column, words)
+from app.services.columns import (RATES, cost_column, customer_column, named,
+                                  order_column, pick, profit_column, revenue_column, words)
 from app.services.stat_guards import gap_pct as pct_gap
 
 logger = logging.getLogger(__name__)
@@ -96,6 +97,12 @@ def _fmt_money(x: float) -> str:
     return fmt(float(x))
 
 
+def _shares(totals: pd.Series, most: int = 5) -> str:
+    """'South' 41%, 'North' 20%, … — the largest first."""
+    top = (totals.sort_values(ascending=False) / totals.sum() * 100).iloc[:most]
+    return ", ".join("'{}' {:.0f}%".format(k, v) for k, v in top.items())
+
+
 _REGION = {"region", "territory", "zone", "area", "state", "country", "sales", "customer", "ship",
            "shipping", "billing", "store", "name", "province", "district", "order", "code"}
 
@@ -116,6 +123,7 @@ def _sizes(df: pd.DataFrame, rev_col: str):
 def _insights_sales(df: pd.DataFrame, stats: Dict, corrs: List) -> Dict:
     findings, risks, opps, actions = [], [], [], []
     insights = []
+    compared = set()                 # (grouping, measure) a card below tells of
     revenue_concentrated = False
 
     rev_col    = revenue_column(df)
@@ -130,8 +138,11 @@ def _insights_sales(df: pd.DataFrame, stats: Dict, corrs: List) -> Dict:
                        "product", "brand", "segment", kind="group",
                        but=("forecast", "stage", "status", "customer"))
     rep_col    = find_rep_col(df)
-    # Each line with an order number is part of a transaction.
-    line = "transaction" if order_column(df) else "record"
+    # Rows are what is counted below. An order of five lines is one
+    # transaction: "771 of 3,000 transactions" was said of 1,400 orders.
+    order = order_column(df)
+    line = ("record" if not order else
+            "transaction" if df[order].dropna().is_unique else "order line")
 
     # An opportunity export's amounts include open and lost deals, so they
     # are not revenue; the pipeline engine reports won value instead.
@@ -247,7 +258,6 @@ def _insights_sales(df: pd.DataFrame, stats: Dict, corrs: List) -> Dict:
         if len(reg_perf) >= 2:
             top_r    = reg_perf.index[0]
             bottom_r = reg_perf.index[-1]
-            top_share = reg_perf.loc[top_r, "sum"] / reg_perf["sum"].sum() * 100
             top_med   = reg_perf.loc[top_r, "median"]
             bot_med   = reg_perf.loc[bottom_r, "median"]
             gap_pct   = pct_gap(top_med, bot_med)
@@ -274,38 +284,56 @@ def _insights_sales(df: pd.DataFrame, stats: Dict, corrs: List) -> Dict:
             bot_n = int(reg_perf.loc[bottom_r, "count"])
             opp_value = max(0.0, (overall_med - bot_med)) * bot_n
 
-            if significant and gap_pct is not None and gap_pct >= 10:
+            # A gap that turns round within each product line comes from what
+            # each region sells: the general engine says so.
+            from app.engines.domains.general import _reverses_within
+            if significant and bot_med > 0 and gap_pct is not None and gap_pct >= 10 and \
+                    not _reverses_within(df, {"cat": region_col, "num": rev_col,
+                                              "hi_key": str(top_r), "lo_key": str(bottom_r)}):
+                compared.add((region_col, rev_col))
+                # "'East' trails 'South' by 117%": nothing trails by more than
+                # all of it. That is how far South is above East.
+                more = ("{:.1f} times as much".format(top_med / bot_med) if gap_pct >= 100 else
+                        "{:.0f}% more".format(gap_pct))
                 insights.append(build_insight(
-                    title="Regional Gap: '{}' median {} vs '{}' {} ({:.0f}% spread)".format(
-                        top_r, _fmt_money(top_med), bottom_r, _fmt_money(bot_med), gap_pct),
-                    problem="'{}' trails the top region '{}' by {:.0f}% on median revenue "
-                            "per record.".format(bottom_r, top_r, gap_pct),
+                    title="'{}' sells {} per record as '{}': a median of {} against {}".format(
+                        top_r, more, bottom_r, _fmt_money(top_med), _fmt_money(bot_med))
+                          if gap_pct >= 100 else
+                          "'{}' sells {} per record than '{}': a median of {} against {}".format(
+                        top_r, more, bottom_r, _fmt_money(top_med), _fmt_money(bot_med)),
+                    problem="The typical record in '{}' is {:.0f}% smaller than in '{}'.".format(
+                        bottom_r, (1 - bot_med / top_med) * 100, top_r),
                     cause="A gap this size is statistically unlikely to be chance ({}). "
                           "Likely drivers to confirm: market maturity, team capability, "
                           "competition, or resource allocation — not yet proven.".format(sig_txt),
-                    evidence="'{}' median={} vs '{}' median={}. {}. Top region holds "
-                             "{:.0f}% of total revenue.".format(
-                                 top_r, _fmt_money(top_med), bottom_r, _fmt_money(bot_med),
-                                 sig_txt, top_share),
-                    action="1. Profile what separates '{}' from '{}' (mix, deal size, cycle)  "
-                           "2. Check the gap persists after controlling for account size  "
-                           "3. Pilot the stronger region's playbook in '{}'".format(
+                    evidence="Share of revenue by '{}': {}.".format(region_col, _shares(reg_perf["sum"])),
+                    action="1. Find out what '{}' sells that '{}' does not: products, order "
+                           "sizes, customers  2. Check whether the gap holds within each "
+                           "product  3. Try in '{}' what turns out to work elsewhere".format(
                                top_r, bottom_r, bottom_r),
-                    impact="Lifting '{}' ({:,} records) to the overall median is worth about "
-                           "{:,.0f} in revenue — the measured upper bound of this gap.".format(
-                               bottom_r, bot_n, opp_value) if opp_value > 0 else "",
-                    severity="warning" if gap_pct < 50 else "critical",
+                    impact="If its typical record were as large as the typical record overall, "
+                           "the {:,} records of '{}' would bring in about {} more.".format(
+                               bot_n, bottom_r, _fmt_money(opp_value)) if opp_value > 0 else "",
+                    severity="warning",
                     category="regional"
                 ))
                 if opp_value > 0:
-                    opps.append("Lift '{}' to the overall median revenue: ~{:,.0f} upside "
-                                "({:,} records).".format(bottom_r, opp_value, bot_n))
-            # One of two regions always holds half or more.
-            findings.append(
-                "Top region '{}' contributes {:.0f}% of total revenue — concentration "
-                "risk worth monitoring.".format(top_r, top_share)
-                if top_share > max(50, 150 / len(reg_perf)) else
-                "Revenue reasonably distributed across {} regions.".format(len(reg_perf)))
+                    opps.append("Records in '{}' as large as the typical one overall would bring "
+                                "in about {} more ({:,} records).".format(
+                                    bottom_r, _fmt_money(opp_value), bot_n))
+            # By what each sold, not by which has the largest typical record:
+            # one region with 80% of revenue in small orders went unseen, over
+            # "revenue reasonably distributed".
+            by_total = reg_perf["sum"].sort_values(ascending=False)
+            if by_total.sum() > 0:
+                top_share = float(by_total.iloc[0] / by_total.sum() * 100)
+                # One of two regions always holds half or more.
+                if top_share > max(50, 150 / len(by_total)):
+                    findings.append("'{}' brings in {:.0f}% of revenue, the most of {} regions: "
+                                    "how it does decides the total.".format(
+                                        by_total.index[0], top_share, len(by_total)))
+                else:
+                    findings.append("Revenue by '{}': {}.".format(region_col, _shares(by_total)))
 
     # ── Product/Category Performance ──────────────────────
     if product_col and rev_col and rev_col in df.columns:
@@ -347,25 +375,44 @@ def _insights_sales(df: pd.DataFrame, stats: Dict, corrs: List) -> Dict:
 
         if neg_n > 0:
             in_money = profit_column(df) == profit_col
+            lost = -float(gains[gains < 0].sum())
+            earned = float(gains[gains > 0].sum())
+            # Four rows in ten can lose a tenth of a percent between them.
+            serious = lost >= 0.1 * earned if in_money else neg_pct > 10
+            cost_col = cost_column(df)
+            shared = factors(df, pd.to_numeric(df[profit_col], errors="coerce") < 0,
+                             {profit_col, cost_col, rev_col}
+                             | {c for c in df.columns if named(c, "margin", "profit")})
             insights.append(build_insight(
                 title="{:,} loss-making {}s ({:.0f}%)".format(neg_n, line, neg_pct),
                 problem="{:,} of {:,} {}s ({:.0f}%) have a negative '{}'.".format(
                     neg_n, len(gains), line, neg_pct, profit_col),
-                cause="Not identifiable from this data. Common causes are below-cost "
-                      "pricing, discounts, returns or how costs are allocated.",
-                evidence=("Together they lose {}; the others earn {}.".format(
-                              _fmt_money(-gains[gains < 0].sum()),
-                              _fmt_money(gains[gains > 0].sum())) if in_money else
-                          "The lowest is {}, the median {}.".format(
-                              _fmt_money(gains.min()), _fmt_money(gains.median()))),
-                action="1. List the loss-making {}s and look for what they share  "
-                       "2. Check pricing, discounts and returns for those lines".format(line),
-                impact="",
-                severity="critical" if neg_pct>10 else "warning",
+                # "Not identifiable from this data", with a next step to look
+                # for what the lines share: in a file where each had a 30%
+                # discount.
+                cause=("They differ from the others in the columns below by more than chance. "
+                       "That is an association: it shows where to look, not what causes the "
+                       "loss." if shared else
+                       "No column of this file separates them from the others by more than "
+                       "chance: what causes the loss is not in the data."),
+                evidence=" ".join([
+                    "Together they lose {}; the others earn {}.".format(
+                        _fmt_money(lost), _fmt_money(earned)) if in_money else
+                    "The lowest is {}, the median {}.".format(
+                        _fmt_money(gains.min()), _fmt_money(gains.median()))]
+                    + [describe(d) for d in shared[:3]]),
+                action=("1. {}  2. Check their prices, discounts, returns and costs".format(
+                            where_to_look(shared[0])) if shared else
+                        "Check prices, returns and costs on a sample of these {}s.".format(line)),
+                impact=("They cost {:.0f}% of what the others earn.".format(lost / earned * 100)
+                        if in_money and earned > 0 else ""),
+                severity="critical" if serious else "warning",
                 category="profitability"
             ))
-            risks.append("{:,} loss-making {}s ({:.0f}%) — eroding overall profitability".format(
-                neg_n, line, neg_pct))
+            risks.append(("{:,} loss-making {}s ({:.0f}%) lose {} between them.".format(
+                              neg_n, line, neg_pct, _fmt_money(lost)) if in_money else
+                          "{:,} of {:,} {}s ({:.0f}%) have a negative '{}'.".format(
+                              neg_n, len(gains), line, neg_pct, profit_col)))
 
     # ── Rep / Salesperson Performance (was detected but never analysed) ──
     if rep_col and rev_col and rev_col in df.columns:
@@ -385,6 +432,8 @@ def _insights_sales(df: pd.DataFrame, stats: Dict, corrs: List) -> Dict:
                 rep_p = float(kruskal(*groups).pvalue)
             except ValueError:
                 rep_p = None
+        if rep_p is not None:
+            compared.add((rep_col, rev_col))
         if (len(rep_perf) >= 4 and rep_p is not None and rep_p < HEADLINE_P
                 and rep_perf["median"].min() > 0):
             n_reps    = len(rep_perf)
@@ -421,9 +470,10 @@ def _insights_sales(df: pd.DataFrame, stats: Dict, corrs: List) -> Dict:
                 action="1. Shadow top-quartile reps — capture what they do differently  "
                        "2. Targeted coaching for the bottom quartile  "
                        "3. Check territory/account balance before attributing to skill",
-                impact="Lifting the bottom quartile ({:,} records) to the team median is "
-                       "worth about {:,.0f} in revenue — a coachable, measured upside.".format(
-                           bot_recs, coach_val),
+                impact="If their typical record were as large as the team's, the {:,} records of "
+                       "{} would bring in about {} more.".format(
+                           bot_recs, bot_lbl if few else "the bottom quartile", _fmt_money(coach_val))
+                       if coach_val > 0 else "",
                 severity="warning" if spread >= 2 else "info",
                 category="rep_performance"
             ))
@@ -431,8 +481,9 @@ def _insights_sales(df: pd.DataFrame, stats: Dict, corrs: List) -> Dict:
                 risks.append("Revenue concentrated in a few reps: top 20% drive {:.0f}% of "
                              "sales — key-person risk if any leave.".format(top20_share))
             if coach_val > 0:
-                opps.append("Coach bottom-quartile reps to the team median: ~{:,.0f} upside "
-                            "({:,} records).".format(coach_val, bot_recs))
+                opps.append("Records of the weakest reps as large as the team's typical one would "
+                            "bring in about {} more ({:,} records).".format(
+                                _fmt_money(coach_val), bot_recs))
 
     # ── Sales Cycle Length (derived from date columns) ──────
     _sales_cycle_insights(df, insights, findings, risks, opps)
@@ -457,15 +508,21 @@ def _insights_sales(df: pd.DataFrame, stats: Dict, corrs: List) -> Dict:
     if revenue_concentrated:
         actions.append("Revenue concentration audit — reduce dependency on the largest "
                        "customers or products")
-    if profit_col and product_col:
-        actions.append("Quarterly pricing review — check '{}' per '{}'".format(
-            profit_col, product_col))
+    # "Quarterly pricing review — check 'Profit' per 'Category'": both are in
+    # the file. A group that loses money is named; without one it is no action.
+    if product_col and profit_col and profit_column(df) == profit_col:
+        by_group = (pd.to_numeric(df[profit_col], errors="coerce").groupby(df[product_col])
+                    .agg(["sum", "count"]))
+        losing = by_group[(by_group["count"] >= 10) & (by_group["sum"] < 0)]["sum"].sort_values()
+        if len(losing):
+            actions.append("Review the prices and discounts of '{}' first: it loses {} in all.".format(
+                losing.index[0], _fmt_money(-losing.iloc[0])))
     if not actions and (region_col or product_col):
         actions.append("Track revenue per '{}' monthly and look into any group that moves "
                        "out of its usual range".format(region_col or product_col))
 
     return {"findings":findings, "risks":risks, "opportunities":opps,
-            "actions":actions, "insights":insights}
+            "actions":actions, "insights":insights, "compared": compared}
 
 
 # ══════════════════════════════════════════════════════════

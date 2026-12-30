@@ -9,6 +9,7 @@ import {
 import { apiBlob, apiGet, downloadBlob } from '../api/client'
 import { useApp } from '../store/app'
 import { Badge, Btn, ErrorBox, NeedData, PageHeader, Panel } from '../components/Ui'
+import { domainName } from '../format'
 
 interface HealthInsight {
   tag: string
@@ -244,10 +245,9 @@ export default function ReportsPage() {
                       Grade {health.health.grade} — {health.health.label}
                     </div>
                     <div className="text-xs text-mute">
-                      {health.health.missing_pct}% missing ·{' '}
-                      {health.health.dup_pct}% duplicates ·{' '}
-                      {health.health.outlier_pct}% outlier cols · domain{' '}
-                      {health.domain}
+                      {health.health.missing_pct}% missing · {health.health.dup_pct}% duplicates ·
+                      outliers in {health.health.outlier_pct}% of number columns
+                      {health.domain !== 'general' && <> · read as {domainName(health.domain)} data</>}
                     </div>
                   </div>
                 </div>

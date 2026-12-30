@@ -159,21 +159,22 @@ def test_an_empty_column_does_not_remove_the_multicollinearity_table():
 # ── Families of tests are corrected; untested is not significant ─────────
 
 def test_segment_headline_is_rare_on_random_data():
-    from app.engines.domains.general import _best_segment_difference
+    from app.engines.domains.general import _segment_differences
     found = 0
     for seed in range(25):
         df = _noise(seed=seed)
         nums = ["revenue", "cost", "tenure", "visits"]
-        found += any(r is not None for r in _best_segment_difference(df, nums))
+        differ, mixed = _segment_differences(df, nums)
+        found += bool(differ) or mixed is not None
     assert found <= 1, found
 
 
 def test_a_real_segment_gap_is_still_found_and_reports_its_adjustment():
-    from app.engines.domains.general import _best_segment_difference
+    from app.engines.domains.general import _segment_differences
     df = _noise(seed=3)
     df.loc[df.region == "N", "revenue"] *= 1.6
-    seg, _ = _best_segment_difference(df, ["revenue", "cost", "tenure", "visits"])
-    assert seg and seg["cat"] == "region" and seg["num"] == "revenue"
+    (seg,), _ = _segment_differences(df, ["revenue", "cost", "tenure", "visits"])
+    assert seg["cat"] == "region" and seg["num"] == "revenue"
     assert seg["m"] > 1
 
 
@@ -203,7 +204,7 @@ def test_an_untested_gap_is_not_called_significant(monkeypatch, domain):
         str(i) for i in out["insights"])
     assert "statistically significant" not in text
     assert "unlikely to be chance" not in text
-    assert ("Regional Gap" if domain == "sales" else "Category Gap") not in text
+    assert (" sells " if domain == "sales" else "Category Gap") not in text
 
 
 def test_survival_pairs_are_adjusted_together():

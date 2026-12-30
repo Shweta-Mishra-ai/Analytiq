@@ -79,5 +79,5 @@ def test_bi_does_not_call_a_product_price_gap_outperformance():
 def test_the_insight_card_for_product_groups_reads_as_price_mix():
     from app.engines.story_engine import generate_story
     titles = [getattr(i, "title", "") for i in generate_story(_sales()).top_insights]
-    assert not any("Segments Differ Significantly" in t and "category" in t for t in titles)
+    assert not any("by 'category': the median" in t for t in titles)
     assert any("(price mix)" in t for t in titles), titles

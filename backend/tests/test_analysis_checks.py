@@ -61,7 +61,7 @@ def test_a_reversing_gap_is_called_a_mix_effect_not_a_segment_gap():
     titles = [i.title for i in r.top_insights]
     assert any("reverses within 'Plan'" in t for t in titles)
     # A is never named as the stronger group on its own.
-    assert not any("'Group' Segments Differ" in t for t in titles)
+    assert not any("by 'Group': the median" in t for t in titles)
 
 
 def test_hindi_reports_carry_the_new_checks_translated(client):

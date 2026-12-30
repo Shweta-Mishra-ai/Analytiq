@@ -3,7 +3,7 @@ import { Gauge, Sparkles, Target } from 'lucide-react'
 import { apiGet, apiPost } from '../api/client'
 import { useApp } from '../store/app'
 import { Btn, ErrorBox, NeedData, PageHeader, Panel, Spinner } from '../components/Ui'
-import { change, num } from '../format'
+import { change, domainName, num } from '../format'
 
 interface BenchmarkContext {
   metric: string
@@ -19,8 +19,15 @@ interface BenchmarkContext {
 
 interface IndustryEntry {
   column: string
-  benchmark: { low: number; high: number; unit: string; note: string }
-  context: string
+  benchmark: {
+    low: number
+    high: number
+    unit: string
+    note: string
+    source: string
+    /** Checked against the source it names. */
+    published: boolean
+  }
 }
 
 interface DriverResult {
@@ -318,14 +325,15 @@ export default function DeepAnalysisPage() {
         {/* ── Industry benchmarks ───────────────────────────── */}
         {industry.length > 0 && (
           <Panel
-            title={`Industry reference ranges${domain ? ` — ${domain}` : ''}`}
+            title={`Industry reference ranges${domain ? ` — ${domainName(domain)}` : ''}`}
           >
             <table className="w-full text-left text-xs">
               <thead>
                 <tr className="text-mute">
                   <th className="px-2 py-2">Metric</th>
                   <th className="px-2 py-2">Typical range</th>
-                  <th className="px-2 py-2">Context</th>
+                  <th className="px-2 py-2">What it is</th>
+                  <th className="px-2 py-2">Source</th>
                 </tr>
               </thead>
               <tbody>
@@ -336,7 +344,14 @@ export default function DeepAnalysisPage() {
                       {e.benchmark.low}–{e.benchmark.high}
                       {e.benchmark.unit}
                     </td>
-                    <td className="px-2 py-2 text-mute">{e.context}</td>
+                    <td className="px-2 py-2 text-mute">{e.benchmark.note}</td>
+                    <td className="px-2 py-2 text-mute">
+                      {e.benchmark.published ? (
+                        e.benchmark.source
+                      ) : (
+                        <span className="text-amber">Rule of thumb, not checked against a publication</span>
+                      )}
+                    </td>
                   </tr>
                 ))}
               </tbody>

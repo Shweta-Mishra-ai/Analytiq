@@ -214,7 +214,7 @@ def test_a_trivial_segment_gap_is_not_called_underperformance():
     stats = {c: col_stats(df[c]) for c in df.columns
              if pd.api.types.is_numeric_dtype(df[c])}
     out = _insights_general(df, stats, [])
-    assert not any("statistically significant" in r for r in out["risks"]), out["risks"]
+    assert not any("more than chance" in r for r in out["risks"]), out["risks"]
 
 
 def test_a_substantial_segment_gap_is_still_reported():
@@ -230,10 +230,11 @@ def test_a_substantial_segment_gap_is_still_reported():
     stats = {c: col_stats(df[c]) for c in df.columns
              if pd.api.types.is_numeric_dtype(df[c])}
     out = _insights_general(df, stats, [])
-    assert any("statistically significant" in r for r in out["risks"]), \
-        "a two-fold gap was suppressed"
-    # 'reading' says nothing about which end is good, so neither is "weak".
-    assert not any("trails" in r for r in out["risks"]), out["risks"]
+    assert any(f.startswith("'reading' differs by 'branch' more than chance")
+               for f in out["findings"]), "a two-fold gap was suppressed"
+    # 'reading' says nothing about which end is good: a difference, not a risk.
+    assert not any("reading" in r for r in out["risks"]), out["risks"]
+    assert next(i for i in out["insights"] if "'reading'" in i.title).severity == "info"
 
 
 def test_a_lower_is_better_metric_names_the_high_segment_as_trailing():

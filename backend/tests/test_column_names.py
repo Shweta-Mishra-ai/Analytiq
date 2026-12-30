@@ -20,6 +20,7 @@ import pytest
 from app.engines.benchmarking import metric_direction
 from app.engines.data_loader import load_file
 from app.engines.industry_benchmarks import lookup_benchmark
+from app.engines.insight_guard import guard_insights
 from app.engines.scorecard import build_scorecard
 from app.engines.story_engine import generate_story
 from app.services import columns
@@ -57,7 +58,7 @@ TRUE_HERE = {"superstore": "loss-making transactions", "sales_records": "loss-ma
              "hr_v14": "Attrition at 34"}
 # How each engine words something it holds to be more than chance.
 CLAIMS = re.compile(
-    r"\b(rising|falling)\b|segments differ|Strong (positive|negative)|separates who leaves"
+    r"\b(rising|falling)\b|differs by '|: the median |Strong (positive|negative)|separates who leaves"
     r"|% left, against|goes most with leaving|concentration risk|dependency|Costs exceed|"
     r"[Mm]argin ranges|trails on|above Benford|deviate from Benford|broke from its", re.I)
 
@@ -74,6 +75,8 @@ def test_nothing_is_found_in_a_file_of_chance(name):
         said += [i.title, i.problem, i.evidence]
         if i.severity in ("critical", "high"):
             assert TRUE_HERE.get(name, "\0") in i.title, "{}: {}".format(i.severity, i.title)
+    # The report prints a note for each finding of its own that it holds back.
+    assert not guard_insights(story.top_insights).drop_reasons
     said += [m.title for m in build_scorecard(df).messages
              if "within its usual swings" not in m.title]
     # Every month in this one rises on purpose (see the periods test below).

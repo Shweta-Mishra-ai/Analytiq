@@ -3,6 +3,7 @@ import { apiGet } from '../api/client'
 import { useApp } from '../store/app'
 import Outlook from '../components/Outlook'
 import { ErrorBox, NeedData, PageHeader, Panel, Spinner } from '../components/Ui'
+import { domainName } from '../format'
 
 interface Insight {
   title: string
@@ -24,7 +25,9 @@ interface Attrition {
   cost_low?: number | null
   cost_high?: number | null
   interpretation: string
-  n_flight_risk: number
+  n_low_satisfaction: number
+  low_satisfaction_pct: number
+  satisfaction_col: string | null
 }
 
 interface Story {
@@ -125,7 +128,7 @@ export default function InsightsPage() {
           <Panel>
             <div className="flex items-center gap-3">
               <span className="rounded-full bg-accent/15 px-3 py-1 text-xs font-bold text-accent uppercase">
-                {story.domain}
+                {domainName(story.domain)}
               </span>
               <span className="text-xs text-mute">
                 confidence: {story.analysis_confidence}
@@ -156,12 +159,19 @@ export default function InsightsPage() {
                     {story.attrition.n_left.toLocaleString()}
                   </div>
                 </div>
-                <div>
-                  <div className="text-xs text-mute uppercase">Flight risk</div>
-                  <div className="text-2xl font-bold text-amber">
-                    {story.attrition.n_flight_risk.toLocaleString()}
+                {/* Only with a satisfaction column: without one it said that
+                    0 people were at risk. */}
+                {story.attrition.satisfaction_col && (
+                  <div>
+                    <div className="text-xs text-mute uppercase">Low satisfaction</div>
+                    <div className="text-2xl font-bold text-amber">
+                      {story.attrition.n_low_satisfaction.toLocaleString()}
+                    </div>
+                    <div className="text-xs text-mute">
+                      {story.attrition.low_satisfaction_pct.toFixed(0)}% of those still employed
+                    </div>
                   </div>
-                </div>
+                )}
                 <div>
                   <div className="text-xs text-mute uppercase">Est. replacement cost</div>
                   <div className="text-2xl font-bold text-ink">
@@ -201,7 +211,7 @@ export default function InsightsPage() {
                       </li>
                     ))
                   ) : (
-                    <li>—</li>
+                    <li>None found in this data.</li>
                   )}
                 </ul>
               </Panel>

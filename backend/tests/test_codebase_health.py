@@ -186,3 +186,22 @@ def test_heavy_engines_return_populated_report(engine_import, fn_name, hr_df):
     populated = [k for k, v in vars(report).items()
                  if not k.startswith("_") and v not in (None, [], {}, "")]
     assert populated, f"{fn_name} returned an entirely empty report"
+
+
+def test_no_text_of_a_pdf_is_taller_than_its_line():
+    """The main figures of every report were 17 points high on a line of 12,
+    ReportLab's default, and the grid line under them ran through the digits."""
+    tight = []
+    for path in _iter_app_py_files():
+        with open(path, encoding="utf-8") as fh:
+            src = fh.read()
+        if "ParagraphStyle(" not in src:
+            continue
+        for n in ast.walk(ast.parse(src)):
+            if not (isinstance(n, ast.Call) and ast.unparse(n.func).endswith("ParagraphStyle")):
+                continue
+            kw = {k.arg: getattr(k.value, "value", None) for k in n.keywords}
+            size, line = kw.get("fontSize"), kw.get("leading", 12)
+            if size and line and "parent" not in kw and line < size * 1.15:
+                tight.append("{}:{}: {} on {}".format(_rel(path), n.lineno, size, line))
+    assert not tight, tight
