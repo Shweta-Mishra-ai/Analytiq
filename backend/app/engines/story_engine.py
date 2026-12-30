@@ -28,9 +28,10 @@ from app.engines.domains.base import (
 from app.engines.domains.hr        import _insights_hr, _run_attrition
 from app.engines.domains.ecommerce import _insights_ecommerce
 from app.engines.domains.sales     import _insights_sales
-from app.engines.domains.finance   import _insights_finance
+from app.engines.domains.finance   import _detect_finance_cols, _insights_finance
 from app.engines.domains.marketing import _insights_marketing
 from app.engines.domains.general   import _insights_general
+from app.engines.domains.plans     import one_thing, plan_insights, readable
 from app.services.columns import (PERSONAL, PLANS, cost_column, money_column, named, order_column,
                                   words)
 
@@ -231,6 +232,8 @@ def _is_tautological_pair(a: str, b: str) -> bool:
         if has(plan, PLANS) and has(other, results) and not (
                 has(plan, ("budget",)) and has(other, _REVENUE_WORDS)):
             return True                      # a film's budget and its takings
+    if one_thing(a, b):
+        return True
     # Both are counts of the same thing
     return (has(a, ("count",)) and has(b, ("count",))
             or has(a, ("total",)) and has(b, ("total",)))
@@ -412,6 +415,8 @@ def _build_narrative_summary(
 
 def generate_story(df: pd.DataFrame) -> StoryReport:
     domain, confidence = detect_domain(df)
+    # More than planned is spending in a finance file unless a name says otherwise.
+    df, plan, left_out = readable(df, otherwise=-1 if domain == "finance" else 0)
 
     num_cols  = df.select_dtypes(include="number").columns.tolist()
     all_stats = {col: col_stats(df[col]) for col in num_cols}
@@ -419,6 +424,10 @@ def generate_story(df: pd.DataFrame) -> StoryReport:
 
     corrs     = correlations(df)
     attrition = _run_attrition(df) if domain == "hr" else None
+
+    # What was planned beside what came of it, whatever the file is about.
+    planned = plan_insights(plan, *(("finance_budget", _detect_finance_cols(df)["cat"])
+                                    if domain == "finance" else ()))
 
     if domain == "hr":
         raw = _insights_hr(df, all_stats, corrs, attrition)
@@ -431,7 +440,11 @@ def generate_story(df: pd.DataFrame) -> StoryReport:
     elif domain == "marketing":
         raw = _insights_marketing(df, all_stats, corrs)
     else:
-        raw = _insights_general(df, all_stats, corrs)
+        raw = _insights_general(df, all_stats, corrs, planned.get("compared", ()))
+    for key in ("insights", "findings", "risks", "actions"):
+        raw[key] = planned.get(key, []) + list(raw.get(key, []))
+    raw["compared"] = set(raw.get("compared", ())) | planned.get("compared", set())
+    raw["findings"] += left_out
 
     # Customers leaving, in any file that is not a workforce one: a churn
     # column used to be read only by the HR engine, in words about staff.

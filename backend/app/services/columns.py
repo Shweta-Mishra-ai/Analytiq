@@ -51,6 +51,7 @@ _SHORT = {"amt": "amount", "amts": "amount", "qty": "quantity", "cust": "custome
           "inv": "invoice", "prod": "product", "rev": "revenue", "hh": "household",
           "pct": "percent", "percentage": "percent", "avg": "average", "exp": "expense",
           "qtr": "quarter", "acct": "account", "mgr": "manager", "montly": "monthly",
+          "tgt": "target", "bgt": "budget", "fcst": "forecast", "ach": "achieved",
           "workhour": "hour", "workhours": "hours", "manhours": "hours"}
 
 
@@ -71,7 +72,8 @@ def _taken_apart(word: str) -> list:
 def _words(name: str) -> tuple:
     spaced = re.sub(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z]{2})", " ", name)
     out = []
-    for word in re.split(r"[^a-z0-9]+", spaced.lower()):
+    # "Achievement %" is a rate, "Achievement" beside a target an amount.
+    for word in re.split(r"[^a-z0-9]+", spaced.lower().replace("%", " percent ")):
         stem = word.rstrip("0123456789")
         if stem in _SHORT or stem in _PARTS:          # BILL_AMT1, Sales2023
             word = stem
@@ -148,11 +150,16 @@ RATES = ("per", "average", "mean", "median", "rate", "ratio", "percent", "share"
          "growth", "index", "score", "rating", "rank", "max", "maximum", "min", "minimum", "std",
          "change", "variance", "diff", "difference")
 _COUNTS = ("number", "num", "no", "count", "quantity", "unit", "volume", "day", "id")
-PLANS = ("target", "quota", "goal", "budget", "budgeted", "plan", "planned", "forecast",
-         "expected", "estimated", "projected", "previous", "prior", "last", "ly", "py")
+# What was meant to happen, not what did.
+PLANS = ("budget", "budgeted", "target", "quota", "goal", "plan", "planned", "forecast")
+NOT_THIS_PERIOD = ("previous", "prior", "last", "ly", "py")
+# A running total grows by itself, and its months added up count the same sale
+# again and again: a year-to-date column "rose 600%".
+RUNNING = ("ytd", "mtd", "qtd", "cumulative", "running total", "running balance", "to date")
+_NO_RESULT = PLANS + ("expected", "estimated", "projected") + NOT_THIS_PERIOD
 _PART_OF_IT = ("tax", "vat", "gst", "discount", "refund", "return", "commission", "shipping",
                "freight", "fee", "tip")
-_NOT_ALL = RATES + _COUNTS + PLANS + _PART_OF_IT
+_NOT_ALL = RATES + _COUNTS + _NO_RESULT + _PART_OF_IT
 # Whose income it is: a salary or a household's, not a business's turnover.
 PERSONAL = ("monthly", "annual", "yearly", "household", "family", "personal", "applicant",
             "coapplicant", "customer", "employee", "median", "capita", "salary", "parent")
@@ -241,10 +248,6 @@ def money_column(df: pd.DataFrame) -> Tuple[Optional[str], str]:
     return None, ""
 
 
-# What was meant to happen, not what did.
-PLANS = ("budget", "budgeted", "target", "quota", "goal", "plan", "planned", "forecast")
-
-
 def revenue_column(df: pd.DataFrame) -> Optional[str]:
     """What the rows bring in, or None."""
     col, what = money_column(df)
@@ -269,7 +272,7 @@ def cost_column(df: pd.DataFrame) -> Optional[str]:
 def profit_column(df: pd.DataFrame) -> Optional[str]:
     """The profit in money, not a margin: net before gross before plain;
     "gross income" and "net income" are profits too."""
-    but = RATES + PLANS + ("tax", "loss")
+    but = RATES + _NO_RESULT + ("tax", "loss")
     return (pick(df, "net profit", "gross profit", "operating profit", "profit",
                  kind="number", but=but)
             or pick(df, "net income", "gross income", "operating income", "ebitda", "ebit",
@@ -495,16 +498,37 @@ def periods(df: pd.DataFrame, most: int = 60) -> Optional[pd.Series]:
     return y
 
 
-def _whole(d: pd.Series, freq: str) -> pd.Series:
-    """The month or week of each date, blank for the first and the last when
-    the dates cover only part of them: half a month is not a fall."""
-    first, last = d.min(), d.max()
-    lo, hi = first.to_period(freq), last.to_period(freq)
+def covered(dates, freq: str = "M") -> Optional[Tuple[pd.Period, pd.Period]]:
+    """The first and the last month (or week) that the dates cover from start
+    to end, or None without dates: half a month is not a fall. The last can
+    lie before the first.
+
+    Up to three days may be missing at either end, or as many as usually pass
+    between two of the file's dates. A monthly summary has one date for each
+    month, the 1st as a rule, and its latest month was cut off as unfinished
+    from the scorecard, the trends and the forecast."""
+    d = pd.Series(pd.to_datetime(dates, errors="coerce")).dropna()
+    if d.empty:
+        return None
+    if getattr(d.dt, "tz", None) is not None:
+        d = d.dt.tz_localize(None)
+    days = d.dt.normalize().drop_duplicates().sort_values()
+    first, last = days.iloc[0], days.iloc[-1]
     grace = pd.Timedelta(days=3 if freq == "M" else 0)
-    if first.normalize() - lo.start_time > grace:
+    if len(days) > 1:
+        usual = min(days.diff().quantile(0.9), pd.Timedelta(days=31))
+        grace = max(grace, usual - pd.Timedelta(days=1))
+    lo, hi = first.to_period(freq), last.to_period(freq)
+    if first - lo.start_time > grace:
         lo += 1
-    if hi.end_time.normalize() - last.normalize() > grace:
+    if hi.end_time.normalize() - last > grace:
         hi -= 1
+    return lo, hi
+
+
+def _whole(d: pd.Series, freq: str) -> pd.Series:
+    """The month or week of each date, blank for one covered only in part."""
+    lo, hi = covered(d, freq)
     p = d.dt.to_period(freq)
     return p.where((p >= lo) & (p <= hi))
 

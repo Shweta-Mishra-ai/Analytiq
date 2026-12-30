@@ -699,8 +699,23 @@ def _business_first(findings):
     return [f for f in findings if f not in shape] + shape
 
 
+def _summary_cards(insights, msgs) -> list:
+    """The findings a summary cannot leave out: the most serious ones, or the
+    first to act on where no key message calls for anything. A campaign
+    report's one key message was "Revenue was flat"; that one channel pays
+    2.7 times as much for a conversion stood on the next page."""
+    from app.engines.insight_guard import guard_insights
+    taken = {t for m in msgs for t in _STEP_TOPICS if t in m.title.lower()}
+    kept = [i for i in guard_insights(list(insights or [])).kept
+            if not any(t in str(i.title).lower() for t in taken)]
+    serious = [i for i in kept if str(i.severity).lower() in ("critical", "high")][:2]
+    if serious or any(m.kind in ("negative", "warning") for m in msgs):
+        return serious
+    return [i for i in kept if str(i.severity).lower() in ("warning", "medium")][:1]
+
+
 def _exec_summary(story, s, T, summary, findings, risks, opps, CW, scorecard=None,
-                  n_rows=None):
+                  n_rows=None, insights=None):
     """Key messages first, then the scorecard, then the supporting findings.
 
     A consulting summary states the size and direction of the business and
@@ -717,14 +732,22 @@ def _exec_summary(story, s, T, summary, findings, risks, opps, CW, scorecard=Non
             "records rather than as trends.", n="{:,}".format(n_rows))), s["note"]))
     msgs = list(getattr(scorecard, "messages", []) or [])
     if msgs:
+        cards = _summary_cards(insights, msgs)
+        # Told above, so not again as a risk.
+        risks = [r for r in risks if not any(str(r).startswith(str(c.title)) for c in cards)]
+        texts = [(tr(m.title), tr(m.detail)) for m in msgs[:4]]
+        # After the message that says where the business stands.
+        at = 1 if msgs[0].lead else 0
+        texts[at:at] = [(tr(c.title), " ".join(tr(p) for p in (c.problem, c.impact) if p))
+                        for c in cards]
         story.append(Paragraph(_clean(tr("Key messages")), s["h3"]))
-        for i, m in enumerate(msgs[:4], 1):
+        for i, (title, detail) in enumerate(texts[:5], 1):
             block = Table([[
                 Paragraph("<b>{}</b>".format(i), ParagraphStyle(
                     "kmn", fontName=FONT_BOLD, fontSize=13, leading=16, textColor=_c(T["accent"]),
                     alignment=TA_CENTER)),
-                [Paragraph("<b>{}</b>".format(_clean(tr(m.title))), s["body"]),
-                 Paragraph(_clean(tr(m.detail)), s["detail"])],
+                [Paragraph("<b>{}</b>".format(_clean(title)), s["body"]),
+                 Paragraph(_clean(detail), s["detail"])],
             ]], colWidths=[CW * 0.07, CW * 0.93])
             block.setStyle(TableStyle([
                 ("VALIGN",        (0,0), (-1,-1), "TOP"),
@@ -760,7 +783,7 @@ def _exec_summary(story, s, T, summary, findings, risks, opps, CW, scorecard=Non
 
 
 # Measures where a rise is bad news; the rest read up = good.
-_UP_IS_BAD = {"Average discount"}
+_UP_IS_BAD = {"Average discount", "Budget used", "Estimate used"}
 
 
 def _scorecard_table(story, s, T, sc, CW):
@@ -1963,7 +1986,7 @@ def build_pdf(
 
     _exec_summary(story, s, T, executive_summary,
                   findings, risks, opportunities, CW, scorecard=scorecard,
-                  n_rows=len(df))
+                  n_rows=len(df), insights=top_insights)
     _dq_note(story, s, T, df, profile, CW)
     # Findings come straight after the summary and the data-quality note; the
     # step-by-step preparation and its SQL are reference material and sit at

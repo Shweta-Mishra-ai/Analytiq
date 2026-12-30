@@ -34,6 +34,7 @@ from scipy import stats as scipy_stats
 
 from app.engines.domains.base import (
     build_insight, group_columns, is_id_column, measure_columns)
+from app.services.columns import covered
 from app.services.dtypes import text_columns
 from app.services.stat_guards import HEADLINE_P, MIN_N, TREND_P, fit_trend
 
@@ -312,17 +313,10 @@ def _complete_months(df: pd.DataFrame, metric: str, time_col: str):
         return pd.Series(dtype=float), pd.Series(dtype=int)
     monthly = data[metric].resample(MONTH_END).agg("sum" if is_additive(metric) else "mean")
     rows = data[metric].resample(MONTH_END).count()
-    first, last = data.index.min(), data.index.max()
-    keep = monthly.index
-    if len(keep) and first.day > 3:
-        keep = keep[1:]
-    # The same rule as the scorecard: a last month missing more than three
-    # days is cut. "Before the 25th" kept a month ending on the 26th, four
-    # days short, and a chart title read "-28% in Nov" beside a scorecard
-    # that had rightly stopped at October.
-    if len(keep) and ((last + pd.offsets.MonthEnd(0)).normalize() - last.normalize()).days > 3:
-        keep = keep[:-1]
-    return monthly.loc[keep].astype(float), rows.loc[keep]
+    first, last = covered(data.index)
+    month = monthly.index.to_period("M")
+    keep = (month >= first) & (month <= last)
+    return monthly[keep].astype(float), rows[keep]
 
 
 def _unusual(values: np.ndarray, seasonal: bool):

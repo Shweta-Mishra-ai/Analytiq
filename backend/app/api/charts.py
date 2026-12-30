@@ -115,7 +115,7 @@ _CARD_ORDER = ("Revenue", "Deal value", "Spend", "Amount", "Profit", "Profit mar
                "Spend per record", "Amount per record",
                "Average discount",
                "Customers", "Units")
-_UP_IS_BAD = {"Average discount"}
+_UP_IS_BAD = {"Average discount", "Budget used", "Estimate used"}
 
 
 def _compact(v: float) -> str:
@@ -140,7 +140,7 @@ def _scorecard_cards(df: pd.DataFrame, whole: pd.DataFrame = None):
             date = event_date(whole)
             if date is not None:
                 bounds = period_bounds(whole[date])
-        sc = build_scorecard(df, bounds)
+        sc = build_scorecard(df, bounds, filtered=whole is not None)
     except Exception:
         logger.warning("scorecard for KPI cards failed", exc_info=True)
         return [], ""
@@ -148,7 +148,11 @@ def _scorecard_cards(df: pd.DataFrame, whole: pd.DataFrame = None):
         return [], ""
     by = {m.label: m for m in sc.metrics}
     cards = []
-    for label in _CARD_ORDER:
+    # How much of its plan was reached comes right after the amount itself; a
+    # file about nothing else shows all it has.
+    plan = [m.label for m in sc.metrics if m.label.endswith((" reached", " used"))]
+    order = [*_CARD_ORDER[:4], *plan, *_CARD_ORDER[4:]] if sc.revenue_col else list(by)
+    for label in order:
         m = by.get(label)
         if m is None:
             continue

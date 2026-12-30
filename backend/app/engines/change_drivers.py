@@ -205,7 +205,9 @@ def explain_change_or_reason(df: pd.DataFrame):
     """(explanation, None) or (None, the reason there is none, in words)."""
     from app.engines.scorecard import (_change_p_value, _monthly_pair, _periods,
                                        build_scorecard)
+    from app.engines.domains.plans import readable
     from app.services.columns import order_column
+    df, _plan, _left_out = readable(df)
     sc = build_scorecard(df)
     if not sc.revenue_col:
         return None, ("No change to explain: there is no money measure, such as sales or "
@@ -261,18 +263,19 @@ def _latest_month(data, measure, date_col, order) -> Optional[ChangeExplanation]
     month before when there is no year of history), explained only when a
     segment moved beyond chance: one month's total moves by chance alone."""
     from app.engines.scorecard import last_complete_end
+    from app.services.columns import covered
     d = pd.to_datetime(data[date_col], errors="coerce")
     end = last_complete_end(d)
     if end is None:
         return None
     month = (end - pd.Timedelta(days=1)).to_period("M")
     months = d.dt.to_period("M")
-    covered = d.min()
+    begins = covered(d)[0]
     # Against the month before: the question an owner asks ("why did
     # October fall?"). The same month a year earlier is a single month too,
     # just as noisy, and is given beside it as context for the season.
     prior = month - 1
-    if covered > prior.start_time + pd.Timedelta(days=3):
+    if begins > prior:
         return None
     cur, pri = months == month, months == prior
     if cur.sum() < MIN_ROWS or pri.sum() < MIN_ROWS:
@@ -285,7 +288,7 @@ def _latest_month(data, measure, date_col, order) -> Optional[ChangeExplanation]
         return None
     e.months = 1
     year_ago = month - 12
-    if covered <= year_ago.start_time + pd.Timedelta(days=3):
+    if begins <= year_ago:
         before = float(data.loc[months == year_ago, measure].sum())
         if before:
             from app.engines.chart_exporter import fmt

@@ -13,7 +13,7 @@ from app.engines.domains.pipeline import deal_dates, detect_columns, run_pipelin
 from app.engines.domains.sales_performance import find_rep_col, run_sales_performance
 from app.engines.domains.separates import describe, factors, where_to_look
 from app.engines.industry_benchmarks import lookup_benchmark
-from app.services.columns import (RATES, cost_column, customer_column, named,
+from app.services.columns import (cost_column, customer_column, named,
                                   order_column, pick, profit_column, revenue_column, words)
 from app.services.stat_guards import gap_pct as pct_gap
 
@@ -128,7 +128,6 @@ def _insights_sales(df: pd.DataFrame, stats: Dict, corrs: List) -> Dict:
 
     rev_col    = revenue_column(df)
     profit_col = profit_column(df) or pick(df, "margin", kind="number")
-    target_col = pick(df, "target", "quota", "goal", kind="number", but=RATES)
     # "StateHoliday" is no region: every word of the name has to be about one.
     region_col = pick(df, "region", "territory", "zone", "area", "state", "country",
                       kind="group", where=lambda c: set(words(c)) <= _REGION)
@@ -196,60 +195,6 @@ def _insights_sales(df: pd.DataFrame, stats: Dict, corrs: List) -> Dict:
                 "Revenue is concentrated: the top 20% of {}s bring {:.0f}% of "
                 "it (median {} vs mean {}).".format(unit, top_share, _fmt_money(med),
                                                     _fmt_money(mean)))
-
-    # ── Target/Quota Analysis ──────────────────────────────
-    # An opportunity export (a stage column) is handled by the pipeline
-    # engine, which counts each rep's quota once and only won deals against
-    # it. Here a quota repeated on every deal row was summed per row and
-    # set against open and lost deals too: "13% achievement" for a team
-    # that had met quota.
-    if is_pipeline:
-        target_col = None
-    if target_col and rev_col and target_col in stats and rev_col in stats:
-        # Attainment is total revenue over total target. The mean-over-mean
-        # this used to be is the same number only when every row carries an
-        # equal target; per-rep rows with different targets made it wrong.
-        r_all = pd.to_numeric(df[rev_col], errors="coerce")
-        t_all = pd.to_numeric(df[target_col], errors="coerce")
-        both = r_all.notna() & t_all.notna()
-        target_mean = float(t_all[both].mean()) if both.any() else 0.0
-        rev_mean = float(r_all[both].mean()) if both.any() else 0.0
-        t_sum = float(t_all[both].sum())
-        achievement = (float(r_all[both].sum()) / t_sum * 100) if t_sum > 0 else 0
-
-        if achievement < 80:
-            insights.append(build_insight(
-                title="Target Gap: {:.0f}% Achievement — {:.0f}pp Below Target".format(
-                    achievement, 100-achievement),
-                problem="Total revenue is {:.0f}% of the total target.".format(achievement),
-                cause="Possible drivers to investigate (not yet confirmed): targets set "
-                      "too high, pipeline quality, or sales-process gaps.",
-                evidence="Total revenue over total target across {:,} rows: {:.0f}% "
-                         "(average row: revenue {:.0f}, target {:.0f}).".format(
-                             int(both.sum()), achievement, rev_mean, target_mean),
-                action="1. Check whether targets are realistic against your own historical "
-                       "attainment  2. Pipeline quality audit — qualification issues  "
-                       "3. Sales-process coaching for bottom-quartile reps",
-                impact="{:.0f}% achievement gap = {:.0f}% revenue shortfall from plan".format(
-                    100-achievement, 100-achievement),
-                severity="critical" if achievement<70 else "warning",
-                category="target"
-            ))
-            risks.append("{:.0f}% target achievement — revenue significantly below plan".format(achievement))
-        elif achievement >= 100:
-            insights.append(build_insight(
-                title="Targets Exceeded: {:.0f}% Achievement".format(achievement),
-                problem="Total revenue is {:.0f}% of the total target.".format(achievement),
-                cause="The data does not show why: strong selling and low targets look the "
-                      "same here.",
-                evidence="Total revenue over total target across {:,} rows: {:.0f}% "
-                         "(average row: revenue {:.0f}, target {:.0f}).".format(
-                             int(both.sum()), achievement, rev_mean, target_mean),
-                action="Compare the targets with earlier years before raising them.",
-                impact="",
-                severity="positive", category="target"
-            ))
-            opps.append("{:.0f}% target achievement — review upside potential for next period".format(achievement))
 
     # ── Regional Analysis (significance-tested, quantified) ──────────
     if region_col and rev_col and rev_col in df.columns:
@@ -495,10 +440,6 @@ def _insights_sales(df: pd.DataFrame, stats: Dict, corrs: List) -> Dict:
     # Only actions this data can support: these were a fixed list, so a
     # transactions file with no pipeline, rep or target columns was told to
     # "identify top 3 deals at risk in pipeline" — at the top, as CRITICAL.
-    per = [c for c in (rep_col, region_col) if c]
-    if target_col:
-        actions.append("Review revenue against '{}' every week{}".format(
-            target_col, " — per " + " and per ".join("'{}'".format(c) for c in per) if per else ""))
     if is_pipeline and pipeline.stage:
         actions.append("Identify the open deals in '{}' most at risk and agree an "
                        "intervention for each".format(pipeline.stage))

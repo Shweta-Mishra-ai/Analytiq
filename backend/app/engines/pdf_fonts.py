@@ -30,6 +30,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+import unicodedata
 
 logger = logging.getLogger(__name__)
 
@@ -181,9 +182,41 @@ def _shape_per_font():
                 total += pdfmetrics.stringWidth(t, f.fontName, f.fontSize)
         return total
 
-    def shape(w, *args, **kwargs):
+    class Glyph(ttfonts.ShapeData):
+        source = ""
+
+    def told(shaped, w):
+        """The shaped word, each glyph with the text it stands for: that of its
+        whole cluster on the first glyph, which may be drawn before the letter
+        it follows, and none on the others."""
+        if shaped is w:
+            return w
+        text = "".join(t for f, t in w[1:] if not hasattr(f, "cbDefn"))
+        runs = [t for _, t in shaped[1:] if isinstance(t, ttfonts.ShapedStr)]
+        starts = sorted({d.cluster for run in runs for d in run.__shapeData__})
+        ends = dict(zip(starts, starts[1:] + [len(text)]))
+        for run in runs:
+            for i, d in enumerate(run.__shapeData__):
+                glyph = Glyph(*d)
+                glyph.source = text[d.cluster:ends.pop(d.cluster, d.cluster)]
+                run.__shapeData__[i] = glyph
+        return shaped
+
+    def shape(w, features=None, *args, **kwargs):
         if isinstance(w, ttfonts.ShapedFragWord):
             return w
+        # ReportLab also asks for the decorative ligatures of a font: in Hindi
+        # reports "East" and "Product" were set with an old-style joined "st"
+        # and "ct".
+        features = features or {"kern": True, "liga": True, "dlig": False}
+
+        def hindi_or_changed(word, fonts, *args, **kwargs):
+            # A Hindi word that needs no other glyphs is still one word: its
+            # vowel signs have no width, and readers saw a gap after each.
+            if any(f.startswith(_SCRIPT_FACES["deva"][0]) for f in fonts):
+                kwargs["force"] = True
+            return told(original(word, features, *args, **kwargs), word)
+
         pairs = list(w[1:])
         fonts = {f.fontName for f, _ in pairs if not hasattr(f, "cbDefn")}
         # A callback piece (the contents page's dot leader) in the word is
@@ -193,7 +226,7 @@ def _shape_per_font():
         if len(fonts) <= 1 and not has_callback:
             if fonts and next(iter(fonts)).startswith(_UNSHAPED):
                 return w
-            return original(w, *args, **kwargs)
+            return hindi_or_changed(w, fonts, *args, **kwargs)
         groups, current, name = [], [], None
         for f, t in pairs:
             fname = None if hasattr(f, "cbDefn") else f.fontName
@@ -212,7 +245,7 @@ def _shape_per_font():
             # would reverse them again; CJK needs no shaping. Only Devanagari
             # (and Latin) pieces go through it.
             skip = hasattr(g[0][0], "cbDefn") or g[0][0].fontName.startswith(_UNSHAPED)
-            shaped = sub if skip else original(sub, *args, **kwargs)
+            shaped = sub if skip else hindi_or_changed(sub, {g[0][0].fontName}, *args, **kwargs)
             if shaped is not sub:
                 changed = True
             total += shaped[0]
@@ -228,8 +261,43 @@ def _shape_per_font():
     _canvas.shapeFragWord = shape
 
 
+def _keep_text_readable():
+    """Say what each shaped word is, so that it can be found and copied.
+
+    A joined or reordered Hindi letter is a glyph without a character of its
+    own, which ReportLab gives a private code: the reader of a Hindi report
+    searched it in vain, copied symbols nobody can read, and a screen reader
+    had nothing to say. A PDF can carry the text of what is drawn beside it
+    (/ActualText)."""
+    from reportlab.pdfbase.ttfonts import ShapedStr
+    from reportlab.pdfgen.textobject import PDFTextObject
+    write = PDFTextObject._formatText
+    if getattr(write, "_readable", False):
+        return
+
+    def _formatText(self, text):
+        if not isinstance(text, ShapedStr):
+            return write(self, text)
+        out = []
+        # By word, what a search highlights; with the space after it, which
+        # readers dropped when it stood alone behind a described word.
+        for m in re.finditer(r"\S+\s*|\s+", str(text)):
+            word = text[m.start():m.end()]
+            says = "".join(getattr(d, "source", c) for c, d in zip(word, word.__shapeData__))
+            code = write(self, word)
+            if says != str(word) or any(unicodedata.category(c)[0] == "M" for c in says):
+                code = "/Span <</ActualText <{}>>> BDC {} EMC".format(
+                    ("\ufeff" + says).encode("utf-16-be").hex(), code)
+            out.append(code)
+        return " ".join(out)
+
+    _formatText._readable = True
+    PDFTextObject._formatText = _formatText
+
+
 _shape_when_needed()
 _shape_per_font()
+_keep_text_readable()
 
 FONT_REG = _NAMES["regular"]
 FONT_BOLD = _NAMES["bold"]

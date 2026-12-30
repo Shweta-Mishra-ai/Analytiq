@@ -4,7 +4,7 @@ Single responsibility: P&L, margin, budget variance, and cost driver insights.
 """
 from __future__ import annotations
 import logging
-from typing import Dict, List, Optional
+from typing import Dict, List
 
 import numpy as np
 import pandas as pd
@@ -12,8 +12,8 @@ import pandas as pd
 from scipy import stats as scipy_stats
 
 from app.engines.domains.base import build_insight
-from app.services.columns import (RATES, cost_column, event_date, money_column, named,
-                                  order_column, period_name, periods, pick, profit_column, words)
+from app.services.columns import (RATES, cost_column, money_column, named, order_column,
+                                  period_name, periods, pick, profit_column)
 from app.services.stat_guards import MIN_N
 from app.services.wording import count
 
@@ -32,8 +32,6 @@ def _detect_finance_cols(df: pd.DataFrame) -> dict:
         # In a list of payments the amount is the cost.
         "cost":   cost_column(df) or (money if what == "Spend" else None),
         "profit": profit_column(df),
-        "budget": pick(df, "budget", "budgeted", "plan", "planned", "target", "forecast",
-                       kind="number", but=RATES),
         "actual": pick(df, "actual", kind="number", but=RATES + ("price", "budget")),
         "opex":   pick(df, "opex", "operating expense", "operating cost", kind="number",
                        but=RATES),
@@ -197,212 +195,6 @@ def _finance_revenue_trend(df, cols, stats, insights, findings, risks, opps) -> 
             ))
     except Exception:
         logger.warning("Revenue trend analysis failed", exc_info=True)
-
-
-def _actual_column(df, cols) -> Optional[str]:
-    """The money column a budget is compared with: one named 'actual', or,
-    beside a budget, the amount spent ('amount', 'spend', 'expense'...).
-    Only a column literally named 'actual' was used, so the commonest layout,
-    'amount' next to 'budget', had no variance analysis at all."""
-    budget = cols["budget"]
-    if not budget:
-        return None
-    if cols["actual"] and cols["actual"] != budget:
-        return cols["actual"]
-    if cols["rev"] and cols["cost"]:
-        # Whose budget it is has to be said in its name ("cost_budget"): set
-        # against the cost, a revenue budget read as 38% under-spent.
-        about = set(words(budget)) - {"budget", "budgeted", "plan", "planned", "target",
-                                      "forecast", "total", "amount"}
-        return next((c for c in (cols["rev"], cols["cost"]) if about & set(words(c))), None)
-    return pick(df, "amount", "spend", "spent", "expense", "expenditure", "cost", "paid",
-                "total", "value", kind="number", but=RATES, where=lambda c: c != budget)
-
-
-# What comes in. A plan for it is missed by falling short, not by going over.
-_INCOME = ("revenue", "sales", "income", "turnover", "booking", "receipt")
-
-
-def _is_income(budget_col, actual_col) -> bool:
-    return named(budget_col, *_INCOME) or named(actual_col, *_INCOME)
-
-
-def _variance_breakdown(df, budget_col, actual_col, cols, insights, findings, risks) -> None:
-    """Which categories are over budget, and which moved in the latest
-    quarter. An overall variance near zero can hide one category 30% over
-    and another under, and a drift that began last quarter is invisible in
-    a year's total."""
-    cat = cols.get("cat")
-    if not cat or cat not in df.columns or df[cat].nunique() > 40:
-        return
-    data = df[[cat, budget_col, actual_col]].copy()
-    data[budget_col] = pd.to_numeric(data[budget_col], errors="coerce")
-    data[actual_col] = pd.to_numeric(data[actual_col], errors="coerce")
-    data = data.dropna()
-    total_budget = float(data[budget_col].sum())
-    if total_budget <= 0:
-        return
-    g = data.groupby(cat)[[budget_col, actual_col]].sum()
-    g = g[g[budget_col] > 0]
-    g["over"] = g[actual_col] - g[budget_col]
-    g["pct"] = g["over"] / g[budget_col] * 100
-    material = g[(g["pct"].abs() >= 5) & (g["over"].abs() >= 0.01 * total_budget)]
-    if not material.empty:
-        worst = material.sort_values("over", ascending=False)
-        top = worst.head(3)
-        findings.append("Budget variance by '{}': {}.".format(cat, " · ".join(
-            "{} {:+.1f}% ({:+,.0f})".format(k, r["pct"], r["over"]) for k, r in top.iterrows())))
-    income = _is_income(budget_col, actual_col)
-    # More revenue than planned is no overspending.
-    drifted = None if income else _overspend_since(
-        df, cat, budget_col, actual_col, total_budget, insights, risks)
-    _off_budget(g, cat, budget_col, actual_col, income, drifted, insights, risks)
-
-
-def _off_budget(g, cat, budget_col, actual_col, income, told, insights, risks) -> None:
-    """The category furthest from its budget the wrong way, by 10% and 1% of
-    the whole budget or more, unless the card before is about it. An IT
-    department 30% over its budget all year was a bullet in a list, under a
-    headline that compared the departments' typical invoice."""
-    sign = -1 if income else 1
-    off = g[(sign * g["pct"] >= 10) & (sign * g["over"] >= 0.01 * g[budget_col].sum())]
-    if off.empty:
-        return
-    off = off.sort_values("over", ascending=income)
-    k, row = off.index[0], off.iloc[0]
-    if k == told:
-        return
-    rest = g.drop(index=k)
-    left = float(rest["over"].sum() / rest[budget_col].sum() * 100) if len(rest) else 0.0
-    title = ("'{}' is {:.0f}% short of its plan: {:,.0f} less than planned" if income else
-             "'{}' is {:.0f}% over budget: {:,.0f} more than planned").format(
-                 k, abs(row["pct"]), abs(row["over"]))
-    risks.insert(0, title + ".")
-    worst = g.sort_values("over", ascending=income).head(5)
-    insights.append(build_insight(
-        title=title,
-        problem="'{}' in '{}' comes to {:,.0f}, {:.0f}% {} than the {:,.0f} in '{}'.".format(
-            actual_col, k, row[actual_col], abs(row["pct"]), "less" if income else "more",
-            row[budget_col], budget_col),
-        cause="The data shows the gap, not whether the budget or the trading "
-              "moved; that needs the assumptions behind the budget.",
-        evidence=" · ".join("{}: {:+.1f}% ({:+,.0f})".format(i, r["pct"], r["over"])
-                            for i, r in worst.iterrows()),
-        action=("1. List the '{}' lines by how far each falls short  2. Check whether volume "
-                "or price is behind it  3. Re-forecast if the plan no longer holds" if income else
-                "1. List the '{}' lines by how far each is over  2. Check them against the "
-                "commitments behind the budget  3. Decide whether to rein the spending in or "
-                "re-forecast").format(k),
-        impact="Without '{}', the total is {:+.1f}% against budget.".format(k, left)
-               if len(rest) else "",
-        severity="high" if abs(row["pct"]) >= 20 else "warning", category="finance_budget"))
-
-
-def _overspend_since(df, cat, budget_col, actual_col, total_budget, insights, risks):
-    """The category whose spending left its budget in the latest three
-    months, with a card about it; or None."""
-    date = event_date(df)
-    if date is None:
-        return None
-    when = df[date]
-    last = when.max()
-    if pd.isna(last):
-        return None
-    start = (last - pd.DateOffset(months=3)).normalize()
-    recent = when > start
-    if recent.sum() < 10 or (~recent).sum() < 10:
-        return None
-    # A category has drifted when its lines' actual-to-budget ratios in the
-    # latest three months differ from its earlier ones beyond line-to-line
-    # noise (Mann-Whitney, Bonferroni over the categories), by 10 points or
-    # more. Measured against the whole budget instead, a 30% overrun in
-    # marketing was lost beside the salary bill.
-    from scipy.stats import mannwhitneyu
-    rows = []
-    groups = list(df.groupby(cat))
-    for k, part in groups:
-        r, e = part[recent.loc[part.index]], part[~recent.loc[part.index]]
-        rb, ra = pd.to_numeric(r[budget_col], errors="coerce"), pd.to_numeric(r[actual_col], errors="coerce")
-        eb, ea = pd.to_numeric(e[budget_col], errors="coerce"), pd.to_numeric(e[actual_col], errors="coerce")
-        if rb.sum() <= 0 or eb.sum() <= 0 or len(r) < 8 or len(e) < 8:
-            continue
-        rr = (ra / rb.where(rb > 0)).dropna()
-        er = (ea / eb.where(eb > 0)).dropna()
-        try:
-            p = float(mannwhitneyu(rr, er, alternative="greater").pvalue) * len(groups)
-        except ValueError:
-            continue
-        rows.append((k, (ra.sum() - rb.sum()) / rb.sum() * 100,
-                     (ea.sum() - eb.sum()) / eb.sum() * 100, ra.sum() - rb.sum(), min(p, 1.0)))
-    drift = [x for x in rows if x[1] - x[2] >= 10 and x[4] < 0.01
-             and x[3] >= 0.001 * total_budget]
-    drift.sort(key=lambda x: -(x[1] - x[2]))
-    if not drift:
-        return None
-    k, now, before, amt, _p = drift[0]
-    line = ("'{}' ran {:+.1f}% against budget in the latest three months (to {}), "
-            "against {:+.1f}% before: {:+,.0f} over in those months.").format(
-                k, now, last.strftime("%d %b %Y"), before, amt)
-    risks.insert(0, line)
-    insights.append(build_insight(
-        title="'{}' overspending since {}: {:+.1f}% against budget".format(
-            k, (start + pd.Timedelta(days=1)).strftime("%b %Y"), now),
-        problem=line,
-        cause="The data shows when the spending moved away from its budget, not why: "
-              "a price rise, more volume, or a budget set too low.",
-        evidence=" · ".join("{}: {:+.1f}% recent vs {:+.1f}% before".format(a, b, c)
-                           for a, b, c, _, _ in sorted(rows, key=lambda x: -(x[1] - x[2]))[:5]),
-        action="1. List the '{}' lines in the latest three months by size  "
-               "2. Check them against the commitments behind the budget  "
-               "3. Decide whether to rein the spending in or re-forecast".format(k),
-        impact="{:,.0f} over budget in three months; at that rate about {:,.0f} a "
-               "year.".format(amt, amt * 4),
-        severity="high" if now >= 20 else "warning", category="finance_budget"))
-    return k
-
-
-def _finance_budget_variance(df, cols, stats, insights, findings, risks, opps) -> None:
-    """Budget vs actual variance analysis."""
-    budget_col, actual_col = cols["budget"], _actual_column(df, cols)
-    if not (budget_col and actual_col and budget_col != actual_col):
-        return
-    try:
-        _variance_breakdown(df, budget_col, actual_col, cols, insights, findings, risks)
-    except Exception:
-        logger.warning("budget variance breakdown failed", exc_info=True)
-    try:
-        total_budget = float(df[budget_col].sum())
-        total_actual = float(df[actual_col].sum())
-        if total_budget <= 0:
-            return
-        variance_pct = (total_actual - total_budget) / total_budget * 100
-        over  = int((df[actual_col] > df[budget_col]).sum())
-        under = int((df[actual_col] < df[budget_col]).sum())
-        findings.append(
-            f"Budget vs Actual: {variance_pct:+.1f}% overall "
-            f"({over:,} lines over budget, {under:,} under)"
-        )
-        sev = "critical" if abs(variance_pct) > 20 else "warning" if abs(variance_pct) > 10 else "info"
-        if abs(variance_pct) > 10:
-            risks.append(
-                f"Budget variance of {variance_pct:+.1f}% exceeds ±10% review threshold. "
-                "Requires explanation and forecast update."
-            )
-            insights.append(build_insight(
-                title=f"Budget Variance: {variance_pct:+.1f}%",
-                problem=f"'{actual_col}' is {abs(variance_pct):.1f}% "
-                        f"{'above' if variance_pct > 0 else 'below'} '{budget_col}'.",
-                cause="The data shows the gap, not whether the budget or the trading "
-                      "moved; that needs the assumptions behind the budget.",
-                evidence=f"Budget: {total_budget:,.0f} | Actual: {total_actual:,.0f} | "
-                         f"Variance: {total_actual - total_budget:+,.0f}",
-                action="Find the lines with the largest variance and check whether each "
-                       "comes from the budget assumption or from trading.",
-                impact="",
-                severity=sev, category="finance_budget"
-            ))
-    except Exception:
-        logger.warning("Budget variance analysis failed", exc_info=True)
 
 
 def _finance_cost_concentration(df, cols, stats, insights, findings, risks, opps) -> None:
@@ -912,7 +704,6 @@ def _insights_finance(df: pd.DataFrame, stats: Dict, corrs: List) -> Dict:
 
     _finance_margin_insights(df, cols, stats, insights, findings, risks, opps)
     _finance_revenue_trend(df, cols, stats, insights, findings, risks, opps)
-    _finance_budget_variance(df, cols, stats, insights, findings, risks, opps)
     _finance_cost_concentration(df, cols, stats, insights, findings, risks, opps)
     _finance_revenue_concentration(df, cols, stats, insights, findings, risks, opps)
     _finance_cost_structure(df, cols, stats, insights, findings, risks, opps)
@@ -932,8 +723,6 @@ def _insights_finance(df: pd.DataFrame, stats: Dict, corrs: List) -> Dict:
                        "plan on the lower-quartile margin rather than the average.")
     if "finance_trend" in cats:
         actions.append("Find which categories or products account for the fall in revenue.")
-    if "finance_budget" in cats:
-        actions.append("Explain the largest budget variances line by line.")
     if "finance_concentration" in cats:
         actions.append("Check how much of the largest category's revenue rests on a few "
                        "customers.")
@@ -944,10 +733,5 @@ def _insights_finance(df: pd.DataFrame, stats: Dict, corrs: List) -> Dict:
         actions.append("Check whether the unusual leading digits cluster at a threshold or "
                        "standard price before sampling records.")
 
-    # Set against a budget, what matters of an amount is how far it is from it:
-    # that salaries are twelve times travel is no finding.
-    from app.engines.domains.base import group_columns
-    spent = _actual_column(df, cols)
     return {"findings": findings[:8], "risks": risks[:5], "opportunities": opps[:4],
-            "actions": actions, "insights": insights,
-            "compared": {(c, spent) for c in group_columns(df)} if spent else set()}
+            "actions": actions, "insights": insights}

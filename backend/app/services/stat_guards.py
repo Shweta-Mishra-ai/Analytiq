@@ -311,6 +311,56 @@ def value_gap(here: np.ndarray, rest: np.ndarray) -> Optional[Tuple[float, Optio
                "strength": round(abs(lean) * (3 * share * (1 - share)) ** 0.5, 4)}
 
 
+def same_ratio(y, x, by, scatter: Optional[float] = None) -> Optional[float]:
+    """p of all groups having one ratio of totals, sum(y) / sum(x): conversions
+    for each click, or revenue for each unit spent. None when the file cannot
+    say.
+
+    Judged by how far each row lies from the ratio of all rows, scaled to the
+    row's size (Welch's analysis of variance; the plain one under five rows a
+    group, where it is the one that keeps to its p). Ten campaigns drawn from
+    one mix were "different" in 198 of 200 files when every click counted as
+    independent, and in up to 99 of 100 when the rows' own ratios were ranked
+    and budgets differed: the ratio of a small row varies more.
+
+    `scatter`: how much a group's y varies by chance, as a multiple of what is
+    expected of it (1 for a count of independent things). It is all there is
+    to go by where groups have one row each; without it they are not judged.
+    """
+    import pandas as pd
+    from scipy import stats as _st
+    d = pd.DataFrame({"y": pd.to_numeric(y, errors="coerce"),
+                      "x": pd.to_numeric(x, errors="coerce"), "g": by})
+    d = d[np.isfinite(d["y"]) & np.isfinite(d["x"]) & (d["x"] > 0) & d["g"].notna()]
+    rows = d.groupby("g", observed=True).size()
+    several = rows.index[rows >= 2]
+    if len(rows) < 2 or d["y"].sum() <= 0:
+        return None
+    if len(several) >= 2 and 2 * len(several) >= len(rows):
+        d = d[d["g"].isin(several)]
+        away = (d["y"] - d["x"] * d["y"].sum() / d["x"].sum()) / np.sqrt(d["x"])
+        parts = [v.to_numpy() for _, v in away.groupby(d["g"], observed=True)]
+        even = min(len(v) for v in parts) < 5 or any(np.ptp(v) == 0 for v in parts)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            p = float(_st.f_oneway(*parts, equal_var=even).pvalue)
+        # Rows that all sit on their group's ratio: equal, or plainly not.
+        return p if p == p else float(np.ptp([v.mean() for v in parts]) < 1e-9)
+    if scatter:
+        t = d.groupby("g", observed=True)[["y", "x"]].sum()
+        share, got = (t["x"] / t["x"].sum()).to_numpy(), t["y"].to_numpy() / scatter
+        due = share * got.sum()
+        far = ((got - due) ** 2 / due).sum()
+        if due.min() >= 5:
+            return float(_st.chi2.sf(far, len(t) - 1))
+        # Too few for that formula: dealt out at random, how often are they as
+        # uneven as this?
+        n = max(1, round(got.sum()))
+        dealt = np.random.default_rng(0).multinomial(n, share / share.sum(), 2000)
+        by_luck = ((dealt - n * share) ** 2 / (n * share)).sum(axis=1)
+        return float((1 + (by_luck >= far - 1e-9).sum()) / 2001)
+    return None
+
+
 def filter_correlations(results: List[dict]) -> List[dict]:
     """Apply the full honesty pipeline to correlation dicts that carry
     'r', 'p' and 'n'. Returns only findings that survive, each annotated

@@ -24,7 +24,7 @@ import numpy as np
 import pandas as pd
 
 from app.services.columns import (
-    customer_column, discount_rate, event_date, money_column, named, order_column, pick,
+    covered, customer_column, discount_rate, event_date, money_column, named, order_column, pick,
     profit_column)
 from app.services.stat_guards import HEADLINE_P
 
@@ -130,15 +130,10 @@ def _by_how_much(change: float) -> str:
 # ── periods ──────────────────────────────────────────────────────────────
 
 def last_complete_end(dates: pd.Series):
-    """The exclusive end of the last whole calendar month the dates cover
-    (to within its final three days), or None without dates."""
-    d = pd.to_datetime(dates, errors="coerce")
-    hi = d.max()
-    if pd.isna(hi):
-        return None
-    month_end = hi + pd.offsets.MonthEnd(0)
-    end = month_end if (month_end - hi).days <= 3 else hi - pd.offsets.MonthEnd(1)
-    return end.normalize() + pd.Timedelta(days=1)
+    """The exclusive end of the last whole calendar month the dates cover,
+    or None without dates."""
+    whole = covered(dates)
+    return None if whole is None else (whole[1] + 1).start_time
 
 
 def period_bounds(dates: pd.Series):
@@ -146,22 +141,20 @@ def period_bounds(dates: pd.Series):
     comparison the dates allow: 12 months against the 12 before when they
     cover two years, otherwise 3 months against the 3 before when they cover
     six. Periods are whole calendar months, ending with the last month the
-    dates cover to within its final three days, so the figures match what a
-    reader totals by month. `end` is exclusive. None when they cover too
-    little."""
+    dates cover (see `covered`), so the figures match what a reader totals by
+    month. `end` is exclusive. None when they cover too little."""
     # English month names: the label is matched back to its catalog entry
     # when printed, and the month is translated there with the rest.
     def month_year(ts):
         return ts.strftime("%b %Y")
-    d = pd.to_datetime(dates, errors="coerce")
-    lo = d.min()
-    end = last_complete_end(d)
-    if pd.isna(lo) or end is None:
+    whole = covered(dates)
+    if whole is None:
         return None
+    lo, end = whole[0].start_time, (whole[1] + 1).start_time
     for months, label in ((12, "12 months to {}"), (3, "3 months to {}")):
         cut = end - pd.DateOffset(months=months)
         start = cut - pd.DateOffset(months=months)
-        if lo > start + pd.Timedelta(days=3):
+        if lo > start:
             continue
         return (start, cut, end, label.format(month_year(end - pd.Timedelta(days=1))),
                 label.format(month_year(cut - pd.Timedelta(days=1))))
@@ -188,13 +181,18 @@ def _periods(dates: pd.Series, bounds=None):
 
 # ── scorecard ────────────────────────────────────────────────────────────
 
-def build_scorecard(df: pd.DataFrame, bounds=None) -> Scorecard:
+def build_scorecard(df: pd.DataFrame, bounds=None, filtered: bool = False) -> Scorecard:
     """The scorecard of `df`. `bounds` (from period_bounds on the whole
-    dataset) fixes the comparison periods for a filtered view."""
-    sc = Scorecard()
+    dataset) fixes the comparison periods for a `filtered` view."""
+    from app.engines.domains.plans import readable
+    df, planned, left_out = readable(df)
+    # A rep's quota on each deal is not the quota of the deals picked here.
+    if filtered and planned is not None and planned.once:
+        planned = None
+    sc = Scorecard(notes=left_out)
     rev, sc.revenue_label = money_column(df)
     if rev is None:
-        return Scorecard()
+        return _plan_only(planned, sc)
     sc.revenue_col = rev
     try:
         from app.engines.domains.pipeline import detect_columns
@@ -274,9 +272,17 @@ def build_scorecard(df: pd.DataFrame, bounds=None) -> Scorecard:
                       for k, (kind, v) in cur.items()]
     else:
         sc.metrics = [Metric(k, kind, v) for k, (kind, v) in figures(data).items()]
+    if planned is not None and planned.result == rev and not planned.lines:
+        start, cut, end = (bounds or period_bounds(data[sc.date_col]))[:3] if periods else (None,) * 3
+        share = planned.share(cut, end)
+        if share is not None:
+            sc.metrics.insert(1, Metric(planned.reached, "pct", share,
+                                        planned.share(start, cut) if periods else None))
     pairs = _definitions(
         sc, rev, profit, order, customer, qty, disc,
         bool(order) and bool(data["_cancel"].any()), bool(periods))
+    if planned is not None and any(m.label == planned.reached for m in sc.metrics):
+        pairs.insert(1, (planned.reached, planned.reached_means()))
     sc.definitions = [text for _, text in pairs]
     sc.sources = dict(pairs)
 
@@ -287,6 +293,20 @@ def build_scorecard(df: pd.DataFrame, bounds=None) -> Scorecard:
     # The state of the business first (revenue and its change), then the
     # findings by the revenue they concern.
     sc.messages.sort(key=lambda m: (not m.lead, -m.at_stake))
+    return sc
+
+
+def _plan_only(planned, sc: Scorecard) -> Scorecard:
+    """The figures of a file about a plan and what came of it, that names no
+    revenue and no spending: its report opened without any."""
+    if planned is None or planned.lines:
+        return Scorecard(notes=sc.notes)
+    from app.engines.chart_exporter import _label
+    sc.metrics = [Metric(_label(planned.result), "money", planned.came),
+                  Metric(_label(planned.plan), "money", planned.planned),
+                  Metric(planned.reached, "pct", planned.share())]
+    sc.definitions = [planned.reached_means()]
+    sc.sources = {planned.reached: planned.reached_means()}
     return sc
 
 

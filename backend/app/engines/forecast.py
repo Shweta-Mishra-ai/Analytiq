@@ -215,7 +215,9 @@ def _monthly_source(df: pd.DataFrame):
     months, or None."""
     from app.engines.chart_exporter import is_additive
     from app.engines.domains.general_depth import _complete_months
+    from app.engines.domains.plans import readable
     from app.engines.scorecard import build_scorecard
+    df, _plan, _left_out = readable(df)
     sc = build_scorecard(df)
     measure, date_col = sc.revenue_col, sc.date_col
     label = sc.revenue_label if measure and date_col else None

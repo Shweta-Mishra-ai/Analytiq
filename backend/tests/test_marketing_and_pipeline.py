@@ -83,7 +83,7 @@ def test_won_and_lost_are_read_from_the_stage():
 def test_quota_repeated_on_every_row_is_counted_once_per_rep():
     s = generate_story(crm_df())
     # The old row-sum compared every deal's repeated quota: "13% achievement".
-    assert not any("Target Gap" in i.title for i in s.top_insights)
+    assert not [i.title for i in s.top_insights if i.category == "target"]
     assert any("reps have reached quota" in f for f in s.key_findings)
 
 

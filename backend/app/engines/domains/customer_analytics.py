@@ -23,8 +23,8 @@ import numpy as np
 import pandas as pd
 
 from app.engines.domains.base import build_insight
-from app.services.columns import (all_words, customer_column, event_date, money_column, named,
-                                  order_column)
+from app.services.columns import (all_words, covered, customer_column, event_date, money_column,
+                                  named, order_column)
 from app.services.dtypes import is_text_dtype
 from app.services.wording import count
 
@@ -106,14 +106,8 @@ def _reorder_window(work: pd.DataFrame, cust: str) -> tuple:
     return max(1, min(typical, 6)), max(1, typical)
 
 def _last_full_month(dates: pd.Series):
-    """The last calendar month the dates cover in full: the final month
-    counts when the data reaches within three days of its end (the same
-    allowance the scorecard and the trend charts use)."""
-    last = dates.max()
-    month = last.to_period("M")
-    if (month.end_time.normalize() - last.normalize()).days <= 3:
-        return month
-    return month - 1
+    """The last calendar month the dates cover in full."""
+    return covered(dates)[1]
 
 
 
