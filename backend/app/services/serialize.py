@@ -70,3 +70,24 @@ def df_records(df: pd.DataFrame, limit: int = 1000) -> dict:
         "total_rows": len(df),
         "truncated": len(df) > limit,
     }
+
+
+_FORMULA_LEADS = ("=", "+", "-", "@", "\t", "\r")
+
+
+def spreadsheet_text(v):
+    """A cell of a CSV that cannot run as a formula.
+
+    The file is opened in Excel or Sheets, which evaluate any cell beginning
+    with = + - or @, so an uploaded value like =HYPERLINK("http://…") becomes
+    a live link or command in the recipient's spreadsheet. A leading
+    apostrophe is the standard defence: the spreadsheet shows the text as
+    typed and runs nothing. A value that is just a number ("-5") is left
+    alone."""
+    if isinstance(v, str) and v.startswith(_FORMULA_LEADS):
+        try:
+            float(v)
+            return v
+        except ValueError:
+            return "'" + v
+    return v

@@ -11,7 +11,7 @@ import pytest
 from pydantic import ValidationError
 
 from app.config import AppConfig, config
-from app.services import invoices, status
+from app.services import gst, status
 
 BACKEND = os.path.join(os.path.dirname(__file__), "..")
 EXAMPLE = os.path.join(BACKEND, ".env.example")
@@ -191,7 +191,7 @@ LIVE = {**BUSINESS, "razorpay_key_id": "rzp_live_x", "razorpay_key_secret": "s",
         "stripe_secret_key": "rk_live_x", "paypal_client_id": "c", "paypal_client_secret": "s",
         "paypal_mode": "live", "upi_id": "shop.in-1@okhdfcbank", "gstin": "27AAPFU0939F1ZV",
         "smtp_host": "h", "smtp_from": "Shop <a@shop.in>", "public_url": "https://a.in",
-        "alert_webhook_url": "https://hooks.example.com/x"}
+        "invoice_sac": "998314", "alert_webhook_url": "https://hooks.example.com/x"}
 
 
 def test_a_server_set_up_for_selling_has_nothing_to_report(told):
@@ -229,6 +229,7 @@ def test_a_sandbox_nobody_pays_through_is_not_reported(told):
     ({"upi_id": "9876543210"}, "not a UPI address"), ({"upi_id": "me@shop@bank"}, "not a UPI address"),
     ({"gstin": "27AAPFU0939F1ZW"}, "GSTIN 27AAPFU0939F1ZW is not a valid number"),
     ({"invoice_prefix": "ANALYT"}, "invoice numbers of 17 characters"),
+    ({"invoice_sac": ""}, "GSTIN is set without INVOICE_SAC"),
     ({"smtp_from": "", "smtp_user": "apikey", "smtp_password": "p"}, "without an address to send"),
     ({"alert_webhook_url": "hooks.slack.com/x"}, "ALERT_WEBHOOK_URL is not a web address"),
     ({"support_email": ""}, "Payments are on, but SUPPORT_EMAIL is not set"),
@@ -242,8 +243,8 @@ def test_what_would_only_show_at_the_first_sale_is_reported(told, change, said):
 def test_the_check_digit_of_a_gstin():
     """Published numbers, and every slip of one character in one of them."""
     good = "27AAPFU0939F1ZV"
-    assert invoices.is_gstin(good) and invoices.is_gstin("12AAACI1681G1Z0")
-    assert not invoices.is_gstin(good[:-1]) and not invoices.is_gstin("27AAPFU0939F1Z-")
+    assert gst.is_gstin(good) and gst.is_gstin("12AAACI1681G1Z0")
+    assert not gst.is_gstin(good[:-1]) and not gst.is_gstin("27AAPFU0939F1Z-")
     slips = [good[:i] + c + good[i + 1:] for i in range(15)
              for c in "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ" if c != good[i]]
-    assert len(slips) == 525 and not any(invoices.is_gstin(s) for s in slips)
+    assert len(slips) == 525 and not any(gst.is_gstin(s) for s in slips)

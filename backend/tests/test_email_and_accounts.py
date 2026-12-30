@@ -45,7 +45,7 @@ def _link_token(msg, path):
 
 def _signup(client, names, name, email):
     names.append(name)
-    return client.post("/api/auth/signup", json={"username": name, "password": PASSWORD,
+    return client.post("/api/auth/signup", json={"accept_terms": True, "username": name, "password": PASSWORD,
                                                  "email": email})
 
 
@@ -240,8 +240,8 @@ def test_signup_needs_the_robot_check_when_it_is_on(client, mail, monkeypatch):
     monkeypatch.setattr(captcha, "_post", lambda d: seen.append(d) or {"success": d["response"] == "good"})
     assert client.get("/api/health").json()["turnstile_site_key"] == "site"
     assert _signup(client, names, "robot1", "").status_code == 400
-    bad = client.post("/api/auth/signup", json={"username": "robot2", "password": PASSWORD, "captcha": "bad"})
+    bad = client.post("/api/auth/signup", json={"accept_terms": True, "username": "robot2", "password": PASSWORD, "captcha": "bad"})
     assert bad.status_code == 400
     names.append("human1")
-    ok = client.post("/api/auth/signup", json={"username": "human1", "password": PASSWORD, "captcha": "good"})
+    ok = client.post("/api/auth/signup", json={"accept_terms": True, "username": "human1", "password": PASSWORD, "captcha": "good"})
     assert ok.status_code == 200 and seen[-1]["secret"] == "secret"

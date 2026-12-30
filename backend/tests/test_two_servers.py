@@ -142,7 +142,7 @@ class Site:
         name = f"person{self.people}"
         r = (server or self.a).ask("POST", "/api/auth/signup",
                                    {"X-Forwarded-For": f"203.0.113.{self.people}"},
-                                   json={"username": name, "password": PASSWORD})
+                                   json={"accept_terms": True, "username": name, "password": PASSWORD})
         return {"Authorization": "Bearer " + r["token"]}, name
 
 
@@ -304,7 +304,7 @@ def test_free_credits_cannot_be_spent_twice_by_using_both(site):
 def test_new_accounts_from_one_address_are_limited_over_both_together(site):
     here = {"X-Forwarded-For": "198.51.100.7"}
     codes = [s.ask("POST", "/api/auth/signup", here, ok=False,
-                   json={"username": f"many{i}", "password": PASSWORD}).status_code
+                   json={"accept_terms": True, "username": f"many{i}", "password": PASSWORD}).status_code
              for i, s in enumerate([site.a, site.b] * 4)]
     assert codes == [200] * 5 + [429] * 3
 
@@ -347,7 +347,8 @@ def test_odd_characters_are_an_answer_and_not_a_server_error(site):
     who, _ = site.account()
     ds = _upload(site.b, who)
     nul, half = "a\\u0000b", "a\\ud83d"
-    asked = [(path, '{"%s": "%s", "password": "%s"}' % (field, bad, bad)) for bad in (nul, half)
+    asked = [(path, '{"%s": "%s", "password": "%s", "accept_terms": true}' % (field, bad, bad))
+             for bad in (nul, half)
              for path, field in (("/api/auth/login", "username"), ("/api/auth/signup", "username"),
                                  ("/api/rag/kb", "name"), (f"/api/chat/{ds}", "message"),
                                  ("/api/billing/upi", "utr"))]

@@ -10,7 +10,12 @@ interface Account {
   data_ttl_days: number
   support_email: string
   connector: Connector | null
+  email: { address: string; verified: boolean; can_send: boolean } | null
+  credits: { paid: number }
 }
+
+const input =
+  'w-full rounded-lg border border-edge bg-panel2 px-3 py-2 text-sm text-ink outline-none focus:border-accent'
 
 interface Connector {
   url: string
@@ -145,6 +150,129 @@ function ClaudeConnector({ connector }: { connector: Connector }) {
   )
 }
 
+function EmailAddress({ email }: { email: NonNullable<Account['email']> }) {
+  const [address, setAddress] = useState(email.address)
+  const [next, setNext] = useState('')
+  const [password, setPassword] = useState('')
+  const [error, setError] = useState('')
+  const [note, setNote] = useState('')
+  const [busy, setBusy] = useState(false)
+  const change = async (e: FormEvent) => {
+    e.preventDefault()
+    setError('')
+    setNote('')
+    setBusy(true)
+    try {
+      const r = await apiPost<{ changed: boolean; email?: string; sent_to?: string }>('/api/account/email', {
+        email: next,
+        password,
+      })
+      if (r.changed) setAddress(r.email ?? next)
+      setNote(
+        r.changed
+          ? 'Email address changed.'
+          : `We sent a link to ${r.sent_to}. The address changes when you open it, within 48 hours.`,
+      )
+      setNext('')
+      setPassword('')
+    } catch (err) {
+      setError((err as Error).message)
+    } finally {
+      setBusy(false)
+    }
+  }
+  return (
+    <Panel title="Email address" subtitle="For receipts and for a forgotten password">
+      <form onSubmit={change} className="space-y-3" data-testid="email">
+        <p className="text-xs text-mute">
+          {address ? (
+            <>
+              Now: <span className="break-all text-ink">{address}</span>
+              {!email.verified && address === email.address && ' (not confirmed yet)'}
+            </>
+          ) : (
+            'No address yet: a forgotten password cannot be reset by email.'
+          )}
+        </p>
+        <input
+          className={input}
+          type="email"
+          placeholder="New email address"
+          autoComplete="email"
+          value={next}
+          onChange={(e) => setNext(e.target.value)}
+          required
+        />
+        <input
+          className={input}
+          type="password"
+          placeholder="Your password"
+          autoComplete="current-password"
+          value={password}
+          onChange={(e) => setPassword(e.target.value)}
+          required
+        />
+        {error && <p className="text-xs text-rose">{error}</p>}
+        {note && <p className="text-xs text-teal">{note}</p>}
+        <button
+          disabled={busy}
+          className="rounded-lg bg-accent px-4 py-2 text-xs font-semibold text-white disabled:opacity-50"
+        >
+          {busy ? 'Changing…' : 'Change email address'}
+        </button>
+      </form>
+    </Panel>
+  )
+}
+
+function DeleteAccount({ bought }: { bought: number }) {
+  const [password, setPassword] = useState('')
+  const [error, setError] = useState('')
+  const [busy, setBusy] = useState(false)
+  const remove = async (e: FormEvent) => {
+    e.preventDefault()
+    if (!window.confirm('Delete your account and everything in it? This cannot be undone.')) return
+    setError('')
+    setBusy(true)
+    try {
+      await apiPost('/api/account/delete', { password })
+      setToken('')
+      window.location.href = '/'
+    } catch (err) {
+      setError((err as Error).message)
+      setBusy(false)
+    }
+  }
+  return (
+    <Panel title="Delete account" subtitle="At once, and for good">
+      <form onSubmit={remove} className="space-y-3" data-testid="delete-account">
+        <p className="text-xs text-mute">
+          Every dataset, document and knowledge base of yours is deleted. Invoices are kept, as tax rules ask.{' '}
+          {bought > 0 && (
+            <span className="text-amber">Your {bought.toLocaleString()} bought credits are lost with it.</span>
+          )}
+        </p>
+        <input
+          className={input}
+          type="password"
+          placeholder="Your password, to be sure"
+          autoComplete="current-password"
+          value={password}
+          onChange={(e) => setPassword(e.target.value)}
+          required
+        />
+        {error && <p className="text-xs text-rose">{error}</p>}
+        <button
+          disabled={busy}
+          className="rounded-lg border border-rose/50 px-4 py-2 text-xs font-semibold text-rose hover:bg-rose/10 disabled:opacity-50"
+        >
+          {busy ? 'Deleting…' : 'Delete my account'}
+        </button>
+      </form>
+    </Panel>
+  )
+}
+
 export default function AccountPage() {
   const [acc, setAcc] = useState<Account | null>(null)
   const [error, setError] = useState('')
@@ -184,14 +312,12 @@ export default function AccountPage() {
     }
   }
 
-  const input =
-    'w-full rounded-lg border border-edge bg-panel2 px-3 py-2 text-sm text-ink outline-none focus:border-accent'
   const pct =
     acc?.usage && acc.usage.quota_mb ? Math.min(100, (acc.usage.used_mb / acc.usage.quota_mb) * 100) : 0
 
   return (
     <div className="page">
-      <PageHeader title="Account" subtitle="Your storage, limits and password" />
+      <PageHeader title="Account" subtitle="Your storage, sign-in and data" />
       {error && <ErrorBox message={error} />}
       {!acc && !error && <Spinner label="Loading account…" />}
       {acc && (
@@ -275,7 +401,9 @@ export default function AccountPage() {
             </Panel>
           )}
 
+          {acc.has_password && acc.email && <EmailAddress email={acc.email} />}
           {acc.connector && <ClaudeConnector connector={acc.connector} />}
+          {acc.has_password && <DeleteAccount bought={acc.credits.paid} />}
         </div>
       )}
     </div>

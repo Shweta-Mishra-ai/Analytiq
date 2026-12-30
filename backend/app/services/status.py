@@ -67,7 +67,7 @@ _TOGETHER = (
 def _quiet_mistakes() -> List[str]:
     """Settings that are accepted and then do not do what was meant: found
     out by a client, or in the accounts at the end of the month."""
-    from app.services import billing, emails, invoices
+    from app.services import billing, emails, gst
     out: List[str] = []
 
     def filled(name: str) -> bool:
@@ -101,9 +101,12 @@ def _quiet_mistakes() -> List[str]:
                                                           if len(unnamed) > 1 else unnamed)
                    + (" are" if len(unnamed) > 1 else " is") + " not set. The contact and policy "
                    "pages say so to buyers, and payment providers check those pages.")
-    if config.gstin and not invoices.is_gstin(config.gstin):
+    if config.gstin and not gst.is_gstin(config.gstin):
         out.append(f"GSTIN {config.gstin} is not a valid number (its check digit does not fit): "
                    "a character is missing or mistyped. It is printed on every tax invoice.")
+    if config.gstin and not config.invoice_sac:
+        out.append("GSTIN is set without INVOICE_SAC, so tax invoices do not say which service "
+                   "was sold. Ask your accountant for the SAC code to print.")
     longest = len(config.invoice_prefix) + len("-2627-00001")
     if config.gstin and longest > 16:
         out.append(f"INVOICE_PREFIX makes invoice numbers of {longest} characters. On a tax "

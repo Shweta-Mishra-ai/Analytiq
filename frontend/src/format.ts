@@ -16,3 +16,15 @@ export function pValue(p: number, name = 'p'): string {
 export function change(v: number | null | undefined, digits = 1): string {
   return v == null ? '—' : `${v > 0 ? '+' : ''}${v.toFixed(digits)}%`
 }
+
+// Whole amounts without decimals, others with both: ₹199, ₹2.50.
+const price = (hundredths: number, locale: string) =>
+  (hundredths / 100)
+    .toLocaleString(locale, { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+    .replace(/\.00$/, '')
+export const inr = (paise: number) => '₹' + price(paise, 'en-IN')
+export const usd = (cents: number) => '$' + price(cents, 'en-US')
+
+/** A price, given in the currency's hundredths. */
+export const money = (amount: number, currency: string) =>
+  currency === 'INR' ? inr(amount) : currency === 'USD' ? usd(amount) : `${currency} ${amount / 100}`

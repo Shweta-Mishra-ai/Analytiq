@@ -27,7 +27,8 @@ export function VerifyEmailPage() {
       {state === 'working' && <p>Confirming…</p>}
       {state === 'done' && (
         <p data-testid="verified">
-          Your email address is confirmed and your free daily credits are switched on.{' '}
+          Your email address is confirmed. Free daily credits, password links and receipts go
+          with it from now on.{' '}
           <Link to="/" className="font-semibold text-accent">
             Go to the app
           </Link>

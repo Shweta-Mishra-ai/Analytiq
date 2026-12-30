@@ -12,13 +12,14 @@ import logging
 import base64
 import hashlib
 import hmac
+import json
 import os
 import pickle
 import re
 import secrets
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional
 
 from app.config import config
@@ -51,6 +52,8 @@ class User:
     # When the owner accepted the Terms and Privacy Policy at sign-up (0 for
     # accounts an admin made, which accept them by contract instead).
     terms_accepted_at: float = 0.0
+    # What their invoices say about them (services/gst.py: buyer).
+    billing: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -63,6 +66,8 @@ class PublicUser:
     connector_key_at: float = 0.0      # 0 when there is no connector key
     email: str = ""
     email_verified: bool = True
+    terms_accepted_at: float = 0.0
+    billing: dict = field(default_factory=dict)
 
 
 CONNECTOR_KEY_PREFIX = "aqk-"
@@ -97,7 +102,9 @@ def _public(user: "User") -> PublicUser:
                       float(getattr(user, "connector_key_at", 0.0) or 0.0)
                       if getattr(user, "connector_key_hash", b"") else 0.0,
                       str(getattr(user, "email", "") or ""),
-                      getattr(user, "email_verified", None) is not False)
+                      getattr(user, "email_verified", None) is not False,
+                      float(getattr(user, "terms_accepted_at", 0.0) or 0.0),
+                      dict(getattr(user, "billing", None) or {}))
 
 
 def _hash_password(password: str, salt: bytes) -> bytes:
@@ -347,6 +354,15 @@ class UserStore:
             self._save()
             return _public(user)
 
+    def set_billing(self, username: str, details: dict) -> None:
+        """What the account's next invoices say about the buyer."""
+        with self._lock:
+            user = self._users.get(username.strip().lower())
+            if user is None:
+                raise ValueError("No such user")
+            user.billing = dict(details)
+            self._save()
+
     def password_changed_at(self, username: str) -> float:
         with self._lock:
             user = self._users.get(username.strip().lower())
@@ -412,7 +428,8 @@ class SqlUserStore:
                     connector_key_hash=bytes(row.connector_key_hash or b""),
                     connector_key_at=row.connector_key_at or 0.0,
                     email=row.email or "", email_verified=row.email_verified,
-                    terms_accepted_at=row.terms_accepted_at or 0.0)
+                    terms_accepted_at=row.terms_accepted_at or 0.0,
+                    billing=json.loads(row.billing or "{}"))
 
     @classmethod
     def row_of(cls, user: User) -> dict:
@@ -427,7 +444,12 @@ class SqlUserStore:
                 "connector_key_at": float(getattr(user, "connector_key_at", 0.0) or 0.0),
                 "email": email, "email_key": cls._email_key(email) if email else None,
                 "email_verified": getattr(user, "email_verified", None),
-                "terms_accepted_at": getattr(user, "terms_accepted_at", 0.0) or None}
+                "terms_accepted_at": getattr(user, "terms_accepted_at", 0.0) or None,
+                "billing": cls._billing(getattr(user, "billing", None))}
+
+    @staticmethod
+    def _billing(details: Optional[dict]) -> Optional[str]:
+        return json.dumps(details, ensure_ascii=False) if details else None
 
     @staticmethod
     def _email_key(email: str) -> Optional[str]:
@@ -555,6 +577,9 @@ class SqlUserStore:
                                         email_verified=verified))
         except IntegrityError:
             raise ValueError("An account with that email address already exists")
+
+    def set_billing(self, username: str, details: dict) -> None:
+        self._update(username, billing=self._billing(details))
 
     def password_changed_at(self, username: str) -> float:
         row = self._row(username)

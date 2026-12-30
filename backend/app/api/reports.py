@@ -65,35 +65,16 @@ def _df_or_404(owner: str, ds_id: str):
     return df
 
 
-_FORMULA_LEADS = ("=", "+", "-", "@", "\t", "\r")
-
-
 def _neutralise_formulas(df):
-    """A copy of `df` whose text cells cannot run as spreadsheet formulas.
-
-    The exported file is opened in Excel or Sheets, which evaluate any cell
-    beginning with = + - or @ — so an uploaded value like
-    =HYPERLINK("http://…") becomes a live link or command in the recipient's
-    spreadsheet. A leading apostrophe is the standard defence: the
-    spreadsheet shows the text as typed and runs nothing. Only text cells
-    are touched, and a value that is just a number ("-5") is left alone.
-    """
+    """A copy of `df` whose text cells cannot run as spreadsheet formulas."""
     import pandas as pd
     from app.services.dtypes import is_text_dtype
-
-    def fix(v):
-        if isinstance(v, str) and v.startswith(_FORMULA_LEADS):
-            try:
-                float(v)
-                return v
-            except ValueError:
-                return "'" + v
-        return v
+    from app.services.serialize import spreadsheet_text
 
     out = df.copy()
     for col in out.columns:
         if is_text_dtype(out[col]) or pd.api.types.is_object_dtype(out[col]):
-            out[col] = out[col].map(fix)
+            out[col] = out[col].map(spreadsheet_text)
     return out
 
 

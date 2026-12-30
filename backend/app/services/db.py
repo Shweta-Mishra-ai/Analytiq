@@ -124,6 +124,7 @@ users = Table(
     Column("email_key", String(320), nullable=True),
     Column("email_verified", Boolean, nullable=True),
     Column("terms_accepted_at", Float, nullable=True),
+    Column("billing", Text, nullable=True),            # JSON: gst.buyer()
 )
 Index("users_email_key", users.c.email_key, unique=True)
 
@@ -215,6 +216,7 @@ invoices = Table(
     Column("taxable", Integer, nullable=False),
     Column("gst", Integer, nullable=False),
     Column("gstin", String(20), nullable=False, default=""),
+    Column("details", Text, nullable=True),            # JSON: seller, buyer, taxes
 )
 Index("invoices_user", invoices.c.username, invoices.c.issued_at)
 

@@ -27,7 +27,8 @@ from app.config import config
 from app.api import (admin, advanced_analytics, analytics, billing, charts, chat, datasets, ml,
                      reports)
 from app.services import links
-from app.services.auth import AuthMiddleware, current_owner, is_admin
+from app.services.auth import (AuthMiddleware, current_owner, is_admin, password_was_right,
+                               start_password_check)
 from app.services.callers import address_key, caller_key, client_ip, network_of
 from app.services.dataset_store import DatasetGone
 from app.services.incoming import IncomingMiddleware, invalid_request
@@ -193,7 +194,7 @@ class LoginRequest(BaseModel):
 
 
 @app.post("/api/auth/login")
-def login(req: LoginRequest):
+def login(req: LoginRequest, request: Request):
     """Exchange a client's username/password for their scoped bearer
     token. In single-user open mode (no admin key set, no accounts
     created yet) auth is bypassed entirely and this endpoint is unused
@@ -204,23 +205,17 @@ def login(req: LoginRequest):
     stalling every other request for the duration — a login flood was a
     cheap way to freeze the server."""
     from fastapi import HTTPException
-    from app.services.auth import login_throttle
     from app.services.auth import setup_required
     from app.services.tokens import issue_token
     if setup_required():
         raise HTTPException(
             503, "This server is not set up yet: its administrator must set "
                  "APP_ADMIN_KEY and create your account.")
-    wait = login_throttle.attempt(req.username)
-    if wait:
-        raise HTTPException(
-            429, f"Too many failed sign-in attempts. Try again in {wait} s.",
-            headers={"Retry-After": str(wait)})
+    start_password_check(req.username, request)
     user = user_store.verify(req.username, req.password)
     if not user:
-        # The attempt is already counted as a failure.
         raise HTTPException(401, "Wrong username or password")
-    login_throttle.record_success(req.username)
+    password_was_right(req.username, request)
     return {"token": issue_token(user.username), "username": user.username,
             "is_admin": user.is_admin}
 
@@ -231,6 +226,7 @@ class SignupRequest(BaseModel):
     password: str
     email: str = ""
     captcha: str = ""
+    accept_terms: bool = False
 
 
 # New accounts from one address an hour. Each comes with free daily credits,
@@ -251,6 +247,9 @@ def signup(req: SignupRequest, request: Request):
     if setup_required():
         raise HTTPException(503, "This server is not set up yet: its administrator "
                                  "must set APP_ADMIN_KEY.")
+    if not req.accept_terms:
+        raise HTTPException(422, "Please accept the Terms and the Privacy Policy to create "
+                                 "an account.")
     from app.services import emails
     verify = emails.verification_required()
     email = req.email.strip()
@@ -265,7 +264,8 @@ def signup(req: SignupRequest, request: Request):
                                  "Try again in an hour.", headers={"Retry-After": "3600"})
     try:
         user = open_account(req.username, req.password, network=network_of(ip), email=email,
-                            email_verified=False if verify else None)
+                            email_verified=False if verify else None,
+                            terms_accepted_at=time.time())
     except ValueError as e:
         raise HTTPException(422, str(e))
     logger.info("account created by sign-up: %s", user.username)
@@ -312,6 +312,9 @@ class TokenRequest(BaseModel):
 def verify_email(req: TokenRequest):
     from fastapi import HTTPException
     from app.services.tokens import verify_purpose_token
+    change = verify_purpose_token(req.token, "email")
+    if change:
+        return _use_new_address(change)
     claims = verify_purpose_token(req.token, "verify")
     user = user_store.get(claims["u"]) if claims else None
     # The link names the address it was sent to: after a change of address
@@ -413,24 +416,104 @@ def change_password(req: ChangePasswordRequest, request: Request):
     """Change the signed-in client's own password. Every other session of
     theirs is signed out; the answer carries a fresh token for this one."""
     from fastapi import HTTPException
-    from app.services.auth import _open_mode, login_throttle
     from app.services.tokens import issue_token
-    username = current_owner(request)
-    if _open_mode() or not user_store.exists(username):
-        raise HTTPException(400, "This sign-in has no password to change.")
-    wait = login_throttle.attempt(username)
-    if wait:
-        raise HTTPException(429, f"Too many failed attempts. Try again in {wait} s.",
-                            headers={"Retry-After": str(wait)})
-    if not user_store.verify(username, req.current_password):
-        raise HTTPException(403, "The current password is not right.")
-    login_throttle.record_success(username)
+    username = _with_password(request, req.current_password)
     try:
         user_store.set_password(username, req.new_password)
     except ValueError as e:
         raise HTTPException(422, str(e))
     logger.info("password changed for %s", username)
     return {"token": issue_token(username), "username": username}
+
+
+def _with_password(request: Request, password: str) -> str:
+    """The signed-in client's name, once they have given their password
+    again: a browser left open is not enough for what cannot be undone."""
+    from fastapi import HTTPException
+    from app.services.auth import _open_mode
+    username = current_owner(request)
+    if _open_mode() or not user_store.exists(username):
+        raise HTTPException(400, "This sign-in has no account of its own.")
+    start_password_check(username, request)
+    if not user_store.verify(username, password):
+        raise HTTPException(403, "The current password is not right.")
+    password_was_right(username, request)
+    return username
+
+
+class ChangeEmailRequest(BaseModel):
+    email: str
+    password: str
+
+
+@app.post("/api/account/email")
+def change_email(req: ChangeEmailRequest, request: Request):
+    """Use another email address. Where mail is set up it changes once the
+    link sent to the new address is opened: a typing mistake would otherwise
+    lock the owner out of password resets, and of free credits."""
+    from fastapi import HTTPException
+    from app.services import emails
+    from app.services.tokens import issue_purpose_token
+    username = _with_password(request, req.password)
+    email, user = emails.check_address(req.email), user_store.get(username)
+    if email == user.email:
+        raise HTTPException(422, "That is the address your account has now.")
+    if not emails.enabled():
+        try:
+            user_store.set_email(username, email, None)
+        except ValueError as e:
+            raise HTTPException(422, str(e))
+        return {"changed": True, "email": email}
+    other = user_store.find_by_email(email)
+    if other is not None and other.username != username:
+        raise HTTPException(422, "An account with that email address already exists")
+    if not signup_limiter.allow("email:" + username):
+        raise HTTPException(429, "Several emails were already sent; check your inbox and "
+                                 "spam folder, or try again in an hour.")
+    base = links.for_email(request.headers, request.url.scheme)
+    tok = issue_purpose_token("email", username, 48 * 3600, e=email, old=user.email,
+                              c=user.created_at)
+    emails.send_new_address(email, username, f"{base}/verify-email?token={tok}")
+    return {"changed": False, "sent_to": email}
+
+
+def _use_new_address(claims: dict) -> dict:
+    """The link sent to a new address was opened. It works once, and only for
+    the account, with the address, that asked for it."""
+    from fastapi import HTTPException
+    from app.services import emails
+    user = user_store.get(claims["u"])
+    if user is None or (claims.get("c"), claims.get("old")) != (user.created_at, user.email):
+        raise HTTPException(400, "This link is invalid, expired or already used. Ask for a "
+                                 "new one on your Account page.")
+    try:
+        user_store.set_email(user.username, claims["e"], True)
+    except ValueError as e:                 # taken by another account meanwhile
+        raise HTTPException(422, str(e))
+    logger.info("email address changed for %s", user.username)
+    if user.email:
+        emails.send_later("the change of address to the old one", lambda: emails.tell_old_address(
+            user.email, user.username, claims["e"]))
+    return {"verified": True, "username": user.username}
+
+
+class DeleteAccountRequest(BaseModel):
+    password: str
+
+
+@app.post("/api/account/delete")
+def delete_account(req: DeleteAccountRequest, request: Request):
+    """Delete the signed-in client's own account and everything in it."""
+    from app.services import emails
+    from app.services.accounts import close_account
+    username = _with_password(request, req.password)
+    email = user_store.get(username).email
+    close_account(username)
+    logger.info("account deleted by its owner: %s", username)
+    if email and emails.enabled():
+        emails.send_later("the notice of a deleted account",
+                          lambda: emails.send_account_deleted(email, username))
+    return {"deleted": True}
 
 
 @app.get("/api/account")

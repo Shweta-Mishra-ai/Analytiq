@@ -11,6 +11,7 @@ import { useEffect, useState, type ReactNode } from 'react'
 import { Link, NavLink } from 'react-router-dom'
 import { Database } from 'lucide-react'
 import { apiGet } from '../api/client'
+import { inr, usd } from '../format'
 
 interface Business {
   name: string
@@ -22,7 +23,23 @@ interface Plans {
   packs: { id: string; name: string; credits: number; inr: number; usd: number }[]
   costs: { action: string; label: string; credits: number }[]
   free_daily: number
+  providers: { razorpay: boolean; stripe: boolean; paypal: boolean; upi: boolean }
 }
+
+/** When the texts of the Terms and the Privacy Policy last changed. */
+const UPDATED = '30 December 2026'
+
+function usePlans(): Plans | null {
+  const [plans, setPlans] = useState<Plans | null>(null)
+  useEffect(() => {
+    apiGet<Plans>('/api/billing/plans').then(setPlans).catch(() => {})
+  }, [])
+  return plans
+}
+
+/** "a, b or c" */
+const either = (parts: (string | false | undefined)[]) =>
+  parts.filter(Boolean).join(', ').replace(/, ([^,]*)$/, ' or $1')
 
 function useBusiness(): Business {
   const [b, setB] = useState<Business>({ name: '', address: '', phone: '', email: '' })
@@ -92,10 +109,14 @@ function Who() {
 }
 
 export function PricingPage() {
-  const [plans, setPlans] = useState<Plans | null>(null)
-  useEffect(() => {
-    apiGet<Plans>('/api/billing/plans').then(setPlans).catch(() => {})
-  }, [])
+  const plans = usePlans()
+  const on = plans?.providers
+  const ways = either([
+    on?.razorpay && 'by UPI, card, netbanking or wallet through Razorpay',
+    on?.stripe && 'by card through Stripe',
+    on?.paypal && 'with PayPal',
+    on?.upi && 'by a UPI transfer to us',
+  ])
   return (
     <PublicShell title="Pricing">
       <p>
@@ -111,8 +132,7 @@ export function PricingPage() {
             <div className="t-metric mt-2 text-3xl text-ink">{p.credits}</div>
             <div className="text-xs text-mute">credits</div>
             <div className="mt-3 text-ink">
-              ₹{(p.inr / 100).toLocaleString('en-IN')}{' '}
-              <span className="text-faint">· ${(p.usd / 100).toFixed(2)}</span>
+              {inr(p.inr)} <span className="text-faint">· {usd(p.usd)}</span>
             </div>
           </div>
         ))}
@@ -125,10 +145,16 @@ export function PricingPage() {
           </li>
         ))}
       </ul>
-      <p>
-        Pay by UPI, card, netbanking or wallet (Razorpay, in rupees), by card through Stripe, or
-        with PayPal. Prices include applicable taxes unless the invoice says otherwise.
-      </p>
+      {plans && (
+        <p>
+          {ways
+            ? `Pay ${ways}. `
+            : 'Online payment is not switched on yet; write to us to buy credits. '}
+          The credits are in your account as soon as the payment is confirmed
+          {on?.upi && ' (a UPI transfer is checked by hand, usually within a working day)'}. Prices
+          include applicable taxes.
+        </p>
+      )}
     </PublicShell>
   )
 }
@@ -136,6 +162,7 @@ export function PricingPage() {
 export function TermsPage() {
   return (
     <PublicShell title="Terms of Service">
+      <p className="text-xs text-mute">Last changed on {UPDATED}.</p>
       <p>
         These terms are an agreement between you and <Who /> (&quot;we&quot;), which operates
         Analytiq. By creating an account you accept them.
@@ -176,8 +203,8 @@ export function TermsPage() {
       </p>
       <H>Changes and law</H>
       <p>
-        We may update these terms and will show the new date here. These terms are governed by
-        the laws of India.
+        We may update these terms; the date at the top says when they last changed. These terms
+        are governed by the laws of India.
       </p>
     </PublicShell>
   )
@@ -185,41 +212,52 @@ export function TermsPage() {
 
 export function PrivacyPage() {
   const b = useBusiness()
+  const on = usePlans()?.providers
+  const providers = [on?.razorpay && 'Razorpay', on?.stripe && 'Stripe', on?.paypal && 'PayPal'].filter(Boolean)
   return (
     <PublicShell title="Privacy Policy">
+      <p className="text-xs text-mute">Last changed on {UPDATED}.</p>
       <p>
         <Who /> operates Analytiq and is responsible for the personal data described here, in
         line with India&apos;s Digital Personal Data Protection Act, 2023.
       </p>
       <H>What we collect</H>
       <ul className="list-disc pl-5">
-        <li>Account details: username, email address and a salted hash of your password.</li>
+        <li>Account details: username, email address, a salted hash of your password and when you
+          accepted the terms.</li>
+        <li>Billing details you enter for your invoices: name, address, State and GSTIN.</li>
         <li>The files you upload and the results computed from them.</li>
-        <li>Payment records: amount, pack and the payment provider&apos;s reference. Card,
-          UPI and bank details are handled by the payment provider and never reach us.</li>
-        <li>Technical logs (time, page, error references) used to keep the service working.</li>
+        <li>Payment records: amount, pack and the payment&apos;s reference. Card and bank details
+          are handled by the payment provider and never reach us.</li>
+        <li>The internet address an account is opened from, to share out free credits fairly and
+          to stop abuse.</li>
+        <li>Technical logs (time, page, internet address, error references) used to keep the
+          service working.</li>
       </ul>
       <H>How we use it</H>
       <p>
         Only to run the service for you, process payments, prevent abuse and answer support
-        requests. We do not sell your data or use it for advertising, and we do not use your
-        files to train models.
+        requests. We do not sell your data or use it for advertising, and a model trained on your
+        files is yours alone.
       </p>
       <H>Who else handles it</H>
       <p>
-        Payment providers (Razorpay, Stripe, PayPal) for payments, and our hosting provider. If
-        AI features are switched on, the parts of your data needed to answer a question may be
-        sent to the AI provider used for that answer.
+        Our hosting provider{providers.length > 0 && `, the payment provider you choose (${either(providers)})`},
+        the mail service that delivers our emails and, where the sign-up form has a robot check,
+        Cloudflare. If AI features are switched on, the parts of your data needed to answer a
+        question may be sent to the AI provider used for that answer.
       </p>
       <H>How long we keep it</H>
       <p>
-        Uploaded files are deleted automatically after the retention period shown on the upload
-        page, or when you delete them. Deleting your account deletes all of your files. Payment
-        records are kept as long as tax law requires.
+        Uploaded files are kept until you delete them, or for the period your Account page
+        shows. You can delete your account there too, and all of your files with it. Copies in
+        our backups go as those are replaced. Invoices and payment records are kept as long as tax
+        law requires.
       </p>
       <H>Your rights</H>
       <p>
-        You can access, correct or delete your data, and withdraw consent, by writing to{' '}
+        You can see, correct and delete your data yourself, on your Account and Billing pages.
+        For anything else, or to withdraw consent, write to{' '}
         {b.email || <Missing what="SUPPORT_EMAIL" />}. We reply within 30 days.
       </p>
     </PublicShell>

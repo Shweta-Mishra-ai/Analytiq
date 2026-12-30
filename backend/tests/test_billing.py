@@ -183,28 +183,28 @@ def test_mcp_report_tool_is_charged(world, hr_csv_bytes, client):
 
 def test_signup_creates_an_account_with_free_credits(client, world):
     world("someone_existing")         # sign-in mode on
-    r = client.post("/api/auth/signup", json={"username": "newbie", "password": PASSWORD,
+    r = client.post("/api/auth/signup", json={"accept_terms": True, "username": "newbie", "password": PASSWORD,
                                               "email": "n@example.com"})
     assert r.status_code == 200, r.text
     h = {"Authorization": "Bearer " + r.json()["token"]}
     assert client.get("/api/account", headers=h).json()["credits"]["free_left"] == 5
     assert user_store.get("newbie").email == "n@example.com"
-    dup = client.post("/api/auth/signup", json={"username": "newbie", "password": PASSWORD})
+    dup = client.post("/api/auth/signup", json={"accept_terms": True, "username": "newbie", "password": PASSWORD})
     assert dup.status_code == 422
 
 
 def test_signup_is_rate_limited_per_address(client, world):
     world("someone_existing2")
-    codes = [client.post("/api/auth/signup", json={"username": f"x{i}a", "password": "x"}).status_code
+    codes = [client.post("/api/auth/signup", json={"accept_terms": True, "username": f"x{i}a", "password": "x"}).status_code
              for i in range(5)]
     assert all(c == 422 for c in codes)       # bad passwords, but counted
-    r = client.post("/api/auth/signup", json={"username": "newbie2", "password": PASSWORD})
+    r = client.post("/api/auth/signup", json={"accept_terms": True, "username": "newbie2", "password": PASSWORD})
     assert r.status_code == 429
 
 
 def test_signup_can_be_switched_off(client, world, monkeypatch):
     monkeypatch.setattr(config, "signup_enabled", False)
-    r = client.post("/api/auth/signup", json={"username": "newbie", "password": PASSWORD})
+    r = client.post("/api/auth/signup", json={"accept_terms": True, "username": "newbie", "password": PASSWORD})
     assert r.status_code == 403
 
 
@@ -427,6 +427,7 @@ def test_a_purchase_gets_one_numbered_invoice_with_gst_shown(client, world, fake
     monkeypatch.setattr(config, "gstin", "27ABCDE1234F1Z5")
     monkeypatch.setattr(config, "gst_rate", 18.0)
     h = world("inv_user")
+    client.post("/api/billing/details", headers=h, json={"state": "27"})
     assert _buy_with_razorpay(client, h, fake).status_code == 200
     # Confirmed twice (return + webhook): still one invoice.
     _buy_with_razorpay(client, h, fake)
@@ -438,7 +439,7 @@ def test_a_purchase_gets_one_numbered_invoice_with_gst_shown(client, world, fake
     pdf = client.get("/api/billing/invoices/" + invs[0]["number"], headers=h)
     assert pdf.status_code == 200 and pdf.content[:4] == b"%PDF"
     text = "".join(pg.extract_text() for pg in pypdf.PdfReader(io.BytesIO(pdf.content)).pages)
-    assert "Tax Invoice" in text and "27ABCDE1234F1Z5" in text and "199.00" in text
+    assert "Tax invoice" in text and "27ABCDE1234F1Z5" in text and "199.00" in text
     other = world("inv_other")
     assert client.get("/api/billing/invoices/" + invs[0]["number"], headers=other).status_code == 404
 
@@ -559,3 +560,26 @@ def test_a_reported_upi_payment_alerts_the_operator(client, world, monkeypatch):
     client.post("/api/billing/upi", headers=h, json={"pack": "starter", "utr": "712345678904"})
     assert len(sent) == 1 and sent[0]["To"] == "owner@example.com"
     assert "712345678904" in sent[0].get_content()
+
+
+def test_a_upi_payment_can_be_scanned_for_the_exact_amount(client, monkeypatch):
+    """Each pack has its payment link as a QR code. The pictures were read
+    back with two QR readers when this was written; here: the three corner
+    marks are where scanners look for them, inside a white margin."""
+    import re
+    monkeypatch.setattr(config, "upi_id", "shop@okaxis")
+    monkeypatch.setattr(config, "upi_payee_name", "आशा Traders & Co")
+    upi = client.get("/api/billing/plans").json()["upi"]
+    assert sorted(upi["codes"]) == sorted(upi["links"]) == ["business", "pro", "starter"]
+    assert len(set(upi["codes"].values())) == 3
+    assert "am=199.00" in upi["links"]["starter"] and "am=1499.00" in upi["links"]["business"]
+    for picture in upi["codes"].values():
+        size = int(re.search(r'viewBox="0 0 (\d+) ', picture).group(1))
+        dark = {(int(x), int(y)) for x, y in re.findall(r"M(\d+) (\d+)h1v1h-1z", picture)}
+        inside = range(4, size - 4)
+        assert all(x in inside and y in inside for x, y in dark)
+        for left, top in ((4, 4), (size - 11, 4), (4, size - 11)):
+            mark = ["".join("#" if (left + x, top + y) in dark else "." for x in range(7))
+                    for y in range(7)]
+            assert mark == ["#######", "#.....#", "#.###.#", "#.###.#", "#.###.#",
+                            "#.....#", "#######"]

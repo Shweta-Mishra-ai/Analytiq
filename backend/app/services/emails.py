@@ -155,6 +155,27 @@ def send_verification(to: str, username: str, link: str) -> None:
          f"did not create this account, ignore this email.\n" + _sign_off())
 
 
+def send_new_address(to: str, username: str, link: str) -> None:
+    send(to, f"Confirm your new email for {config.app_name}",
+         f"Hello {username},\n\nOpen this link to use this address for your account "
+         f"from now on:\n\n{link}\n\nThe link works for 48 hours. If you did not ask "
+         f"for this, ignore this email; nothing changes.\n" + _sign_off())
+
+
+def tell_old_address(to: str, username: str, new: str) -> None:
+    send(to, f"Your {config.app_name} email address was changed",
+         f"Hello {username},\n\nYour account now uses {new}. Password links and "
+         f"receipts go there.\n\nIf you did not change it, somebody else knows your "
+         f"password: tell us at once.\n" + _sign_off())
+
+
+def send_account_deleted(to: str, username: str) -> None:
+    send(to, f"Your {config.app_name} account was deleted",
+         f"Hello {username},\n\nYour account is deleted, with every dataset, document "
+         f"and report in it. Copies in our backups go as those are replaced. We keep "
+         f"the invoices of what you bought, as the tax rules ask.\n" + _sign_off())
+
+
 def send_password_reset(to: str, username: str, link: str) -> None:
     send(to, f"Reset your {config.app_name} password",
          f"Hello {username},\n\nSomeone (hopefully you) asked to reset the password "

@@ -51,6 +51,7 @@ def list_client_users(find: str = Query("", max_length=200), limit: int = Query(
     return {"total": total, "users": [
         {"username": u.username, "created_at": u.created_at, "is_admin": u.is_admin,
          "email": u.email, "email_verified": u.email_verified,
+         "terms_accepted_at": u.terms_accepted_at or None,
          "usage": usage[u.username], "credits": credits[u.username]} for u in users]}
 
 

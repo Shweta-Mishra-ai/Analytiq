@@ -2,7 +2,9 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { CheckCircle2, Coins, CreditCard, Infinity as InfinityIcon, Smartphone } from 'lucide-react'
 import { CREDITS_EVENT, apiBlob, apiGet, apiPost, downloadBlob } from '../api/client'
+import BillingDetails, { type Details, type Place } from '../components/BillingDetails'
 import { Badge, Btn, ErrorBox, PageHeader, Panel, Skeleton, Stat } from '../components/Ui'
+import { inr, money, usd } from '../format'
 
 interface Pack {
   id: string
@@ -43,17 +45,30 @@ interface Overview {
     tax_invoice: boolean
   }[]
   payments: { provider: string; credits: number; amount: number; currency: string; created: number; status: string }[]
-  upi: { id: string; payee: string; links: Record<string, string> } | null
+  /** `links` open a UPI app, `codes` are the same as QR codes (SVG); by pack. */
+  upi: { id: string; payee: string; links: Record<string, string>; codes: Record<string, string> } | null
   upi_requests: { id: string; pack: string; credits: number; utr: string; status: string; created: number; note: string }[]
+  details: Details
+  /** Purchases in rupees get a tax invoice, which needs the buyer's State. */
+  tax_invoices: boolean
+  places: Place[]
 }
 
-const money = (amount: number, currency: string) =>
-  currency === 'INR' ? inr(amount) : currency === 'USD' ? usd(amount) : `${currency} ${amount / 100}`
+const UPI_TONE: Record<string, 'teal' | 'rose' | 'amber'> = { approved: 'teal', rejected: 'rose', pending: 'amber' }
 
 /** Paying the business's UPI ID straight from a UPI app, then giving the
  *  reference so an admin can match it in the bank account. */
-function UpiDirect({ data, onDone }: { data: Overview; onDone: () => void }) {
-  const [packId, setPackId] = useState(data.packs[0]?.id ?? '')
+function UpiDirect({
+  data,
+  packId,
+  setPackId,
+  onDone,
+}: {
+  data: Overview
+  packId: string
+  setPackId: (id: string) => void
+  onDone: () => void
+}) {
   const [utr, setUtr] = useState('')
   const [msg, setMsg] = useState('')
   const [err, setErr] = useState('')
@@ -74,12 +89,15 @@ function UpiDirect({ data, onDone }: { data: Overview; onDone: () => void }) {
   return (
     <Panel
       title="Pay directly by UPI"
-      subtitle="Pay from any UPI app, then enter the 12-digit UPI reference (UTR). Credits are added once the payment is checked."
+      subtitle="Pay from any UPI app, then enter the 12-digit UPI reference (UTR) it shows. Credits are added once the payment is checked."
     >
       <div className="grid gap-4 md:grid-cols-2">
         <div className="space-y-2 text-sm">
-          <label className="block text-xs text-mute">Pack</label>
+          <label htmlFor="upi-pack" className="block text-xs text-mute">
+            Pack
+          </label>
           <select
+            id="upi-pack"
             value={packId}
             onChange={(e) => setPackId(e.target.value)}
             className="w-full rounded-lg border border-edge bg-panel2 px-3 py-2 text-ink"
@@ -90,16 +108,28 @@ function UpiDirect({ data, onDone }: { data: Overview; onDone: () => void }) {
               </option>
             ))}
           </select>
-          <div className="rounded-lg border border-edge bg-panel2 p-3">
-            <div className="text-xs text-mute">Pay exactly {pack ? inr(pack.inr) : ''} to</div>
-            <div className="font-data text-base text-ink" data-testid="upi-id">{upi.id}</div>
-            <div className="text-xs text-faint">{upi.payee}</div>
-            <a
-              href={upi.links[packId]}
-              className="btn-primary mt-3 inline-block rounded-lg px-3 py-1.5 text-xs font-semibold text-white md:hidden"
-            >
-              Open UPI app
-            </a>
+          <div className="flex items-center gap-4 rounded-lg border border-edge bg-panel2 p-3">
+            <img
+              src={`data:image/svg+xml,${encodeURIComponent(upi.codes[packId] ?? '')}`}
+              alt={`QR code to pay ${pack ? inr(pack.inr) : ''} by UPI`}
+              className="hidden h-40 w-40 rounded md:block"
+            />
+            <div className="min-w-0">
+              <div className="text-xs text-mute">
+                <span className="hidden md:inline">Scan the code, or pay</span>
+                <span className="md:hidden">Pay</span> exactly {pack ? inr(pack.inr) : ''} to
+              </div>
+              <div className="break-all font-data text-base text-ink" data-testid="upi-id">
+                {upi.id}
+              </div>
+              <div className="text-xs text-faint">{upi.payee}</div>
+              <a
+                href={upi.links[packId]}
+                className="btn-primary mt-3 inline-block rounded-lg px-3 py-1.5 text-xs font-semibold text-white md:hidden"
+              >
+                Open UPI app
+              </a>
+            </div>
           </div>
         </div>
         <div className="space-y-2 text-sm">
@@ -126,7 +156,7 @@ function UpiDirect({ data, onDone }: { data: Overview; onDone: () => void }) {
                       <span className="block text-rose">{r.note}</span>
                     )}
                   </span>
-                  <Badge tone={r.status === 'approved' ? 'teal' : r.status === 'rejected' ? 'rose' : 'amber'}>
+                  <Badge tone={UPI_TONE[r.status] ?? 'neutral'}>
                     {r.status === 'pending' ? 'being checked' : r.status}
                   </Badge>
                 </li>
@@ -137,6 +167,19 @@ function UpiDirect({ data, onDone }: { data: Overview; onDone: () => void }) {
       </div>
     </Panel>
   )
+}
+
+/** Payments that did not end in credits, and what the buyer should know. */
+const PAYMENTS: Record<string, { label: string; text: string }> = {
+  processing: {
+    label: 'on its way',
+    text: 'The payment is on its way. The credits are added when it arrives; you need not pay again.',
+  },
+  mismatch: {
+    label: 'being looked into',
+    text: 'The amount we received does not match the order, so no credits were added yet. We have been told and will settle it with you.',
+  },
+  failed: { label: 'not completed', text: 'This payment was not completed, so no credits were added.' },
 }
 
 /** What the server says about a payment the buyer has come back from. */
@@ -160,10 +203,6 @@ declare global {
   }
 }
 
-const inr = (paise: number) =>
-  '₹' + (paise / 100).toLocaleString('en-IN', { maximumFractionDigits: 2 })
-const usd = (cents: number) => '$' + (cents / 100).toFixed(2).replace(/\.00$/, '')
-
 function loadRazorpay(): Promise<void> {
   if (window.Razorpay) return Promise.resolve()
   return new Promise((resolve, reject) => {
@@ -182,6 +221,8 @@ export default function BillingPage() {
   const [busy, setBusy] = useState('')
   const [params, setParams] = useSearchParams()
   const handledReturn = useRef(false)
+  const [upiPack, setUpiPack] = useState('')
+  const upiPanel = useRef<HTMLDivElement>(null)
 
   const load = useCallback(async () => {
     try {
@@ -279,6 +320,17 @@ export default function BillingPage() {
     )
 
   const b = data.balance
+  const stateless = data.tax_invoices && !data.details.state
+  const details = (
+    <div className="mb-6">
+      <BillingDetails
+        details={data.details}
+        places={data.places}
+        taxed={data.tax_invoices}
+        onSaved={load}
+      />
+    </div>
+  )
   const anyProvider =
     data.providers.razorpay || data.providers.stripe || data.providers.paypal || data.providers.upi
 
@@ -333,24 +385,27 @@ export default function BillingPage() {
               <span className="text-ink2">
                 {p.credits} credits for {money(p.amount, p.currency)},{' '}
                 {new Date(p.created * 1000).toLocaleDateString()}
-                <span className="block text-xs text-mute">
-                  {p.status === 'processing'
-                    ? 'The payment is on its way. The credits are added when it arrives; you need not pay again.'
-                    : 'This payment was not completed, so no credits were added.'}
-                </span>
+                <span className="block text-xs text-mute">{(PAYMENTS[p.status] ?? PAYMENTS.failed).text}</span>
               </span>
               <Badge tone={p.status === 'processing' ? 'amber' : 'rose'}>
-                {p.status === 'processing' ? 'on its way' : 'not completed'}
+                {(PAYMENTS[p.status] ?? PAYMENTS.failed).label}
               </Badge>
             </li>
           ))}
         </ul>
       )}
 
+      {details}
+
       <Panel title="Buy credits" subtitle="One-time payment. No subscription, nothing renews.">
         {!anyProvider && (
           <p className="text-sm text-mute">
             Online payment is not switched on yet. Contact support to buy credits.
+          </p>
+        )}
+        {stateless && (
+          <p className="mb-4 text-sm text-amber">
+            Save your State under Billing details above; then you can pay in rupees.
           </p>
         )}
         <div className="grid gap-4 md:grid-cols-3">
@@ -377,15 +432,34 @@ export default function BillingPage() {
                 {inr(Math.round(p.inr / p.credits))} per credit
               </div>
               <div className="mt-4 flex flex-col gap-2">
+                {data.upi && !data.providers.razorpay && (
+                  <Btn
+                    onClick={() => {
+                      setUpiPack(p.id)
+                      upiPanel.current?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+                    }}
+                    disabled={stateless}
+                    size="sm"
+                  >
+                    <span className="inline-flex items-center gap-1.5">
+                      <Smartphone className="h-3.5 w-3.5" /> Pay by UPI · {inr(p.inr)}
+                    </span>
+                  </Btn>
+                )}
                 {data.providers.razorpay && (
-                  <Btn onClick={() => buy('razorpay', p)} disabled={!!busy} size="sm">
+                  <Btn onClick={() => buy('razorpay', p)} disabled={!!busy || stateless} size="sm">
                     <span className="inline-flex items-center gap-1.5">
                       <Smartphone className="h-3.5 w-3.5" /> UPI / Card / Netbanking · {inr(p.inr)}
                     </span>
                   </Btn>
                 )}
                 {data.providers.stripe && (
-                  <Btn variant="subtle" onClick={() => buy('stripe', p)} disabled={!!busy} size="sm">
+                  <Btn
+                    variant="subtle"
+                    onClick={() => buy('stripe', p)}
+                    disabled={!!busy || (stateless && data.stripe_currency === 'INR')}
+                    size="sm"
+                  >
                     <span className="inline-flex items-center gap-1.5">
                       <CreditCard className="h-3.5 w-3.5" /> Card (Stripe) ·{' '}
                       {data.stripe_currency === 'INR' ? inr(p.inr) : usd(p.usd)}
@@ -403,9 +477,9 @@ export default function BillingPage() {
         </div>
       </Panel>
 
-      {data.upi && (
-        <div className="mt-6">
-          <UpiDirect data={data} onDone={load} />
+      {data.upi && !stateless && (
+        <div className="mt-6" ref={upiPanel}>
+          <UpiDirect data={data} packId={upiPack || data.packs[0]?.id} setPackId={setUpiPack} onDone={load} />
         </div>
       )}
 

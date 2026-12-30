@@ -11,6 +11,8 @@ const account = (connector: unknown) => ({
   data_ttl_days: 30,
   support_email: '',
   connector,
+  email: { address: 'asha@exmaple.com', verified: false, can_send: true },
+  credits: { paid: 0 },
 })
 
 function serve(routes: Record<string, unknown>) {
@@ -22,7 +24,7 @@ function serve(routes: Record<string, unknown>) {
       calls.push(key)
       const body = routes[key]
       return new Response(JSON.stringify(body ?? { detail: 'not found' }), {
-        status: body ? 200 : 404,
+        status: body ? ((body as { status?: number }).status ?? 200) : 404,
         headers: { 'Content-Type': 'application/json' },
       })
     }),
@@ -70,6 +72,67 @@ describe('AccountPage', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Change password' }))
     expect(await screen.findByText('The two new passwords are not the same.')).toBeInTheDocument()
     expect(calls.filter((c) => c.includes('change-password'))).toHaveLength(0)
+  })
+})
+
+describe('email address and deletion', () => {
+  const fill = (placeholder: string, value: string) =>
+    fireEvent.change(screen.getByPlaceholderText(placeholder), { target: { value } })
+
+  it('changes a mistyped address once the link sent to the new one is opened', async () => {
+    serve({
+      'GET /api/account': account(null),
+      'POST /api/account/email': { changed: false, sent_to: 'asha@example.com' },
+    })
+    render(<AccountPage />)
+    const form = await screen.findByTestId('email')
+    expect(form).toHaveTextContent('asha@exmaple.com (not confirmed yet)')
+    fill('New email address', 'asha@example.com')
+    fill('Your password', 'a-good-passphrase')
+    fireEvent.click(screen.getByRole('button', { name: 'Change email address' }))
+    expect(await screen.findByText(/We sent a link to asha@example.com/)).toBeInTheDocument()
+    expect(form).toHaveTextContent('Now: asha@exmaple.com') // not before the link is opened
+  })
+
+  it('shows the new address at once on a server that sends no mail', async () => {
+    serve({
+      'GET /api/account': account(null),
+      'POST /api/account/email': { changed: true, email: 'asha@example.com' },
+    })
+    render(<AccountPage />)
+    const form = await screen.findByTestId('email')
+    fill('New email address', 'asha@example.com')
+    fill('Your password', 'a-good-passphrase')
+    fireEvent.click(screen.getByRole('button', { name: 'Change email address' }))
+    await waitFor(() => expect(form).toHaveTextContent('Now: asha@example.com'))
+    expect(form).toHaveTextContent('Email address changed.')
+  })
+
+  it('deletes the account only after a yes and the right password, then signs out', async () => {
+    localStorage.setItem('analytiq-token', 'tok')
+    const place = { href: '/account' }
+    vi.stubGlobal('location', place)
+    const answer = vi.fn(() => false)
+    vi.stubGlobal('confirm', answer)
+    const routes: Record<string, unknown> = {
+      'GET /api/account': { ...account(null), credits: { paid: 140 } },
+      'POST /api/account/delete': { status: 403, detail: 'That password is not right.' },
+    }
+    const calls = serve(routes)
+    render(<AccountPage />)
+    expect(await screen.findByTestId('delete-account')).toHaveTextContent('Your 140 bought credits are lost with it.')
+    fill('Your password, to be sure', 'a-good-passphrase')
+    const button = screen.getByRole('button', { name: 'Delete my account' })
+    fireEvent.click(button)
+    expect(calls).not.toContain('POST /api/account/delete')
+    answer.mockReturnValue(true)
+    fireEvent.click(button)
+    expect(await screen.findByText('That password is not right.')).toBeInTheDocument()
+    expect(localStorage.getItem('analytiq-token')).toBe('tok')
+    routes['POST /api/account/delete'] = { deleted: true }
+    fireEvent.click(button)
+    await waitFor(() => expect(place.href).toBe('/'))
+    expect(localStorage.getItem('analytiq-token')).toBeNull()
   })
 })
 

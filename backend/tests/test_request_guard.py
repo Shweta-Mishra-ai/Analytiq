@@ -369,7 +369,7 @@ def test_new_made_up_tokens_do_not_lift_the_sign_up_limit(client, account, signe
         name = f"many{uuid.uuid4().hex[:8]}"
         signed_up.append(name)
         codes.append(client.post("/api/auth/signup",
-                                 json={"username": name, "password": PASSWORD},
+                                 json={"accept_terms": True, "username": name, "password": PASSWORD},
                                  headers={"Authorization": f"Bearer made-up-{i}"}).status_code)
     assert codes == [200] * 3 + [429] * 2
 

@@ -308,17 +308,21 @@ class CreditStore:
             self._log(username, int(amount), "purchase" if ref else "grant", note, ref)
             return True
 
-    def deduct(self, username: str, amount: int, note: str) -> int:
+    def deduct(self, username: str, amount: int, note: str, ref: str = "") -> int:
         """Take up to `amount` bought credits back (an admin correction or a
-        refunded payment); returns how many were taken."""
+        refunded payment); returns how many were taken. With `ref`, once."""
         if amount <= 0:
             raise ValueError("amount must be positive")
         with self._lock:
+            if ref and ref in self._data["refs"]:
+                return 0
             a = self._acct(username)
             taken = min(int(amount), max(0, int(a["paid"])))
             a["paid"] -= taken
+            if ref:
+                self._data["refs"].append(ref)
             self._save()
-            self._log(username, -taken, "deduct", note)
+            self._log(username, -taken, "deduct", note, ref)
             return taken
 
     def set_unlimited(self, username: str, on: bool) -> None:
@@ -528,18 +532,22 @@ class SqlCreditStore(CreditStore):
         self._ledger(c, username, int(amount), "purchase" if ref else "grant", note, ref)
         return True
 
-    def deduct(self, username: str, amount: int, note: str) -> int:
+    def deduct(self, username: str, amount: int, note: str, ref: str = "") -> int:
         """Take up to `amount` bought credits back (an admin correction or a
-        refunded payment); returns how many were taken."""
+        refunded payment); returns how many were taken. With `ref`, once."""
         if amount <= 0:
             raise ValueError("amount must be positive")
 
         def run(c):
+            if ref and not self._db.insert_ignore(
+                    c, self._db.credit_refs,
+                    {"ref": ref, "username": username, "t": time.time()}, ["ref"]):
+                return 0
             a = self._locked_account(c, username)
             taken = min(int(amount), max(0, int(a["paid"])))
             a["paid"] -= taken
             self._write_account(c, a)
-            self._ledger(c, username, -taken, "deduct", note)
+            self._ledger(c, username, -taken, "deduct", note, ref)
             return taken
         return self._db.atomic(run, self._eng())
 

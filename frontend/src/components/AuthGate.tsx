@@ -64,6 +64,7 @@ export default function AuthGate({ children }: { children: ReactNode }) {
   const [captcha, setCaptcha] = useState('')
   const [email, setEmail] = useState('')
   const [signupOpen, setSignupOpen] = useState(false)
+  const [accepted, setAccepted] = useState(false)
 
   const probe = async () => {
     try {
@@ -138,7 +139,9 @@ export default function AuthGate({ children }: { children: ReactNode }) {
       try {
         const r = await apiPost<{ token: string }>(
           mode === 'signup' ? '/api/auth/signup' : '/api/auth/login',
-          mode === 'signup' ? { username, password, email, captcha } : { username, password },
+          mode === 'signup'
+            ? { username, password, email, captcha, accept_terms: accepted }
+            : { username, password },
         )
         setToken(r.token)
         setStatus('authed')
@@ -212,6 +215,27 @@ export default function AuthGate({ children }: { children: ReactNode }) {
             </>
           )}
           {mode === 'signup' && siteKey && <RobotCheck siteKey={siteKey} onToken={setCaptcha} />}
+          {mode === 'signup' && (
+            <label className="mt-3 flex items-start gap-2 text-[11px] text-mute">
+              <input
+                type="checkbox"
+                className="mt-0.5"
+                checked={accepted}
+                onChange={(e) => setAccepted(e.target.checked)}
+              />
+              <span>
+                I accept the{' '}
+                <Link to="/terms" target="_blank" className="text-accent hover:underline">
+                  Terms
+                </Link>{' '}
+                and the{' '}
+                <Link to="/privacy" target="_blank" className="text-accent hover:underline">
+                  Privacy Policy
+                </Link>
+                .
+              </span>
+            </label>
+          )}
           {error && <p className="mt-2 text-xs text-rose">{error}</p>}
           {info && <p className="mt-2 text-xs text-teal">{info}</p>}
           <button
@@ -220,7 +244,7 @@ export default function AuthGate({ children }: { children: ReactNode }) {
               busy ||
               !username ||
               (mode !== 'forgot' && !password) ||
-              (mode === 'signup' && Boolean(siteKey) && !captcha)
+              (mode === 'signup' && (!accepted || (Boolean(siteKey) && !captcha)))
             }
             className="mt-4 w-full rounded-lg bg-accent py-2 text-sm font-semibold text-white disabled:opacity-40"
           >
@@ -265,11 +289,6 @@ export default function AuthGate({ children }: { children: ReactNode }) {
             <Link to="/privacy" className="hover:text-ink">Privacy</Link>
             <Link to="/contact" className="hover:text-ink">Contact</Link>
           </div>
-          {mode === 'signup' && (
-            <p className="mt-2 text-center text-[10px] text-faint">
-              By creating an account you accept the Terms and Privacy Policy.
-            </p>
-          )}
         </form>
       </div>
     )

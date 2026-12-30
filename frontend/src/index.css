@@ -35,6 +35,11 @@
   --font-mono: 'IBM Plex Mono', ui-monospace, 'SFMono-Regular', monospace;
 }
 
+/* The browser's own parts (date pickers, lists, scroll bars) follow. */
+:root {
+  color-scheme: dark;
+}
+
 html,
 body,
 #root {

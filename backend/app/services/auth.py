@@ -172,11 +172,9 @@ class LoginThrottle:
     """Refuses further attempts on a username after repeated failures.
 
     Without it nothing slows online password guessing: every attempt is
-    answered as fast as PBKDF2 allows, indefinitely. Keyed on the username
-    rather than the client address because behind a proxy every caller
-    shares one address. In memory and per process — this deploys as a
-    single uvicorn worker — so a restart clears it, which is acceptable
-    for a throttle whose job is to make guessing slow, not impossible.
+    answered as fast as PBKDF2 allows, indefinitely. In memory, so a restart
+    clears it, which is acceptable for a throttle whose job is to make
+    guessing slow, not impossible.
     """
 
     def __init__(self, max_failures: int = 10, window_sec: float = 900.0):
@@ -305,10 +303,36 @@ def _make_throttle(max_failures: int, prefix: str, shared=SharedLoginThrottle) -
     return LoginThrottle(max_failures)
 
 
+# Wrong passwords: for one account from one address, and for one account from
+# anywhere. Counted by the account alone, at ten, anybody who knew a username
+# could keep its owner out.
 login_throttle = _make_throttle(10, "login:")
+account_throttle = _make_throttle(100, "account:")
 # Wrong admin keys, by address. The admin page makes three requests with the
 # key that was typed, so this is about ten tries.
 admin_throttle = _make_throttle(30, "admin:", AdminKeyThrottle)
+
+
+def _password_keys(username: str, request: Request) -> tuple[str, str]:
+    from app.services.callers import address_key
+    name = username.strip().lower()[:64]
+    return f"{address_key(request)}|{name}", name
+
+
+def start_password_check(username: str, request: Request) -> None:
+    """Let a password be checked, or refuse with HTTPException 429. The check
+    counts as a wrong password until `password_was_right`."""
+    here, name = _password_keys(username, request)
+    wait = login_throttle.attempt(here) or account_throttle.attempt(name)
+    if wait:
+        raise HTTPException(429, f"Too many failed attempts. Try again in {wait} s.",
+                            headers={"Retry-After": str(wait)})
+
+
+def password_was_right(username: str, request: Request) -> None:
+    here, name = _password_keys(username, request)
+    login_throttle.record_success(here)
+    account_throttle.record_success(name)
 
 
 def check_admin_key(candidate: str) -> bool:

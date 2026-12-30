@@ -51,6 +51,7 @@ import threading
 import time
 import unicodedata
 from contextvars import ContextVar
+from functools import lru_cache
 from typing import Optional
 
 import httpx
@@ -140,9 +141,16 @@ class OrderBook:
     def _may_become(old: str, new: str) -> bool:
         """Two confirmations can cross, and the one that arrives last may know
         less: what is paid stays paid, and what a provider has decided is not
-        on its way again."""
-        return old not in ("paid", new) and (old == "pending"
-                                             or new not in ("processing", "expired"))
+        on its way again. What the operator has settled is over, unless the
+        money still arrives."""
+        if new == "refunded":
+            return old == "paid"
+        if new == "settled":
+            return old in ("mismatch", "refund", "processing")
+        if old == "settled":
+            return new == "paid"
+        return old not in ("paid", "refunded", new) and (
+            old == "pending" or new not in ("processing", "expired"))
 
     def mark(self, key: str, status: str, **extra) -> bool:
         """Change an order's status. Whether it changed."""
@@ -178,6 +186,10 @@ class OrderBook:
             return sorted(((k, dict(o)) for k, o in self._orders.items()
                            if o.get("created", 0) > since),
                           key=lambda ko: -ko[1].get("created", 0))
+
+    def having(self, statuses: tuple) -> list[tuple[str, dict]]:
+        """Every order in one of these states, newest first."""
+        return [(k, o) for k, o in self.all() if o["status"] in statuses]
 
     _NEVER_PAID = ("pending", "expired", "failed")
 
@@ -278,6 +290,14 @@ class SqlOrderBook(OrderBook):
                              .order_by(t.c.created.desc())).all()
         return [(r.key, self._order(r)) for r in rows]
 
+    def having(self, statuses: tuple) -> list[tuple[str, dict]]:
+        from sqlalchemy import select
+        t = self._db.orders
+        with self._db.transaction(self._eng()) as c:
+            rows = c.execute(select(t).where(t.c.status.in_(statuses))
+                             .order_by(t.c.created.desc())).all()
+        return [(r.key, self._order(r)) for r in rows]
+
     def forget_abandoned(self, before: float) -> int:
         from sqlalchemy import delete
         t = self._db.orders
@@ -313,7 +333,8 @@ def _check_amount(key: str, order: dict, amount: int, currency: str, provider_re
     "customer pays the fee" a payment is the order plus the fee."""
     if int(amount) >= int(order["amount"]) and currency.upper() == order["currency"].upper():
         return
-    if order_book.mark(key, "mismatch", provider_ref=provider_ref):
+    if order_book.mark(key, "mismatch", provider_ref=provider_ref,
+                       reason="{:,.2f} {}".format(int(amount) / 100, currency.upper())):
         logger.error("payment %s amount mismatch: got %s %s, expected %s %s", key, amount,
                      currency, order["amount"], order["currency"])
         _tell_operator("Payment that does not match its order", (
@@ -422,6 +443,17 @@ def _require(provider: str):
 
 # ── checkout ────────────────────────────────────────────────
 
+def require_state(username: str, currency: str) -> None:
+    """A tax invoice names the buyer's State, so no purchase that gets one is
+    started without it."""
+    from app.services.invoices import taxed
+    from app.services.user_store import user_store
+    account = user_store.get(username) if taxed(currency) else None
+    if account is not None and not account.billing.get("state"):
+        raise HTTPException(422, "Please choose your State under Billing details first: it has "
+                                 "to be on your tax invoice.")
+
+
 def start_checkout(provider: str, pack_id: str, username: str, email: str,
                    base_url: str) -> dict:
     _require(provider)
@@ -431,6 +463,7 @@ def start_checkout(provider: str, pack_id: str, username: str, email: str,
         raise HTTPException(429, "You have started many payments without finishing one. "
                                  "Please try again in an hour, or contact support.")
     amount, currency = price_for(provider, p)
+    require_state(username, currency)
     common = dict(user=username, pack=p["id"], credits=p["credits"], provider=provider,
                   amount=amount, currency=currency)
     label = "{} credits ({})".format(p["credits"], p["name"])
@@ -960,6 +993,23 @@ class UpiQueue:
         self._decided(item)
         return item
 
+    def sold(self, utr: str) -> Optional[dict]:
+        """The approved payment with this reference, refunded since or not."""
+        with self._lock:
+            return next((dict(i) for i in self._items
+                         if i["utr"] == utr and i["status"] in ("approved", "refunded")), None)
+
+    def give_back(self, utr: str) -> bool:
+        """Mark an approved payment refunded. Whether it was not yet."""
+        with self._lock:
+            item = next((i for i in self._items
+                         if i["utr"] == utr and i["status"] == "approved"), None)
+            if item is None:
+                return False
+            item["status"] = "refunded"
+            self._save()
+            return True
+
     @staticmethod
     def _decided(item: dict) -> None:
         if item["status"] == "approved":
@@ -1063,6 +1113,21 @@ class SqlUpiQueue(UpiQueue):
                              .order_by(t.c.created.desc())).all()
         return [self._item(r) for r in rows]
 
+    def sold(self, utr: str) -> Optional[dict]:
+        from sqlalchemy import select
+        t = self._db.upi_requests
+        with self._db.transaction(self._eng()) as c:
+            row = c.execute(select(t).where(t.c.utr == utr)
+                            .where(t.c.status.in_(("approved", "refunded")))).first()
+        return self._item(row) if row is not None else None
+
+    def give_back(self, utr: str) -> bool:
+        from sqlalchemy import update
+        t = self._db.upi_requests
+        return self._db.atomic(
+            lambda c: c.execute(update(t).where(t.c.utr == utr).where(t.c.status == "approved")
+                                .values(status="refunded")).rowcount == 1, self._eng())
+
     def decide(self, item_id: str, approve: bool, note: str = "") -> dict:
         from sqlalchemy import select, update
         t = self._db.upi_requests
@@ -1118,6 +1183,23 @@ def _tell_operator(subject: str, text: str) -> None:
         import threading as _t
         from app.services.alerts import _post
         _t.Thread(target=_post, args=(config.alert_webhook_url, text), daemon=True).start()
+
+
+@lru_cache(maxsize=64)
+def qr_code(text: str) -> str:
+    """`text` as a QR code: an SVG picture, black on white, with the margin
+    that scanners need."""
+    from reportlab.graphics.barcode import qrencoder
+    code = qrencoder.QRCode(None, qrencoder.QRErrorCorrectLevel.M)
+    code.addData(qrencoder.QR8bitByte(text))
+    code.make()
+    size, margin = code.getModuleCount(), 4
+    dark = "".join(
+        "M{} {}h1v1h-1z".format(x + margin, y + margin)
+        for y in range(size) for x in range(size) if code.isDark(y, x))
+    return ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {0} {0}" '
+            'shape-rendering="crispEdges"><path fill="#fff" d="M0 0h{0}v{0}H0z"/>'
+            '<path d="{1}"/></svg>').format(size + 2 * margin, dark)
 
 
 def upi_link(p: dict) -> str:

@@ -1,4 +1,7 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react'
+import { Refused, call, download } from '../api/admin'
+import Sales from '../components/Sales'
+import { inr } from '../format'
 
 /**
  * The operator's screen: client accounts, server status and backups. It
@@ -59,32 +62,6 @@ interface UpiPayment {
 const KEY = 'analytiq-admin-key'
 const PAGE = 50
 
-class Refused extends Error {
-  status: number
-  constructor(message: string, status: number) {
-    super(message)
-    this.status = status
-  }
-}
-
-async function call<T>(key: string, path: string, method = 'GET', body?: unknown): Promise<T> {
-  const res = await fetch(path, {
-    method,
-    headers: { Authorization: `Bearer ${key}`, ...(body ? { 'Content-Type': 'application/json' } : {}) },
-    body: body ? JSON.stringify(body) : undefined,
-  })
-  if (!res.ok) {
-    let detail = res.statusText
-    try {
-      detail = (await res.json()).detail ?? detail
-    } catch {
-      /* not JSON */
-    }
-    throw new Refused(res.status === 401 ? 'That admin key was not accepted.' : String(detail), res.status)
-  }
-  return res.json() as Promise<T>
-}
-
 export default function AdminPage() {
   const [key, setKey] = useState(() => {
     try {
@@ -106,6 +83,8 @@ export default function AdminPage() {
   const [name, setName] = useState('')
   const [pass, setPass] = useState('')
   const [upi, setUpi] = useState<UpiPayment[]>([])
+  // Counts the times this page was read: the sales are read again with it.
+  const [stamp, setStamp] = useState(0)
 
   const load = useCallback(async (k: string) => {
     setError('')
@@ -127,6 +106,7 @@ export default function AdminPage() {
       return
     }
     setOpen(true)
+    setStamp((n) => n + 1)
     if (u.status === 'fulfilled' && !u.value.users.length && shown.offset) {
       // The last client of the last page was deleted.
       setShown({ ...shown, offset: Math.max(0, shown.offset - PAGE) })
@@ -173,18 +153,11 @@ export default function AdminPage() {
   const backup = async (saved?: string) => {
     setError('')
     try {
-      const res = await fetch(saved ? `/api/admin/backups/${encodeURIComponent(saved)}` : '/api/admin/backup', {
-        headers: { Authorization: `Bearer ${key}` },
-      })
-      if (!res.ok) throw new Error('The backup could not be downloaded.')
-      const url = URL.createObjectURL(await res.blob())
-      const a = document.createElement('a')
-      a.href = url
-      a.download = saved ?? `analytiq-backup-${new Date().toISOString().slice(0, 10)}.tar.gz`
-      document.body.appendChild(a)
-      a.click()
-      a.remove()
-      setTimeout(() => URL.revokeObjectURL(url), 60_000)
+      await download(
+        key,
+        saved ? `/api/admin/backups/${encodeURIComponent(saved)}` : '/api/admin/backup',
+        saved ?? `analytiq-backup-${new Date().toISOString().slice(0, 10)}.tar.gz`,
+      )
     } catch (e) {
       setError((e as Error).message)
     }
@@ -316,18 +289,9 @@ export default function AdminPage() {
                   const f = e.target.files?.[0]
                   e.target.value = ''
                   if (!f) return
-                  act(async () => {
-                    const form = new FormData()
-                    form.append('file', f)
-                    const res = await fetch('/api/admin/upi-payments/statement', {
-                      method: 'POST',
-                      headers: { Authorization: `Bearer ${key}` },
-                      body: form,
-                    })
-                    const body = await res.json()
-                    if (!res.ok) throw new Error(String(body.detail ?? res.statusText))
-                    return body as StatementResult
-                  }, statementNote)
+                  const form = new FormData()
+                  form.append('file', f)
+                  act(() => call<StatementResult>(key, '/api/admin/upi-payments/statement', 'POST', form), statementNote)
                 }}
               />
             </label>
@@ -336,7 +300,8 @@ export default function AdminPage() {
             Upload your bank or UPI-app statement to approve every payment whose reference (UTR)
             and amount it shows, or find each one yourself before approving.
           </p>
-          <table className="mt-3 w-full text-left text-xs">
+          <div className="overflow-x-auto">
+          <table className="mt-3 w-full min-w-[40rem] text-left text-xs [&_td]:pr-4 [&_th]:pr-4 [&_:last-child]:pr-0">
             <thead className="text-[10px] uppercase text-mute">
               <tr>
                 <th className="py-1.5">Client</th>
@@ -351,7 +316,7 @@ export default function AdminPage() {
                 <tr key={p.id} className="border-t border-edge text-ink2">
                   <td className="py-2 font-semibold">{p.user}</td>
                   <td>
-                    ₹{(p.amount / 100).toLocaleString('en-IN')} ({p.credits} credits)
+                    {inr(p.amount)} ({p.credits} credits)
                   </td>
                   <td className="font-data">{p.utr}</td>
                   <td>{new Date(p.created * 1000).toLocaleString()}</td>
@@ -389,8 +354,11 @@ export default function AdminPage() {
               ))}
             </tbody>
           </table>
+          </div>
         </div>
       )}
+
+      <Sales adminKey={key} stamp={stamp} act={act} />
 
       <div className="rounded-xl border border-edge bg-panel p-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -413,7 +381,8 @@ export default function AdminPage() {
             <button className={btn}>Find</button>
           </form>
         </div>
-        <table className="mt-3 w-full text-left text-xs">
+        <div className="overflow-x-auto">
+        <table className="mt-3 w-full min-w-[52rem] text-left text-xs [&_td]:pr-4 [&_th]:pr-4 [&_:last-child]:pr-0">
           <thead className="text-[10px] uppercase text-mute">
             <tr>
               <th className="py-1.5">Username</th>
@@ -431,7 +400,7 @@ export default function AdminPage() {
                   <div className="font-semibold">{u.username}</div>
                   {u.email && <div className="text-[10px] text-mute">{u.email}</div>}
                 </td>
-                <td>{new Date(u.created_at * 1000).toLocaleDateString()}</td>
+                <td className="whitespace-nowrap">{new Date(u.created_at * 1000).toLocaleDateString()}</td>
                 <td>{u.usage.datasets}</td>
                 <td>
                   {u.usage.used_mb} MB{u.usage.quota_mb ? ` of ${u.usage.quota_mb}` : ''}
@@ -441,22 +410,31 @@ export default function AdminPage() {
                     ? 'Unlimited'
                     : `${u.credits?.paid ?? 0} bought · ${u.credits?.free_left ?? 0} free today`}
                 </td>
-                <td className="space-x-2 text-right">
+                <td className="space-x-2 whitespace-nowrap text-right">
                   <button
                     className={btn}
                     onClick={() => {
                       const a = window.prompt(
-                        `Credits to give ${u.username} (e.g. for a payment you received outside the app):`,
+                        `Credits to give ${u.username}, e.g. for a payment you received outside the app. ` +
+                          'With a minus sign (-50) they are taken back:',
                       )
                       const n = Number(a)
-                      if (a && Number.isInteger(n) && n > 0)
+                      if (a && Number.isInteger(n) && n !== 0)
                         act(
-                          () => call(key, `/api/admin/users/${u.username}/credits`, 'POST', { amount: n }),
-                          `${n} credits given to '${u.username}'.`,
+                          () =>
+                            call<{ changed: number }>(key, `/api/admin/users/${u.username}/credits`, 'POST', {
+                              amount: n,
+                            }),
+                          ({ changed }) =>
+                            changed > 0
+                              ? `${changed} credits given to '${u.username}'.`
+                              : `${-changed} credits taken back from '${u.username}'${
+                                  changed > n ? ': there were no more' : ''
+                                }.`,
                         )
                     }}
                   >
-                    Give credits
+                    Credits ±
                   </button>
                   <button
                     className={btn}
@@ -510,6 +488,7 @@ export default function AdminPage() {
             )}
           </tbody>
         </table>
+        </div>
         {total > PAGE && (
           <div className="mt-3 flex items-center justify-end gap-3 text-xs text-mute" data-testid="client-pages">
             {shown.offset + 1}–{Math.min(shown.offset + PAGE, total)} of {total.toLocaleString()}, newest first
@@ -534,7 +513,7 @@ export default function AdminPage() {
       {status && (
         <div className="grid gap-5 lg:grid-cols-2">
           <div className="rounded-xl border border-edge bg-panel p-4" data-testid="backups">
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <h2 className="text-sm font-bold text-ink">Saved backups</h2>
               <span className="space-x-2">
                 <button className={btn} onClick={() => backup()}>
