@@ -345,6 +345,13 @@ class _Copy:
             nets = data.get("nets") or {}
             pools = [{"net": str(n), "day": str(nets["day"]), "used": int(used)}
                      for n, used in (nets.get("used") or {}).items()]
+            # Work the old server did not live to finish: given back by the new.
+            held: Dict[str, List[dict]] = {}
+            for key, h in (data.get("held") or {}).items():
+                held.setdefault(str(h["user"]), []).append({
+                    "id": str(key), "username": str(h["user"]), "action": str(h["action"]),
+                    "free": int(h["free"]), "paid": int(h["paid"]), "day": str(h["day"]),
+                    "t": float(h["t"])})
         moved = {r for r in self._stored(db.credit_refs.c.ref) if r.startswith("moved:")}
         for name in sorted(set(accounts) | set(ledger)):
             if not self._ours(name):
@@ -362,14 +369,15 @@ class _Copy:
                 if f"moved:{name}" in moved:
                     self.report.present["credit balance"] += balance is not None
                     continue
-                self._copy_balance(name, balance, ledger.get(name, []))
+                self._copy_balance(name, balance, ledger.get(name, []), held.get(name, []))
                 self.report.copied["credit balance"] += balance is not None
         self._copy_refs(refs, ledger)
         if not self.dry:
             db.atomic(lambda c: [db.insert_ignore(c, db.credit_networks, p, ["net"])
                                  for p in pools], self.eng)
 
-    def _copy_balance(self, name: str, balance: Optional[dict], entries: List[dict]) -> None:
+    def _copy_balance(self, name: str, balance: Optional[dict], entries: List[dict],
+                      held: List[dict]) -> None:
         """A client's balance and its history: both or neither, and once."""
         if self.dry:
             return
@@ -388,6 +396,8 @@ class _Copy:
                     unlimited=bool(now.unlimited or balance["unlimited"])))
             if entries:
                 c.execute(insert(db.credit_ledger), entries)
+            if held:
+                c.execute(insert(db.credit_holds), held)
         db.atomic(run, self.eng)
 
     def _ledger(self) -> Dict[str, List[dict]]:

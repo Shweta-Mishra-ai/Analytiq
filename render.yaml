@@ -59,7 +59,9 @@ services:
       - key: UPI_ID
         sync: false        # direct UPI transfers, approved on /admin
       - key: GSTIN
-        sync: false        # with it, tax invoices; confirm the setup with your CA
+        sync: false        # with it, tax invoices; have your CA check one
+      - key: INVOICE_SAC
+        sync: false        # the service code printed on them
       - key: TURNSTILE_SITE_KEY
         sync: false        # robot check on sign-up (Cloudflare, free)
       - key: TURNSTILE_SECRET

@@ -193,6 +193,20 @@ def test_moving_twice_is_refused_and_when_forced_copies_nothing_twice(old, share
     _check_all_there(old, shared_mode)
 
 
+def test_credits_of_work_the_old_server_died_at_are_given_back(old, shared_mode, monkeypatch):
+    from app.services import credits
+    monkeypatch.setattr(config, "credit_costs", {"pdf_report": 7})
+    old.credits.spend("asha", "pdf_report", hold=True)
+    assert _run("--from", str(old.root))[0] == 0
+    assert _run("--from", str(old.root), "--again")[0] == 0
+    now = credits.SqlCreditStore(shared_mode)
+    before = now.balance("asha")["paid"]
+    at = credits.time.time() + credits.HELD_SEC + 1
+    monkeypatch.setattr(credits.time, "time", lambda: at)
+    assert now.give_back_lost() == 1
+    assert now.balance("asha")["paid"] == before + 7
+
+
 def test_a_dry_run_says_the_same_and_stores_nothing(old, shared_mode, tmp_path):
     code, planned = _run("--from", old.root, "--dry-run")
     assert code == 0 and planned.startswith("Would be copied: 3 accounts")

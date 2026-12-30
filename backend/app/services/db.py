@@ -165,6 +165,20 @@ credit_networks = Table(
     Column("used", Integer, nullable=False, default=0),
 )
 
+# Credits taken for work that has not ended yet: what a server that dies at it
+# took for nothing (credits.give_back_lost).
+credit_holds = Table(
+    "credit_holds", metadata,
+    Column("id", String(32), primary_key=True),
+    Column("username", String(64), nullable=False),
+    Column("action", String(64), nullable=False),
+    Column("free", Integer, nullable=False),
+    Column("paid", Integer, nullable=False),
+    Column("day", String(10), nullable=False),
+    Column("t", Float, nullable=False),
+)
+Index("credit_holds_t", credit_holds.c.t)
+
 orders = Table(
     "orders", metadata,
     Column("key", String(200), primary_key=True),      # "stripe:cs_...", "razorpay:order_..."

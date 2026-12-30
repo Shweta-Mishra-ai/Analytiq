@@ -206,7 +206,7 @@ export default function Sales({
       </div>
 
       <div className="overflow-x-auto">
-        <table className="mt-3 w-full min-w-[42rem] text-left text-xs [&_td]:pr-4 [&_th]:pr-4 [&_:last-child]:pr-0">
+        <table className="mt-3 w-full min-w-[42rem] text-left text-xs [&_td]:pr-4 [&_th]:pr-4 [&_td:last-child]:pr-0">
           <thead className="text-[10px] uppercase text-mute">
             <tr>
               <th className="py-1.5">Date</th>

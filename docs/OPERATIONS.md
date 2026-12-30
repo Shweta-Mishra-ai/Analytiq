@@ -41,13 +41,18 @@ figures are measurements of this app, not estimates.
 |---|---|---|
 | `MAX_FILE_MB` | 50 | Largest upload. Allow about 20 MB of memory per MB of file, on top of 700 MB for the app: 50 MB files fit in 2 GB, 150 MB files need about 4 GB. |
 | `MAX_HEAVY_JOBS` | 2 | Uploads, reports and trainings that run at once. Others wait up to `HEAVY_JOB_WAIT` (90 s), then are told the server is busy. With more memory and CPUs, raise it. |
+| `MAX_MEDIA_MB` | 100 | Largest picture, video or document. |
+| `MAX_MEDIA_JOBS` | 3 | Pictures, videos and documents worked on at once. |
+| `DATASET_MEM_MB`, `RAG_MEM_MB` | 768, 256 | Memory for the datasets and knowledge bases used last. Lower them on a small instance: they are then read from storage more often. |
 | `MAX_STORAGE_MB` | 1024 | Storage per client. A dataset takes about twice its file size. |
 | `MAX_DATASETS` | 50 | Datasets per client. |
 | `MIN_FREE_DISK_MB` | 300 | Uploads pause below this much free disk. |
 | `RATE_LIMIT_PER_MINUTE` | 300 | API requests per caller per minute. |
 | `DATA_TTL_DAYS` | 30 | Days after upload when a dataset is deleted. Clients see the date on the upload page. 0 keeps data until deleted by hand. |
 
-Disk needed ≈ number of clients × `MAX_STORAGE_MB`, plus 1 GB.
+Disk needed ≈ number of clients × `MAX_STORAGE_MB`, plus 1 GB. With more than
+one server, the limits above are for each server, except storage, datasets
+and the request rate, which are counted for all of them together.
 
 ## Clients
 
@@ -59,8 +64,20 @@ Open `/admin` on your deployment and enter the admin key. From there:
 - delete a client and all of their data;
 - see each client's storage, the server's memory, disk and running jobs;
 - see recent errors and the saved backups;
-- see each client's credits, **give credits** by hand (a payment you took
-  outside the app) and **make an account unlimited** (never charged).
+- see each client's credits, give credits by hand (a payment you took outside
+  the app) or take them back with a minus sign (**Credits ±**), and **make an
+  account unlimited** (never charged);
+- see what was sold, record refunds and get the invoices for your accountant
+  ("Sales and refunds" below).
+
+Clients look after themselves on their **Account** page: they change their
+password and email address (with email on, the new address counts once the
+link sent to it is opened, and the old one is told), and can delete their
+account with all their data at once. Invoices and payment records stay.
+
+Wrong passwords: after ten for one account from one internet address within 15
+minutes, that address has to wait; the account's owner, elsewhere, can still
+sign in. After a hundred from anywhere, everybody has to wait.
 
 Anyone can also create their own account at the sign-in screen
 (`SIGNUP_ENABLED`, on by default; at most 5 new accounts an hour from one
@@ -149,8 +166,10 @@ a pack in Razorpay's test mode first if you use that setting.)
 
 UPI is taken through Razorpay, which confirms each payment. You can also
 take UPI transfers straight to your own UPI ID, with no gateway fee: set
-`UPI_ID` (and `UPI_PAYEE_NAME`). The Billing page then shows the ID and, on a
-phone, a button that opens the buyer's UPI app with the amount filled in.
+`UPI_ID` (and `UPI_PAYEE_NAME`). The Billing page then shows a QR code for the
+exact amount of the pack and, on a phone, a button that opens the buyer's UPI
+app with the amount filled in. Pay yourself ₹199 this way once, from a second
+phone, before the first client does.
 After paying, the buyer enters the 12-digit UPI reference (UTR). It waits
 under **UPI payments to check** on `/admin`: find the reference and amount
 in your bank or UPI app, then **Approve** (credits and an invoice are issued)
@@ -170,9 +189,42 @@ Every purchase gets a PDF numbered without gaps within the financial year
 characters, so at most 5 of them are the prefix), on the buyer's Billing page and emailed
 to them when email is set up. With `GSTIN` set, rupee purchases get a **tax
 invoice** showing the GST included in the price at `GST_RATE` (18) and the
-`INVOICE_SAC` code; other purchases get a receipt. Whether IGST or
-CGST+SGST applies, and how dollar sales to buyers abroad are treated, depend
-on your registration: confirm with your CA before relying on them.
+`INVOICE_SAC` code; other purchases get a receipt.
+
+- **The buyer's State** is asked for on the Billing page before the first
+  purchase in rupees: a tax invoice for an online service has to name it,
+  whatever the amount. A buyer in your own State (the first two digits of your
+  GSTIN) is charged CGST and SGST, or UTGST in a union territory without a
+  legislature; a buyer in another State or outside India, IGST. The price
+  stays the same.
+- **A business buyer** adds its name, address and GSTIN, and finds them on its
+  invoice.
+- An invoice keeps the details of its day. When you move or a client corrects
+  an address, only later invoices change.
+
+**Have your CA look at one invoice before you sell**, and ask three things the
+app does not decide: the SAC and rate of your service, how to treat sales to
+buyers abroad (it charges IGST in rupees and nothing in dollars; exports can
+be zero-rated under a letter of undertaking), and the credit note a refund
+needs. The app makes no credit notes, no e-invoices (IRN) and no returns.
+
+### Sales and refunds
+
+**Sales** on `/admin` lists the purchases of a period with their totals and
+the GST in them. A sale belongs to the Indian day of its invoice. **Download
+invoices (CSV)** is the list your accountant needs: one row for each invoice
+with its taxable value, CGST, SGST, IGST and whether it was refunded.
+
+To refund a purchase:
+
+1. Send the money back in the payment provider's dashboard, or by UPI. The app
+   cannot move money.
+2. Press **Refunded…** beside the sale. It is marked, and what is left of the
+   pack's credits is taken back. Credits already used are not, and a balance
+   never falls below zero.
+
+Payments that only you can settle (see "Payments you must settle" above) are
+listed there too, until you press **Settled**.
 
 ### Email
 
@@ -250,8 +302,11 @@ curl -fsS -H "Authorization: Bearer $APP_ADMIN_KEY" \
 
 Treat every backup as secret: it holds all client data.
 
-Restore: stop the app, unpack the archive so that its `data/` folder becomes
-`DATA_DIR`, start the app. Try a restore once before you need one.
+**Restore** on one server: stop the app, unpack the archive so that its
+`data/` folder becomes `DATA_DIR`, start the app. With several servers: see
+below. Try a restore once before you need one. Restore only backups your own
+server made: they hold stored Python objects, and one that somebody prepared
+can run programs on your server.
 
 ## When a client reports a problem
 
@@ -274,16 +329,15 @@ with their reference, path, duration and client.
 
 ## Not included
 
-- Sending email (password reset links, expiry reminders).
-- Filing GST returns: the invoices are numbered and kept in
-  `DATA_DIR/billing/invoices.json`, but returns are yours (or your CA's).
+- Reminders before a client's data expires: the date is on the upload page.
+- Filing GST returns, credit notes and e-invoices: the invoices are numbered,
+  kept, and downloaded as a list on `/admin`; the rest is yours (or your CA's).
+- Sending refunds: that is done where the money was received.
 - Alerts when the server is *down* (as opposed to failing a request): point an
   uptime monitor at `/api/health`.
 - Copying backups off the server: schedule the `curl` above somewhere else.
 - Without SMTP settings, no email is sent: sign-ups get free credits
   without confirming, and an admin resets lost passwords on `/admin`.
-- More than one server process: the queue, rate limit, login throttle and
-  dataset cache are per process, and data is on one disk. See "Growing" below.
 
 ## Growing
 
@@ -298,9 +352,130 @@ In order, as clients grow:
 1. **Watch `/admin`**: memory, heavy jobs waiting, disk free.
 2. **Bigger instance, more parallel jobs**: with 4 GB and 2 CPUs set
    `MAX_HEAVY_JOBS=4`; with 8 GB and 4 CPUs, 8. This is a settings change.
-3. **More than one server** needs a shared database for accounts and credits
-   (Postgres), shared file storage for datasets (an S3-style bucket) and a
-   shared store for rate limits (Redis). That is a project of its own, worth
-   starting when one large instance is regularly busy, not before: until
-   then it adds monthly cost and moving parts without serving anyone
-   faster.
+3. **More than one server**, when one large instance is regularly busy, or
+   when a restart must not interrupt anybody. Not before: it adds a database
+   and a bucket to pay for and to look after, and a single user is not served
+   any faster.
+
+## More than one server
+
+Any number of servers can work side by side, behind any load balancer; a
+client may be sent to another one with every request. They share two things:
+
+- **a PostgreSQL database** (`DATABASE_URL`) with accounts, credits, payments,
+  invoices, limits and the list of clients' data;
+- **a private bucket** in S3-compatible storage (`S3_BUCKET` and the settings
+  after it) with clients' files. Without a bucket, `DATA_DIR` must be one
+  folder that every server mounts and that outlives a restart.
+
+Tested with PostgreSQL 16 and a stand-in for S3, with two running servers, one
+of them killed at work, and with the database and the bucket cut off. No real
+bucket was used: upload a file and make a report with yours before you move
+clients to it.
+
+Several workers on one machine need neither: `DATABASE_URL=sqlite:////srv/data/app.db`,
+with `DATA_DIR` on the same disk, and `--workers 4` for uvicorn. (Tried with
+three.)
+
+### Setting it up
+
+1. Create the database and the bucket, both closed to the public.
+2. Give every server **the same settings**: the two above, the admin key, the
+   payment, email and AI keys, and `APP_PUBLIC_URL`. The key that signs
+   sign-ins is made once and kept in the database.
+3. Each server opens up to three times `DB_POOL_SIZE` (5) connections to the
+   database. All of them together must stay below what your database allows.
+4. Start them and open `/admin`: **To put right on the server** says when the
+   database cannot be reached, when the bucket cannot be written to, and when
+   a server uses other storage than the rest.
+
+On Render, a service with a disk cannot have more than one instance. In
+`render.yaml`, take out `disk:` and `DATA_DIR`, and add:
+
+```yaml
+    numInstances: 2
+    envVars:                      # besides the others
+      - key: DATABASE_URL
+        fromDatabase: {name: analytiq-db, property: connectionString}
+      - key: S3_BUCKET
+        sync: false
+      - key: S3_ENDPOINT_URL      # not for AWS
+        sync: false
+      - key: S3_REGION
+        sync: false
+      - key: S3_ACCESS_KEY_ID
+        sync: false
+      - key: S3_SECRET_ACCESS_KEY
+        sync: false
+
+databases:
+  - name: analytiq-db
+```
+
+(Written from Render's documentation, not tried there.)
+
+### Moving an existing server
+
+Accounts, passwords, credits, payments, invoices, datasets and knowledge bases
+come along, and invoice numbers go on where they were. Clients stay signed
+in, unless the new servers were started before the move and have made a
+sign-in key of their own; the command says so.
+
+1. **Stop the old server.** What it changes during the move would be missed.
+2. With the new servers' settings and the old `DATA_DIR`, see what would be
+   copied, then copy it:
+
+   ```
+   python -m app.migrate --dry-run
+   python -m app.migrate
+   ```
+
+   Where the old disk cannot be reached from a command line, download
+   everything from `/admin` as the last thing before stopping the server, and
+   put that in from any machine that reaches the database and the bucket:
+   `python -m app.migrate --restore analytiq-backup-….tar.gz`.
+3. Read the last lines: anything that could not be copied is named. The
+   command can be repeated until nothing is; nothing is copied twice.
+4. Start the new servers. The old folder was only read, so the way back is to
+   start the old server again, without what clients did since.
+
+**Do not run it again once clients use the new servers.** It refuses, and
+`--again` would bring back what they have deleted since.
+
+### Backups and restoring
+
+One of the servers takes the scheduled backup for all of them. With a bucket
+it is kept there and holds **the database only**: switch on versioning or
+replication in the bucket itself, which holds the clients' files. **Download
+everything now** on `/admin` has both.
+
+To restore, stop every server, create a **new, empty database**, and with
+`DATABASE_URL` set to it:
+
+```
+python -m app.migrate --restore analytiq-backup-….tar.gz
+```
+
+The files are taken from the archive, or found in the bucket when the archive
+holds the database only. What clients uploaded after the backup was made is
+in no list any more, and is deleted from the bucket after a day.
+
+If the bucket or the shared folder was lost, replaced or put back by itself,
+the servers refuse to use it and `/admin` says so. Then:
+
+```
+python -m app.migrate --check-storage
+```
+
+goes on with what is there, and names the datasets whose files are gone.
+
+### When a part is away
+
+| Away | What clients see | What you see |
+|---|---|---|
+| One server | nothing, once the load balancer has noticed; what it was working on fails; the credits for it are given back within about 70 minutes | |
+| The database | "Try again in a moment" (503) on everything | `/api/health` answers 200 with `"database": "unreachable"`, so servers are not restarted for it; `/admin` opens with the admin key and says what is away |
+| The bucket | sign-in, billing and charts of data still in memory work; opening other files does not (503) | `/admin` says so |
+
+Each comes back by itself when the database or the bucket does. Errors that
+could not be stored meanwhile are stored then.

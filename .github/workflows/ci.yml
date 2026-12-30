@@ -9,6 +9,22 @@ on:
 jobs:
   backend:
     runs-on: ubuntu-latest
+    # The database several servers share. Without it the tests of that run
+    # against SQLite only.
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: analytiq
+          POSTGRES_PASSWORD: analytiq
+          POSTGRES_DB: analytiq_test
+        ports:
+          - "5432:5432"
+        options: >-
+          --health-cmd "pg_isready -U analytiq -d analytiq_test"
+          --health-interval 5s --health-timeout 5s --health-retries 12
+    env:
+      TEST_POSTGRES_URL: postgresql://analytiq:analytiq@127.0.0.1:5432/analytiq_test
     defaults:
       run:
         working-directory: backend
@@ -62,8 +78,13 @@ jobs:
           cache: "npm"
           cache-dependency-path: frontend/package-lock.json
       - run: pip install pip-audit==2.10.1 bandit==1.9.4
-      # Known vulnerabilities in the pinned Python dependencies.
-      - run: pip-audit -r backend/requirements.txt --progress-spinner off
+      # Known vulnerabilities in the pinned Python dependencies. The one left
+      # out is in Pillow's ImageMath, which the app does not use, and had no
+      # fixed release on 30 December 2026: remove the exception when Pillow
+      # is newer than 13.0.0.
+      - run: >-
+          pip-audit -r backend/requirements.txt --progress-spinner off
+          --ignore-vuln CVE-2026-137940
       # Risky code patterns (medium and high severity); see backend/.bandit.yml.
       - run: bandit -c backend/.bandit.yml -r backend/app -ll -q
       # Known vulnerabilities in the frontend's dependencies.

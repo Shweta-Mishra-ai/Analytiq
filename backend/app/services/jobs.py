@@ -5,6 +5,8 @@ services/jobs.py — the work done on a schedule, whoever is using the app.
   backup     keep a snapshot of everything                    BACKUP_EVERY_HOURS
   payments   credit payments whose buyer never came back,
              issue invoices that could not be issued          hourly
+  credits    give back what was taken for work that ended
+             with its server                                  every ten minutes
 
 One server keeps its own clock. With several, all of them ask and the shared
 database lets one do the job (db.run_when_due), so a snapshot is taken once
@@ -56,12 +58,18 @@ def _payments() -> None:
     catch_up()
 
 
+def _credits() -> None:
+    from app.services.credits import credit_store
+    credit_store.give_back_lost()
+
+
 JOBS: List[Job] = [
     Job("cleanup", lambda: max(config.cleanup_interval_hours, 0.1) * 3600, _cleanup),
     # From the newest snapshot, so a restart neither takes one nor puts the
     # next one off.
     Job("backup", lambda: config.backup_every_hours * 3600, _backup, _last_backup),
     Job("payments", lambda: 3600.0, _payments),
+    Job("credits", lambda: float(CHECK_EVERY_SEC), _credits),
 ]
 
 _due: Dict[str, float] = {}                        # one server's clock

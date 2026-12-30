@@ -126,6 +126,66 @@ def test_links_to_private_addresses_are_refused():
     assert not _public_host("localhost")
 
 
+class _Site:
+    """In place of the internet: what a link's site does when asked."""
+
+    def __init__(self, monkeypatch, does):
+        from app import mcp_server
+        monkeypatch.setattr(mcp_server, "_public_host", lambda host: True)
+        monkeypatch.setattr(mcp_server.urllib.request, "build_opener", lambda *_a: self)
+        self.does, self.sent = does, 0
+
+    def open(self, req, timeout):
+        assert timeout <= 60
+        if isinstance(self.does, Exception):
+            raise self.does
+        return self
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        pass
+
+    def read1(self, n):
+        chunk = self.does(self.sent, n)
+        self.sent += 1
+        return chunk
+
+
+def _answered(code, reason):
+    import urllib.error
+    return urllib.error.HTTPError("https://files.example/x.csv", code, reason, {}, None)
+
+
+@pytest.mark.parametrize("does, words", [
+    (_answered(404, "Not Found"), "The site did not give the file: it answered 404 Not Found."),
+    (_answered(302, "Found"), "That link redirects to another address"),
+    (TimeoutError("timed out"), "could not be downloaded: timed out"),
+    (ConnectionResetError(104, "Connection reset by peer"), "could not be downloaded"),
+])
+def test_a_link_that_gives_no_file_says_why(monkeypatch, does, words):
+    _Site(monkeypatch, does)
+    out = _run(_local([("load_dataset", {"url": "https://files.example/x.csv"})]))[0]
+    assert out.startswith("**Could not do that:**") and words in out
+
+
+def test_a_link_is_not_followed_without_end(monkeypatch):
+    """A site that sends a byte now and then, or never stops sending."""
+    from app import mcp_server
+    from app.config import config
+    ask = [("load_dataset", {"url": "https://files.example/x.csv"})]
+    monkeypatch.setattr(mcp_server, "MAX_FETCH_SEC", 0.05)
+    slow = _Site(monkeypatch, lambda i, n: time.sleep(0.02) or b"a")
+    assert "takes too long to download" in _run(_local(ask))[0] and slow.sent < 10
+    monkeypatch.setattr(mcp_server, "MAX_FETCH_SEC", 60)
+    monkeypatch.setattr(config, "max_file_mb", 1)
+    endless = _Site(monkeypatch, lambda i, n: b"a" * n)
+    assert "larger than 1 MB" in _run(_local(ask))[0] and endless.sent < 10
+    _Site(monkeypatch, lambda i, n: _CSV.encode() if i == 0 else b"")
+    assert "60 rows" in _run(_local(ask))[0]
+
+
 def test_download_links_are_signed_and_expire(tmp_path, monkeypatch):
     from app import mcp_server
     from app.services.blobs import LocalBlobStore
@@ -312,6 +372,56 @@ def test_a_connector_key_does_not_open_the_web_api(server):
     for path in ("/api/datasets", "/api/account"):
         r = httpx2.get(base + path, headers={"Authorization": f"Bearer {key}"})
         assert r.status_code == 401, path
+
+
+def test_an_error_inside_the_server_is_not_shown_to_a_remote_caller(server, monkeypatch):
+    """Its text can name the database, a host or a folder. The caller gets a
+    reference, the operator the error under that reference."""
+    from app import mcp_server
+    from app.services import alerts, db
+    base, tok = server
+    secret = "connection to postgresql://app:hunter2@db.internal failed"
+
+    def ask(error):
+        def broken(*_a, **_k):
+            raise error
+        monkeypatch.setattr(mcp_server, "_store", broken)
+        return _run(_remote(base, tok["mcp_alice"], "list_datasets", {}))
+    for error, words in ((RuntimeError(secret), "The analysis failed"),
+                         (db.Unavailable(secret), "The service is briefly unavailable")):
+        out = ask(error)
+        assert words in out and "hunter2" not in out and "internal" not in out
+        noted = alerts.recent_errors()[0]
+        assert noted["reference"] in out and secret in noted["error"]
+        assert (noted["user"], noted["path"]) == ("mcp_alice", "list_datasets")
+    # On the user's own machine there is nobody to keep it from.
+    assert secret in _run(_local([("list_datasets", {})]))[0]
+
+
+def test_a_dataset_deleted_meanwhile_is_said(server, monkeypatch):
+    from app import mcp_server
+    from app.services.dataset_store import DatasetGone
+    base, tok = server
+
+    def gone(*_a, **_k):
+        raise DatasetGone("abc123")
+    monkeypatch.setattr(mcp_server, "_df", gone)
+    out = _run(_remote(base, tok["mcp_alice"], "data_quality", {"dataset_id": "abc123"}))
+    assert "this dataset has been deleted" in out and "list_datasets" in out
+
+
+def test_a_caller_that_cannot_be_told_apart_is_not_taken_for_the_owner():
+    """An error in reading the request's headers counted as "no headers",
+    which means the machine's own user: files by path, no key."""
+    from app import mcp_server
+
+    class Broken:
+        @property
+        def headers(self):
+            raise RuntimeError("no request here")
+    for ask in (mcp_server._is_local, mcp_server._owner):
+        with pytest.raises(RuntimeError):
+            ask(Broken())
 
 
 def test_a_busy_server_tells_claude_so_in_words(server, monkeypatch):

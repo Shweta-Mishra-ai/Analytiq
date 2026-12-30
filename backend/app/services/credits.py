@@ -12,7 +12,9 @@ expire. Unlimited accounts (admins, the open single-user mode, usernames in
 FREE_USERS, and any account an admin marks unlimited) are never charged.
 
 A charge is taken when the action starts and given back if it fails, so a
-client is never billed for an error (see `charge`). Every change is written
+client is never billed for an error (see `charge`). Until the action ends the
+charge is on record as held: when the server dies at it, out of memory say,
+the credits are given back later (`give_back_lost`). Every change is written
 to an append-only ledger, and a payment is credited at most once whatever
 number of times its confirmation arrives (`grant(..., ref=...)`).
 
@@ -27,6 +29,7 @@ import logging
 import os
 import threading
 import time
+import uuid
 from contextlib import contextmanager
 from datetime import datetime
 from typing import Optional
@@ -138,9 +141,16 @@ def _allowance(account) -> int:
     return config.free_daily_credits
 
 
+# Work that has not ended after this long never will. (One server knows at its
+# start that everything held before it is lost; of several, nobody knows which
+# has died.)
+HELD_SEC = 3600
+
+
 class CreditStore:
     def __init__(self, root: Optional[str] = None):
         self._lock = threading.RLock()
+        self._run = uuid.uuid4().hex           # tells this process from those before it
         self.open(root)
 
     def open(self, root: Optional[str] = None) -> None:
@@ -158,6 +168,7 @@ class CreditStore:
         data = files.load_json(self.path, {})
         data.setdefault("accounts", {})
         data.setdefault("refs", [])
+        data.setdefault("held", {})
         return data
 
     def _save(self) -> None:
@@ -262,8 +273,10 @@ class CreditStore:
                     if e.get("t", 0) >= since][::-1][:limit]
 
     # ── changing ────────────────────────────────────────
-    def spend(self, username: str, action: str, is_admin: bool = False) -> dict:
-        """Take the cost of `action`. Returns what was taken, for `refund`."""
+    def spend(self, username: str, action: str, is_admin: bool = False,
+              hold: bool = False) -> dict:
+        """Take the cost of `action`. Returns what was taken, for `refund`.
+        With `hold` it is given back unless `settle` says the action ended."""
         cost = costs().get(action, 0)
         if cost <= 0 or self.is_unlimited(username, is_admin):
             return {"free": 0, "paid": 0}
@@ -275,14 +288,45 @@ class CreditStore:
             a["free_used"] += from_free
             self._net_take(a, from_free)
             a["paid"] -= from_paid
+            taken = {"free": from_free, "paid": from_paid, "day": a["free_day"]}
+            if hold:
+                key = uuid.uuid4().hex
+                self._data["held"][key] = {**taken, "user": username, "action": action,
+                                           "t": time.time(), "run": self._run}
+                taken["hold"] = key
             self._save()
             self._log(username, -cost, "spend", ACTIONS.get(action, action))
-            return {"free": from_free, "paid": from_paid, "day": a["free_day"]}
+            return taken
+
+    def settle(self, hold: str) -> None:
+        """The action behind this charge has ended: it is not given back."""
+        with self._lock:
+            if self._data["held"].pop(hold, None) is not None:
+                self._save()
+
+    def _lost(self) -> list[dict]:
+        """The charges whose work will not end any more."""
+        with self._lock:
+            return [{**h, "hold": key} for key, h in self._data["held"].items()
+                    if h["run"] != self._run or h["t"] < time.time() - HELD_SEC]
+
+    def give_back_lost(self) -> int:
+        """Give back what was taken for work that a server did not live to
+        finish, or could not be given back when the work failed. Returns how
+        many charges that were."""
+        lost = self._lost()
+        for h in lost:
+            self.refund(h["user"], h, h["action"])
+            logger.warning("credits given back to %s for work that never ended: %s",
+                           h["user"], ACTIONS.get(h["action"], h["action"]))
+        return len(lost)
 
     def refund(self, username: str, taken: dict, action: str) -> None:
         if not (taken.get("free") or taken.get("paid")):
             return
         with self._lock:
+            if "hold" in taken and self._data["held"].pop(taken["hold"], None) is None:
+                return                                         # given back already
             a = self._acct(username)
             # Free credits come back only on the day they were taken from.
             if taken.get("day") == a["free_day"]:
@@ -335,7 +379,10 @@ class CreditStore:
         """An account was deleted. Its balance must not pass to a new
         account created later under the same name; the ledger stays."""
         with self._lock:
-            if self._data["accounts"].pop(username, None) is not None:
+            held = {k: h for k, h in self._data["held"].items() if h["user"] != username}
+            if self._data["accounts"].pop(username, None) is not None \
+                    or len(held) < len(self._data["held"]):
+                self._data["held"] = held
                 self._save()
 
 
@@ -478,7 +525,8 @@ class SqlCreditStore(CreditStore):
             self._write_account(c, row)
         self._db.atomic(run, self._eng())
 
-    def spend(self, username: str, action: str, is_admin: bool = False) -> dict:
+    def spend(self, username: str, action: str, is_admin: bool = False,
+              hold: bool = False) -> dict:
         cost = costs().get(action, 0)
         if cost <= 0 or self.is_unlimited(username, is_admin):
             return {"free": 0, "paid": 0}
@@ -494,14 +542,37 @@ class SqlCreditStore(CreditStore):
             self._write_account(c, a)
             self._add_network(c, net, from_free)
             self._ledger(c, username, -cost, "spend", ACTIONS.get(action, action))
-            return {"free": from_free, "paid": from_paid, "day": a["free_day"]}
+            taken = {"free": from_free, "paid": from_paid, "day": a["free_day"]}
+            if hold:
+                key = uuid.uuid4().hex
+                c.execute(self._db.credit_holds.insert().values(
+                    id=key, username=username, action=action, t=time.time(), **taken))
+                taken["hold"] = key
+            return taken
         return self._db.atomic(run, self._eng())
+
+    def _release(self, c, hold: str) -> bool:
+        from sqlalchemy import delete
+        t = self._db.credit_holds
+        return c.execute(delete(t).where(t.c.id == hold)).rowcount > 0
+
+    def settle(self, hold: str) -> None:
+        self._db.atomic(lambda c: self._release(c, hold), self._eng())
+
+    def _lost(self) -> list[dict]:
+        from sqlalchemy import select
+        t = self._db.credit_holds
+        with self._db.transaction(self._eng()) as c:
+            rows = c.execute(select(t).where(t.c.t < time.time() - HELD_SEC)).mappings().all()
+        return [{**r, "user": r["username"], "hold": r["id"]} for r in rows]
 
     def refund(self, username: str, taken: dict, action: str) -> None:
         if not (taken.get("free") or taken.get("paid")):
             return
 
         def run(c):
+            if "hold" in taken and not self._release(c, taken["hold"]):
+                return                                         # given back already
             a = self._locked_account(c, username)
             net = self._locked_network(c, a["net"])
             # Free credits come back only on the day they were taken from.
@@ -561,9 +632,11 @@ class SqlCreditStore(CreditStore):
 
     def forget(self, username: str) -> None:
         from sqlalchemy import delete
-        t = self._db.credit_accounts
-        self._db.atomic(lambda c: c.execute(delete(t).where(t.c.username == username)),
-                        self._eng())
+
+        def run(c):
+            for t in (self._db.credit_holds, self._db.credit_accounts):
+                c.execute(delete(t).where(t.c.username == username))
+        self._db.atomic(run, self._eng())
 
 
 def _make_store() -> CreditStore:
@@ -586,14 +659,32 @@ class Charge:
 
     def __init__(self, username: str, action: str, is_admin: bool = False):
         self._of = (username, action)
-        self._taken: Optional[dict] = credit_store.spend(username, action, is_admin)
+        self._taken: Optional[dict] = credit_store.spend(username, action, is_admin, hold=True)
+
+    def done(self) -> None:
+        """The client has what the credits were taken for."""
+        taken, self._taken = self._taken, None
+        if taken and "hold" in taken:
+            try:
+                credit_store.settle(taken["hold"])
+            except Exception:
+                # The work is done and the answer on its way. At worst the
+                # credits are given back later, and it was free.
+                logger.warning("a charge of %s could not be settled", self._of[0],
+                               exc_info=True)
 
     def give_back(self) -> None:
         """It was not done. At once, not when the request has ended: the page
         asks for the new balance as soon as it has the answer."""
         taken, self._taken = self._taken, None
         if taken:
-            credit_store.refund(self._of[0], taken, self._of[1])
+            try:
+                credit_store.refund(self._of[0], taken, self._of[1])
+            except Exception:
+                # The client should hear what went wrong with their work, not
+                # with this. The charge is still held: give_back_lost.
+                logger.warning("credits of %s are given back later", self._of[0],
+                               exc_info=True)
 
     def no_answer(self) -> bool:
         """An AI model was asked, and the client got nothing for it. True when
@@ -602,7 +693,8 @@ class Charge:
         back = bool(taken.get("free") or taken.get("paid")) and _without_answer.allow(self._of[0])
         if back:
             self.give_back()
-        self._taken = None
+        else:
+            self.done()
         return back
 
 
@@ -616,6 +708,7 @@ def charging(username: str, action: str, is_admin: bool = False):
     except BaseException:
         paid.give_back()
         raise
+    paid.done()
 
 
 def charge(action: str):

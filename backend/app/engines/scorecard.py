@@ -26,6 +26,7 @@ import pandas as pd
 from app.services.columns import (
     customer_column, discount_rate, event_date, money_column, named, order_column, pick,
     profit_column)
+from app.services.stat_guards import HEADLINE_P
 
 logger = logging.getLogger(__name__)
 
@@ -368,7 +369,7 @@ def _messages(sc, data, rev, profit, disc, customer, periods):
         # to mean something: on 10 against 13 records it named "Jul 2025,
         # 119% of the change", which was chance.
         enough = int(periods[0].sum()) >= 30 and int(periods[1].sum()) >= 30
-        month = (_single_month(pair[0], pair[1])
+        month = (_single_month(*pair)
                  if pair and not whale and enough else None)
         if abs(r.change) < 1:
             # "Fell 0.0%, most of it from one record" explained nothing at length.
@@ -516,8 +517,10 @@ def _returns_message(data, rev, periods, sc) -> Optional[Message]:
 
 def _single_record(data, rev, periods, date_col):
     """(value, date text, share of the change, change without it in %) when
-    one record supplies at least half of the period-on-period change and is
-    ten times a typical record; else None."""
+    one record supplies at least half of the period-on-period change, is ten
+    times a typical record and twice the next largest; else None. Without
+    the last, the largest of many large orders "explained" any small change:
+    in one random file in eight."""
     if not periods:
         return None
     cur, pri = periods[0], periods[1]
@@ -533,6 +536,9 @@ def _single_record(data, rev, periods, date_col):
     top = vals.idxmax()
     v = float(vals[top])
     if v <= 0 or v < 10 * float(vals.abs().median()) or v < 0.5 * abs(delta):
+        return None
+    others = pd.to_numeric(data.loc[cur | pri, rev], errors="coerce").drop(top).abs()
+    if v < 2 * float(others.max()):
         return None
     without = ((s_c - v - s_p) / abs(s_p) if delta > 0
                else (s_c - (s_p - v)) / abs(s_p - v) if s_p - v else None)
@@ -572,11 +578,15 @@ def _monthly_pair(data, rev, date_col, periods):
     return c, p, history
 
 
-def _single_month(c: pd.Series, p: pd.Series):
+def _single_month(c: pd.Series, p: pd.Series, history: pd.Series):
     """(month, its total, its comparison, share of the change) when one month
-    carries at least 60% of the period-on-period change; else None. Twelve
-    months are compared with the same months a year before; three with the
-    prior months' average."""
+    carries at least 60% of the period-on-period change and stands out from
+    the other months; else None. Twelve months are compared with the same
+    months a year before; three with the prior months' average.
+
+    Of a small change some month always carries 60%: without the second
+    condition one was named in half of all files of random sales."""
+    from scipy import stats as st
     delta = float(c.sum()) - float(p.sum())
     if not delta:
         return None
@@ -589,6 +599,16 @@ def _single_month(c: pd.Series, p: pd.Series):
     share = float(d[k]) / delta
     if share < 0.6:
         return None
+    # The month against the rest: the other months' differences from a year
+    # before, or, with three months only, every other month there is.
+    seen, rest = ((d[k], np.delete(d, k)) if len(d) == 12 else
+                  (float(c.iloc[k]), history.drop(c.index[k]).to_numpy(dtype=float)))
+    if len(rest) < 4:
+        return None
+    spread = float(np.std(rest, ddof=1)) * np.sqrt(1 + 1 / len(rest))
+    gap = abs(float(seen) - float(rest.mean()))
+    if spread > 0 and 2 * len(d) * st.t.sf(gap / spread, df=len(rest) - 1) >= HEADLINE_P:
+        return None
     return c.index[k], float(c.iloc[k]), float(base[k]), share
 
 
@@ -599,7 +619,10 @@ def _change_p_value(c: pd.Series, p: pd.Series, history: pd.Series) -> Optional[
     12 months against 12: a paired test on the same calendar months, so the
     season cancels. 3 against 3: the change against the month-to-month
     spread of the whole history (a robust estimate a trend or one shift does
-    not inflate)."""
+    not inflate). That spread is itself uncertain in a short history: taken
+    as known, nine months of chance were "a change" 13% of the time, not 5%.
+    The t distribution was fitted to 200,000 simulated histories of each
+    length from 6 to 48 months."""
     from scipy import stats as st
     if len(c) == len(p) == 12:
         d = c.to_numpy() - p.to_numpy()
@@ -616,7 +639,7 @@ def _change_p_value(c: pd.Series, p: pd.Series, history: pd.Series) -> Optional[
         if sigma <= 0:
             return None
         z = (float(c.sum()) - float(p.sum())) / (sigma * np.sqrt(len(c) + len(p)))
-        return float(2 * st.norm.sf(abs(z)))
+        return float(2 * st.t.sf(abs(z), df=len(diffs) / 2.2))
     res = st.ttest_ind(c.to_numpy(), p.to_numpy(), equal_var=False)
     return float(res.pvalue) if np.isfinite(res.pvalue) else None
 

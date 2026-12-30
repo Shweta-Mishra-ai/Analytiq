@@ -94,7 +94,8 @@ describe('AdminPage', () => {
       'GET /api/admin/users': ({ key }: { key: string }) => {
         const q = new URLSearchParams(key.split('?')[1])
         const from = Number(q.get('offset'))
-        if (q.get('find')) return [200, { total: 1, users: [{ ...person(7), email: 'boss@acme.example' }] }]
+        if (q.get('find'))
+          return [200, { total: 1, users: [{ ...person(7), email: 'boss@acme.example', terms_accepted_at: 1795000000 }] }]
         return [200, { total: 120, users: Array.from({ length: Math.min(50, 120 - from) }, (_, i) => person(120 - from - i)) }]
       },
     })
@@ -110,6 +111,7 @@ describe('AdminPage', () => {
     fireEvent.change(screen.getByLabelText('Find a client'), { target: { value: ' acme ' } })
     fireEvent.submit(screen.getByLabelText('Find a client'))
     expect(await screen.findByText('boss@acme.example')).toBeInTheDocument()
+    expect(screen.getByText(/^terms accepted .*2026$/)).toBeInTheDocument()
     const asked = calls.filter((c) => c.key.startsWith('GET /api/admin/users'))
     expect(asked.at(-1)?.key ?? '').toContain('find=acme&limit=50&offset=0')
     expect(screen.queryByTestId('client-pages')).toBeNull()

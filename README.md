@@ -159,8 +159,8 @@ The app runs without any key: every analysis, dashboard, forecast, model and PDF
 | `RAZORPAY_*`, `STRIPE_*`, `PAYPAL_*` | the provider's dashboard | Selling credit packs: Razorpay (UPI, cards, netbanking), Stripe Checkout, PayPal. Each is on once its keys are set. |
 | `TURNSTILE_SITE_KEY`, `TURNSTILE_SECRET`, `FREE_CREDITS_PER_NETWORK` | Cloudflare / you | Robot check on sign-up, and the daily free credits shared by accounts from one network (30). |
 | `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASSWORD`, `SMTP_FROM` | your mail service | Email confirmation at sign-up (free credits start after it), password reset by email, and receipts. |
-| `UPI_ID`, `UPI_PAYEE_NAME` | your UPI | Direct UPI transfers: the buyer enters the UTR and you approve it on `/admin`. |
-| `GSTIN`, `GST_RATE`, `INVOICE_SAC`, `INVOICE_PREFIX` | you / your CA | Numbered tax invoices (with GSTIN) or receipts for every purchase. |
+| `UPI_ID`, `UPI_PAYEE_NAME` | your UPI | Direct UPI transfers: the buyer scans a QR code, enters the UTR, and you approve it on `/admin`. |
+| `GSTIN`, `GST_RATE`, `INVOICE_SAC`, `INVOICE_PREFIX` | you / your CA | Numbered tax invoices (with GSTIN: the buyer's State, and CGST and SGST or IGST) or receipts for every purchase. |
 | `BUSINESS_NAME`, `BUSINESS_ADDRESS`, `BUSINESS_PHONE` | you | Shown on the public Contact, Terms, Privacy and Refund pages that payment providers check. |
 | `LLM_PRIVACY_MODE` | you choose | `1` forbids sending client data to any cloud model: AI Chat and knowledge-base answers use only the local model (`LOCAL_LLM_URL` / `LOCAL_LLM_MODEL`), documents are indexed on the server, and photos and videos are refused. |
 
@@ -180,7 +180,7 @@ curl -X POST https://your-deployment/api/admin/users \
   -d '{"username": "acme_corp", "password": "a-strong-password"}'
 ```
 
-Usernames are 1–64 characters of `a-z 0-9 . _ -` (case-insensitive; `admin` and `local` are reserved), because each one becomes a storage directory. Passwords need at least 8 characters. After 10 failed sign-ins on one username within 15 minutes, further attempts on it get `429` until the window passes.
+Usernames are 1–64 characters of `a-z 0-9 . _ -` (case-insensitive; `admin` and `local` are reserved), because each one becomes a storage directory. Passwords need at least 8 characters. After 10 failed sign-ins on one username from one address within 15 minutes, further attempts from there get `429` until the window passes; after 100 from anywhere, every attempt on it does.
 
 They then log in at `/api/auth/login` with that username/password (the app's login screen does this for them) and get a token scoped to only their own data. To offboard a client — this **permanently deletes every dataset and knowledge base they own**, not just their login:
 

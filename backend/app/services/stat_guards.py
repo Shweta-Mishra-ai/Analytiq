@@ -186,10 +186,10 @@ class Trend:
     moved: bool              # more than chance, and far enough to matter
 
 
-# One comparison that becomes a card of its own. At the usual 0.05, one file of
-# random numbers in twenty was given a critical finding ("Of the least satisfied
-# employees 19% left, against 14% of the rest"), and each file is asked several
-# such questions.
+# One comparison that becomes a card, or a headline, of its own. At the usual
+# 0.05, 60 staff files of random numbers got five critical findings ("Of the
+# least satisfied employees 19% left, against 14% of the rest"): each file is
+# asked several such questions.
 HEADLINE_P = 0.01
 
 MIN_PERIODS = 10          # fewer points than this do not show a direction

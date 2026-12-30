@@ -94,7 +94,9 @@ def record_error(reference: str, method: str, path: str, user: str, error: BaseE
 #
 # Written by one thread of its own. The error being recorded may be that the
 # database is down: neither the client waiting for an answer nor a thread per
-# error should hang on it.
+# error should hang on it. The thread waits, and stores them once it is back.
+
+_AGAIN_SEC = 5.0
 
 _unsaved: "queue.Queue[dict]" = queue.Queue(maxsize=200)
 _writer: Optional[threading.Thread] = None
@@ -115,12 +117,22 @@ def _share(entry: dict) -> None:
 def _write_shared() -> None:
     while True:
         entry = _unsaved.get()
-        try:
-            _save(entry)
-        except Exception as e:
-            logger.warning("error %s is on this server's list only: %s", entry["reference"], e)
-        finally:
-            _unsaved.task_done()
+        waited = False
+        while True:
+            try:
+                _save(entry)
+            except Exception as e:
+                if db.is_unavailable(e):
+                    if not waited:
+                        logger.warning("error %s will be stored when the database is back",
+                                       entry["reference"])
+                    waited = True
+                    time.sleep(_AGAIN_SEC)
+                    continue
+                logger.warning("error %s is on this server's list only: %s",
+                               entry["reference"], e)
+            break
+        _unsaved.task_done()
 
 
 def _save(entry: dict) -> None:

@@ -3,8 +3,8 @@ tests/test_claims.py — a report says what the data shows, no more and no less.
 
 Reports said "no trend" of amounts that had risen by 70%, listed a steady loss
 as an opportunity ("can be used as a planning assumption"), called rising
-costs good news, warned of manipulated figures in ordinary amounts, and gave
-staff files of random numbers a critical finding. The rates measured here are
+costs good news, warned of ordinary amounts because of their first digits, and
+blamed single months for changes of pure chance. The rates measured here are
 over sets of generated files, so a check that got looser shows up as a count.
 """
 import re
@@ -189,7 +189,7 @@ def _first_digits(values):
 @pytest.mark.parametrize("kind", ORDINARY)
 def test_ordinary_amounts_raise_no_suspicion(kind):
     """Wages, prices and amounts around one size never follow the first-digit
-    law; each was reported as a sign of manipulated figures."""
+    law, and each was reported as a deviation to look into."""
     warned = [bool(_first_digits(ORDINARY[kind](np.random.default_rng(s), 2000))["insights"])
               for s in range(15)]
     assert sum(warned) <= 1
@@ -242,8 +242,7 @@ def _staff(seed, n=1200, by_score=0.0):
 
 
 def test_random_staff_files_have_no_critical_finding():
-    """Four questions at p < 0.05 each: about one random file in seven had a
-    card marked critical."""
+    """Four questions at p < 0.05 each: there were five in these 60 files."""
     critical = [i.title for s in range(60) for i in generate_story(_staff(s)).top_insights
                 if i.severity == "critical"]
     assert len(critical) <= 3, critical
@@ -306,6 +305,66 @@ def test_a_flat_year_is_called_flat():
     first = build_scorecard(pd.DataFrame({"Order Date": d, "Sales": v})).messages[0]
     assert first.title.startswith("Revenue was flat at 36,") and first.kind == "info"
     assert "record" not in first.title + first.detail
+
+
+def _orders(seed, months, event="", n=1500):
+    """`months` months of sales, the same in each but for chance and `event`."""
+    r = np.random.default_rng(seed)
+    first = pd.Timestamp("2023-01-01")
+    last = first + pd.DateOffset(months=months)
+    d = _dates(r, n, (last - first).days, "2023-01-01")
+    v = r.gamma(1, 1000, n)
+    if event == "big month":
+        start = last - pd.DateOffset(months=2)
+        v[(d >= start) & (d < start + pd.DateOffset(months=1))] *= 3
+    if event == "slow quarter":
+        v[d >= last - pd.DateOffset(months=3)] *= .7
+    if event == "big order":
+        v[np.flatnonzero(d >= last - pd.DateOffset(months=3))[0]] = v.sum() / 4
+    return pd.DataFrame({"Order Date": d, "Region": r.choice(list("NSEW"), n),
+                         "Sales": v.round(2)})
+
+
+def _headlines(event="", files=20):
+    from app.engines.scorecard import build_scorecard
+    return [build_scorecard(_orders(s, months, event)).messages[0].title
+            for months in (9, 13, 24) for s in range(files)]
+
+
+def _saying(titles, *ends):
+    return sum(t.endswith(ends) for t in titles)
+
+
+def test_chance_is_not_blamed_on_one_month_or_one_order():
+    """Of a small change some month always carries most: 114 of 216 files in
+    which nothing had happened were headed "..., most of it in one month",
+    and 25 more "..., most of it from one record"."""
+    titles = _headlines()
+    assert _saying(titles, "in one month", "from one record") <= 4
+    calm = _saying(titles, "within its usual swings") + sum(" was flat " in t for t in titles)
+    assert calm >= 52, titles
+    # A fall spread over the whole quarter has no such month either.
+    assert _saying(_headlines("slow quarter"), "in one month", "from one record") <= 4
+
+
+def test_a_month_or_an_order_that_stands_out_is_named():
+    assert _saying(_headlines("big month"), "in one month") >= 54
+    assert _saying(_headlines("big order"), "from one record") >= 58
+
+
+def test_a_short_history_does_not_make_chance_a_change():
+    """The months' own spread was taken as known: of nine months of chance,
+    13 in 100 were "a change" where 5 were meant."""
+    from app.engines.scorecard import _change_p_value
+    r = np.random.default_rng(3)
+    for months in (7, 9, 13):
+        found = 0
+        for x in r.normal(100, 10, (1500, months)):
+            h = pd.Series(x)
+            found += _change_p_value(h.iloc[-3:], h.iloc[-6:-3], h) < .05
+        assert .025 < found / 1500 < .075, (months, found)
+    h = pd.Series([100, 104, 97, 101, 99, 103, 61, 58, 63.])       # and a real fall is one
+    assert _change_p_value(h.iloc[-3:], h.iloc[-6:-3], h) < .01
 
 
 def test_the_insights_page_does_not_cheer_a_change_that_is_chance():

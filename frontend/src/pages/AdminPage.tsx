@@ -13,6 +13,8 @@ interface ClientUser {
   created_at: number
   usage: { used_mb: number; datasets: number; quota_mb: number }
   email?: string
+  /** When they accepted the terms; null for an account you created. */
+  terms_accepted_at?: number | null
   credits?: { unlimited: boolean; account_unlimited: boolean; paid: number; free_left: number }
 }
 interface Status {
@@ -197,7 +199,7 @@ export default function AdminPage() {
   }
 
   return (
-    <div className="mx-auto max-w-4xl space-y-5 p-6" data-testid="admin">
+    <div className="mx-auto max-w-6xl space-y-5 p-6" data-testid="admin">
       <div className="flex items-center justify-between">
         <h1 className="text-lg font-bold text-ink">Analytiq admin</h1>
         <button
@@ -301,7 +303,7 @@ export default function AdminPage() {
             and amount it shows, or find each one yourself before approving.
           </p>
           <div className="overflow-x-auto">
-          <table className="mt-3 w-full min-w-[40rem] text-left text-xs [&_td]:pr-4 [&_th]:pr-4 [&_:last-child]:pr-0">
+          <table className="mt-3 w-full min-w-[40rem] text-left text-xs [&_td]:pr-4 [&_th]:pr-4 [&_td:last-child]:pr-0">
             <thead className="text-[10px] uppercase text-mute">
               <tr>
                 <th className="py-1.5">Client</th>
@@ -382,7 +384,7 @@ export default function AdminPage() {
           </form>
         </div>
         <div className="overflow-x-auto">
-        <table className="mt-3 w-full min-w-[52rem] text-left text-xs [&_td]:pr-4 [&_th]:pr-4 [&_:last-child]:pr-0">
+        <table className="mt-3 w-full min-w-[52rem] text-left text-xs [&_td]:pr-4 [&_th]:pr-4 [&_td:last-child]:pr-0">
           <thead className="text-[10px] uppercase text-mute">
             <tr>
               <th className="py-1.5">Username</th>
@@ -400,7 +402,14 @@ export default function AdminPage() {
                   <div className="font-semibold">{u.username}</div>
                   {u.email && <div className="text-[10px] text-mute">{u.email}</div>}
                 </td>
-                <td className="whitespace-nowrap">{new Date(u.created_at * 1000).toLocaleDateString()}</td>
+                <td className="whitespace-nowrap">
+                  {new Date(u.created_at * 1000).toLocaleDateString()}
+                  {u.terms_accepted_at ? (
+                    <div className="text-[10px] text-mute">
+                      terms accepted {new Date(u.terms_accepted_at * 1000).toLocaleDateString()}
+                    </div>
+                  ) : null}
+                </td>
                 <td>{u.usage.datasets}</td>
                 <td>
                   {u.usage.used_mb} MB{u.usage.quota_mb ? ` of ${u.usage.quota_mb}` : ''}

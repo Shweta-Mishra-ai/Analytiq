@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import io
 import json
+import threading
 import time
 import types
 
@@ -322,6 +323,53 @@ def test_while_the_database_is_down_only_one_request_waits_for_it(monkeypatch):
         db.set_engine(before)
 
 
+def test_errors_are_listed_while_the_database_is_down(shared_mode, monkeypatch):
+    """The error to be noted may be that very outage. The client who met it
+    must not wait for the note as well, and the operator still sees it."""
+    from app.services import alerts
+    monkeypatch.setattr(alerts, "_recent", type(alerts._recent)(maxlen=50))
+    monkeypatch.setattr(alerts, "_AGAIN_SEC", 0.05)
+    asked = threading.Event()
+
+    def down(*_a, **_k):
+        asked.set()
+        time.sleep(0.3)
+        raise db.Unavailable("the database cannot be reached")
+    with monkeypatch.context() as m:
+        m.setattr(db, "atomic", down)
+        m.setattr(db, "transaction", down)
+        start = time.monotonic()
+        for i in range(5):
+            alerts.record_error(f"ref{i}", "GET", "/api/datasets", "asha", db.Unavailable("down"))
+        assert time.monotonic() - start < 0.2, "the client waited for the database"
+        assert asked.wait(5)
+        listed = alerts.recent_errors()
+        assert [e["reference"] for e in listed] == [f"ref{i}" for i in (4, 3, 2, 1, 0)]
+    # Back again: they are stored for every server to show, and none twice.
+    alerts.record_error("ref5", "GET", "/", "-", ValueError("x"))
+    alerts._unsaved.join()
+    for listed in (alerts._read_shared(), alerts.recent_errors()):
+        assert sorted(e["reference"] for e in listed) == [f"ref{i}" for i in range(6)]
+        assert {e["server"] for e in listed} == {db.INSTANCE_ID}
+
+
+def test_an_error_the_database_refuses_does_not_hold_up_the_others(shared_mode, monkeypatch):
+    from app.services import alerts
+    monkeypatch.setattr(alerts, "_recent", type(alerts._recent)(maxlen=50))
+    real = alerts._save
+
+    def save(entry):
+        if entry["reference"] == "odd":
+            raise ValueError("a string literal cannot contain NUL")
+        real(entry)
+    monkeypatch.setattr(alerts, "_save", save)
+    alerts.record_error("odd", "GET", "/", "-", ValueError("x"))
+    alerts.record_error("fine", "GET", "/", "-", ValueError("x"))
+    alerts._unsaved.join()
+    assert [e["reference"] for e in alerts._read_shared()] == ["fine"]
+    assert {e["reference"] for e in alerts.recent_errors()} == {"odd", "fine"}
+
+
 def test_errors_do_not_quote_the_row_that_failed(engines):
     from app.services.user_store import SqlUserStore
     store = SqlUserStore(engines[0])
@@ -359,14 +407,16 @@ def test_expired_counters_and_locks_are_deleted(engines):
 # ── the export a backup is made of ────────────────────────
 
 @pytest.fixture()
-def filled(engines):
+def filled(engines, monkeypatch):
     """A database with something in every kept table."""
+    monkeypatch.setattr(config, "free_daily_credits", 0)
     from app.services.credits import SqlCreditStore
     from app.services.invoices import SqlInvoiceBook
     from app.services.user_store import SqlUserStore
     eng = engines[0]
     SqlUserStore(eng).create("asha", "plenty-long-pw-9", email="आशा@example.com")
     SqlCreditStore(eng).grant("asha", 50, "Starter pack – UPI", ref="upi:1")
+    SqlCreditStore(eng).spend("asha", "chat", hold=True)
     SqlInvoiceBook(eng).issue(**_purchase("upi:1"))
     db.setting("token_secret", lambda: b"\x00\xff" * 16, eng)
 
@@ -468,4 +518,4 @@ def test_an_export_is_one_moment_even_while_payments_arrive(filled, engines, mon
     rows = [json.loads(x) for x in _export(filled).getvalue().splitlines()[1:-1]]
     paid = sum(v["paid"] for t, v in rows if t == "credit_accounts")
     assert paid == sum(v["change"] for t, v in rows if t == "credit_ledger")
-    assert other.balance("asha")["paid"] == 55
+    assert other.balance("asha")["paid"] == 54

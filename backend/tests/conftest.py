@@ -109,6 +109,7 @@ def _fresh_billing_state(tmp_path_factory):
     if db.enabled():
         with db.transaction() as c:
             for t in (db.credit_accounts, db.credit_refs, db.credit_ledger, db.credit_networks,
+                      db.credit_holds,
                       db.orders, db.upi_requests, db.invoices, db.invoice_counters,
                       db.throttle_events, db.rate_windows):
                 c.execute(t.delete())

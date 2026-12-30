@@ -243,8 +243,9 @@ class AppConfig(BaseSettings):
     require_email_verification: bool = Field(default=True, alias="REQUIRE_EMAIL_VERIFICATION")
 
     # Invoices (services/invoices.py). With GSTIN set, INR purchases get a
-    # tax invoice showing the GST included in the price at GST_RATE; without
-    # it, a receipt. Confirm the rate, SAC and place of supply with your CA.
+    # tax invoice showing the GST included in the price at GST_RATE, split by
+    # the State the buyer gives before paying; without it, a receipt. Have
+    # your CA check the rate, the SAC and one invoice.
     gstin: str = Field(default="", alias="GSTIN")
     gst_rate: float = Field(default=18.0, alias="GST_RATE", ge=0, le=100)
     invoice_sac: str = Field(default="", alias="INVOICE_SAC")

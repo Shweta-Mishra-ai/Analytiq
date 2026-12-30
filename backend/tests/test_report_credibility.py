@@ -249,7 +249,8 @@ def test_no_page_or_report_analyses_an_identifier(client, uploaded_dataset_id):
     pdf = client.post(f"/api/reports/{ds}/pdf", json={}).content
     lines = [l for p in PdfReader(io.BytesIO(pdf)).pages
              for l in (p.extract_text() or "").splitlines() if "employee_id" in l]
-    # Allowed: the note that tells the reader to exclude it, and the bare
-    # name in a table cell (column inventories). Not allowed: any sentence
-    # or statistic about it.
-    assert all("Identifier columns (" in l or l.strip() == "employee_id" for l in lines), lines
+    # Allowed: the note that tells the reader to exclude it, and its name in
+    # the column inventory ("Identifiers", 1, employee_id: one line or three,
+    # as pypdf pleases). Not allowed: any sentence or statistic about it.
+    assert all("Identifier columns (" in l or l.strip() in ("employee_id", "Identifiers 1 employee_id")
+               for l in lines), lines
