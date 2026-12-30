@@ -6,6 +6,7 @@ import BiPage from '../pages/BiPage'
 import DashboardPage from '../pages/DashboardPage'
 import DeepAnalysisPage from '../pages/DeepAnalysisPage'
 import EdaPage from '../pages/EdaPage'
+import Outlook from '../components/Outlook'
 import { change, num, pValue } from '../format'
 import { useApp } from '../store/app'
 import { serve } from './serve'
@@ -78,8 +79,27 @@ describe('BiPage', () => {
   it('ranks no group when the gap is chance', async () => {
     serve({ 'GET /api/analytics/d1/bi': report({ cohorts: [{ ...cohort, is_significant: false }] }) })
     render(<BiPage />)
-    expect(await screen.findByText('North')).toBeInTheDocument()
+    // Nothing to see in it, so it opens only on request.
+    fireEvent.click(await screen.findByRole('button', { name: 'Show all 2 groups' }))
+    expect(screen.getByText('North')).toBeInTheDocument()
     expect(screen.queryByText('highest')).toBeNull()
+  })
+
+  it('shows the two ends of a long list', async () => {
+    const cohorts = Array.from({ length: 30 }, (_, i) => (
+      { name: `City ${i}`, n: 40, mean: 90 - i, rank: i + 1, vs_avg_pct: 1 }))
+    serve({
+      'GET /api/analytics/d1/bi': report({
+        cohorts: [{ ...cohort, cohorts, best_cohort: 'City 0', worst_cohort: 'City 29' }],
+      }),
+    })
+    render(<BiPage />)
+    expect(await screen.findByText('… 20 groups between')).toBeInTheDocument()
+    expect(screen.getByText('highest').closest('tr')).toHaveTextContent('City 0')
+    expect(screen.getByText('lowest').closest('tr')).toHaveTextContent('City 29')
+    expect(screen.queryByText('City 14')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'Show all 30 groups' }))
+    expect(screen.getByText('City 14')).toBeInTheDocument()
   })
 
   it('says each finding once', async () => {
@@ -112,6 +132,24 @@ describe('BiPage', () => {
     expect(await screen.findByText('higher')).toBeInTheDocument()
     expect(screen.getByText('−42%')).toBeInTheDocument()
   })
+})
+
+describe('Outlook', () => {
+  const why = (better: number, pct: number) => ({
+    why: {
+      measure: 'Spend', period: '3 months to Nov', prior_period: '3 months to Aug', prior: 32_800,
+      current: 40_700, pct, better, column: null, segments: [], sentences: ['Spend rose.'],
+    },
+    forecast: null, priorities: [], notes: [],
+  })
+
+  it.each([[1, 23.9, 'text-teal'], [-1, 23.9, 'text-rose'], [-1, -5, 'text-teal'], [0, 23.9, 'text-ink']])(
+    'colours a change by whether it is good (%s, %s)', async (better, pct, colour) => {
+      serve({ 'GET /api/analytics/d1/outlook': why(better, pct) })
+      render(<Outlook ds="d1" />)
+      expect(await screen.findByText('Spend: 32.8K → 40.7K')).toBeInTheDocument()
+      expect(screen.getByText(/%$/)).toHaveClass(colour)
+    })
 })
 
 describe('EdaPage', () => {

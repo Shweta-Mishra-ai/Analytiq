@@ -608,8 +608,11 @@ def analyze_time_series(
     df: pd.DataFrame, date_col: str, value_col: str,
 ) -> TimeSeriesResult:
     """Whether the measure moves over time, by the test the report uses, and
-    the ADF stationarity test of its monthly averages."""
-    from app.services.stat_guards import MIN_PERIODS, fit_trend
+    the ADF stationarity test of its monthly averages.
+
+    That test needs years of months: of 10 to 24 it called half of all series
+    of plain noise "not stationary", and one random walk in four stationary."""
+    from app.services.stat_guards import fit_trend
 
     result = TimeSeriesResult(column=value_col, date_col=date_col)
 
@@ -618,7 +621,7 @@ def analyze_time_series(
                 .resample(MONTH_END).mean()
                 .dropna())
 
-        if len(ts) >= MIN_PERIODS and ts.nunique() > 1:
+        if len(ts) >= 60 and ts.nunique() > 1:
             from statsmodels.tsa.stattools import adfuller
             adf_out        = adfuller(ts.values, autolag="AIC")
             result.adf_stat = round(float(adf_out[0]), 4)

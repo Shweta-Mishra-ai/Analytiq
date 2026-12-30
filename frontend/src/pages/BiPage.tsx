@@ -78,6 +78,67 @@ function driverChip(d: RootCause['drivers'][number]): string {
   return `${Math.round(d.impact * 100)}%`
 }
 
+/** A long list shows its two ends, and one that is within chance only on
+ * request: thirty rows of nothing pushed the rest off the screen. */
+function CohortTable({ c }: { c: Cohort }) {
+  const [all, setAll] = useState(false)
+  const n = c.cohorts.length
+  const short = n <= 12
+  const rows = all || (short && c.is_significant) ? c.cohorts : c.is_significant ? c.cohorts.slice(0, 5) : []
+  const end = !all && !short && c.is_significant ? c.cohorts.slice(-5) : []
+  const row = (r: Cohort['cohorts'][number]) => (
+    <tr key={r.name} className="border-t border-edge/60">
+      <td className="px-2 py-1.5 font-semibold text-ink">
+        {r.name}
+        {c.is_significant && r.name === c.best_cohort && (
+          <span className="ml-1 font-normal text-mute">highest</span>
+        )}
+        {c.is_significant && r.name === c.worst_cohort && (
+          <span className="ml-1 font-normal text-mute">lowest</span>
+        )}
+      </td>
+      <td className="px-2 py-1.5 text-mute">{r.n.toLocaleString()}</td>
+      <td className="px-2 py-1.5 text-mute">{num(r.mean)}</td>
+      <td className="px-2 py-1.5 text-mute">{change(r.vs_avg_pct)}</td>
+    </tr>
+  )
+  return (
+    <>
+      {rows.length > 0 && (
+        <div className="mt-3 overflow-x-auto">
+          <table className="w-full text-left text-xs">
+            <thead>
+              <tr className="text-mute">
+                <th className="px-2 py-1.5">Cohort</th>
+                <th className="px-2 py-1.5">n</th>
+                <th className="px-2 py-1.5">Mean</th>
+                <th className="px-2 py-1.5">vs avg</th>
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map(row)}
+              {end.length > 0 && (
+                <tr className="border-t border-edge/60">
+                  <td colSpan={4} className="px-2 py-1.5 text-mute">… {n - 10} groups between</td>
+                </tr>
+              )}
+              {end.map(row)}
+            </tbody>
+          </table>
+        </div>
+      )}
+      {!(short && c.is_significant) && (
+        <button
+          onClick={() => setAll(!all)}
+          className="mt-3 text-xs font-semibold text-accent hover:underline"
+        >
+          {all ? 'Show less' : `Show all ${n} groups`}
+        </button>
+      )}
+    </>
+  )
+}
+
 export default function BiPage() {
   const dataset = useApp((s) => s.dataset)
   const [report, setReport] = useState<BiReport | null>(null)
@@ -151,39 +212,8 @@ export default function BiPage() {
 
           {report.cohorts.map((c, i) => (
             <Panel key={i} title={`Cohorts — ${c.metric_col} by ${c.cohort_col}`}>
-              <p className="mb-3 text-xs text-mute">{c.interpretation}</p>
-              <div className="overflow-x-auto">
-                <table className="w-full text-left text-xs">
-                  <thead>
-                    <tr className="text-mute">
-                      <th className="px-2 py-1.5">Cohort</th>
-                      <th className="px-2 py-1.5">n</th>
-                      <th className="px-2 py-1.5">Mean</th>
-                      <th className="px-2 py-1.5">vs avg</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {c.cohorts.map((row) => (
-                      <tr key={row.name} className="border-t border-edge/60">
-                        <td className="px-2 py-1.5 font-semibold text-ink">
-                          {row.name}
-                          {c.is_significant && row.name === c.best_cohort && (
-                            <span className="ml-1 font-normal text-mute">highest</span>
-                          )}
-                          {c.is_significant && row.name === c.worst_cohort && (
-                            <span className="ml-1 font-normal text-mute">lowest</span>
-                          )}
-                        </td>
-                        <td className="px-2 py-1.5 text-mute">{row.n.toLocaleString()}</td>
-                        <td className="px-2 py-1.5 text-mute">
-                          {num(row.mean)}
-                        </td>
-                        <td className="px-2 py-1.5 text-mute">{change(row.vs_avg_pct)}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
+              <p className="text-xs text-mute">{c.interpretation}</p>
+              <CohortTable c={c} />
             </Panel>
           ))}
 

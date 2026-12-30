@@ -84,7 +84,12 @@ def _outlook(df) -> dict:
         logger.warning("explain_change failed", exc_info=True)
         change = None
     if change:
+        from app.engines.benchmarking import metric_direction
         out["why"] = {"measure": change.measure, "period": change.period,
+                      # More spending is not good news, and a change the months
+                      # make by themselves is no news: 1, -1, or 0 for neither.
+                      "better": 0 if change.usual else
+                                metric_direction(change.measure, df[change.measure]),
                       "prior_period": change.prior_period, "prior": change.prior,
                       "current": change.current, "pct": change.pct,
                       "sentences": change.sentences,

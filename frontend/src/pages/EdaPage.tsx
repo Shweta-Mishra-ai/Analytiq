@@ -144,7 +144,7 @@ export default function EdaPage() {
 
           <Panel title="Univariate analysis">
             <div className="overflow-x-auto">
-              <table className="w-full text-left text-xs">
+              <table className="w-full min-w-[920px] text-left text-xs">
                 <thead>
                   <tr className="text-mute">
                     {['Column', 'Mean', 'Median', 'Std', 'Skew', 'Normality', 'Outliers', 'Best fit', 'Interpretation'].map(
@@ -248,7 +248,8 @@ export default function EdaPage() {
                         {t.column} <span className="font-normal text-mute">over {t.date_col}</span>
                       </div>
                       <div className="mt-0.5 text-mute">
-                        Trend: {t.trend ?? '—'} · Stationary: {t.is_stationary == null ? '—' : t.is_stationary ? 'yes' : 'no'}
+                        Trend: {t.trend ?? '—'}
+                        {t.is_stationary != null && ` · Stationary: ${t.is_stationary ? 'yes' : 'no'}`}
                         {t.seasonality && ` · ${t.seasonality}`}
                       </div>
                       <div className="mt-0.5 text-mute">{t.interpretation}</div>

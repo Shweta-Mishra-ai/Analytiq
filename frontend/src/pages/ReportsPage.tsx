@@ -24,7 +24,6 @@ interface HealthSummary {
     score: number
     grade: string
     label: string
-    color: string
     missing_pct: number
     dup_pct: number
     outlier_pct: number
@@ -46,6 +45,11 @@ const SEVERITY_TONE: Record<string, string> = {
   warning: 'text-amber',
   positive: 'text-teal',
   info: 'text-accent',
+}
+
+// The colours the server sends are the PDF's, for white paper.
+const gradeColour: Record<string, string> = {
+  A: 'text-teal', B: 'text-accent', C: 'text-amber', D: 'text-amber', F: 'text-rose',
 }
 
 export default function ReportsPage() {
@@ -228,16 +232,14 @@ export default function ReportsPage() {
               <>
                 <div className="flex items-center gap-4 rounded-xl border border-edge bg-panel2 px-4 py-3">
                   <div
-                    className="text-3xl font-bold"
-                    style={{ color: health.health.color }}
+                    className={`text-3xl font-bold ${gradeColour[health.health.grade] ?? 'text-ink'}`}
                   >
                     {health.health.score}
                     <span className="text-base text-mute">/100</span>
                   </div>
                   <div className="min-w-0">
                     <div
-                      className="text-sm font-semibold"
-                      style={{ color: health.health.color }}
+                      className={`text-sm font-semibold ${gradeColour[health.health.grade] ?? 'text-ink'}`}
                     >
                       Grade {health.health.grade} — {health.health.label}
                     </div>

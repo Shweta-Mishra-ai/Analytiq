@@ -7,7 +7,7 @@ function fmt(k: Kpi): string {
   const v = k.value
   if (Math.abs(v) >= 1_000_000) return `${(v / 1_000_000).toFixed(1)}M`
   if (Math.abs(v) >= 10_000) return `${(v / 1_000).toFixed(1)}K`
-  return num(v)
+  return num(v, Math.abs(v) >= 1_000 ? 0 : 2)
 }
 
 export default function KpiCard({ kpi }: { kpi: Kpi }) {
@@ -19,11 +19,11 @@ export default function KpiCard({ kpi }: { kpi: Kpi }) {
       >
         {kpi.label}
       </div>
-      <div className="mt-1.5 flex items-baseline gap-2">
+      <div className="mt-1.5 flex flex-wrap items-baseline gap-x-2">
         <span className="t-metric text-2xl text-ink">{fmt(kpi)}</span>
         {kpi.delta !== undefined && kpi.delta !== null && (
           <span
-            className={`text-xs font-semibold ${
+            className={`text-xs font-semibold whitespace-nowrap ${
               kpi.delta_good === true
                 ? 'text-teal'
                 : kpi.delta_good === false

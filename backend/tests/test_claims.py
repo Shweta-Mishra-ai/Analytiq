@@ -126,6 +126,18 @@ def test_the_exploration_page_and_the_report_see_the_same():
     assert run_eda(flat).time_series[0].trend == "No significant trend"
 
 
+def test_stationarity_is_judged_on_years_of_months_only():
+    """Of 24 months of plain noise, four in ten were "Stationary: no"."""
+    def verdicts(months):
+        for seed in range(12):
+            v = np.random.default_rng(seed).normal(100, 10, months)
+            df = pd.DataFrame({"month_end": pd.date_range("2005-01-31", periods=months, freq="ME"),
+                               "reading": v.round(2)})
+            yield run_eda(df).time_series[0].is_stationary
+    assert set(verdicts(24)) == {None}
+    assert list(verdicts(120)).count(True) >= 11
+
+
 # ══════════════════════════════════════════════════════════
 #  Finance
 # ══════════════════════════════════════════════════════════
@@ -283,3 +295,43 @@ def test_personal_data_is_people_not_services():
                        "Email Address": [f"a{i}@example.com" for i in range(n)],
                        "Email Opt In": ["Y", "N"] * 200, "amount": np.arange(n)})
     assert sorted(find_personal_data(df)) == ["Email Address", "Phone", "Surname"]
+
+
+def test_a_flat_year_is_called_flat():
+    """"Revenue fell 0.0% to 136,022, most of it from one record"."""
+    from app.engines.scorecard import build_scorecard
+    d = pd.date_range("2023-01-01", "2024-12-31", freq="D")
+    v = np.where(d.year == 2023, 100.0, 100.2)
+    v[-20] += 60
+    first = build_scorecard(pd.DataFrame({"Order Date": d, "Sales": v})).messages[0]
+    assert first.title.startswith("Revenue was flat at 36,") and first.kind == "info"
+    assert "record" not in first.title + first.detail
+
+
+def test_the_insights_page_does_not_cheer_a_change_that_is_chance():
+    """The report called the same change "within its usual swings"; the page
+    showed "+23.9%" in green."""
+    from app.api.analytics import _outlook
+    from app.engines.scorecard import build_scorecard
+
+    def sales(seed, last=1.0):
+        r = np.random.default_rng(seed)
+        d = _dates(r, 1200, 730)
+        return pd.DataFrame({"Order Date": d, "Region": r.choice(["N", "S"], 1200),
+                             "Sales": (r.gamma(1, 230, 1200)
+                                       * np.where(d >= "2024-01-01", last, 1)).round(2)})
+    calm = 0
+    for seed in range(24):
+        df = sales(seed)
+        why = _outlook(df)["why"]
+        first = build_scorecard(df).messages[0].title
+        if why is None or "within its usual swings" not in first:
+            continue
+        if why["period"] not in first:      # a group that moved in the latest month
+            continue
+        calm += 1
+        assert why["better"] == 0
+        assert "month-to-month swings produce" in why["sentences"][-1]
+    assert calm >= 4
+    grown = _outlook(sales(1, last=2.0))["why"]
+    assert grown["better"] == 1 and "swings" not in " ".join(grown["sentences"])

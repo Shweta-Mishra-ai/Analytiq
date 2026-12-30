@@ -11,6 +11,11 @@ describe('KpiCard', () => {
     expect(screen.getByText('9.3M')).toBeInTheDocument()
   })
 
+  it('gives thousands without paise, as the figure under it does', () => {
+    render(<KpiCard kpi={kpi({ value: 4863.78 })} />)
+    expect(screen.getByText('4,864')).toBeInTheDocument()
+  })
+
   it('formats percentages and counts', () => {
     render(<KpiCard kpi={kpi({ label: 'Margin', value: 21.8, format: 'pct' })} />)
     expect(screen.getByText('21.8%')).toBeInTheDocument()

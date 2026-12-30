@@ -17,9 +17,16 @@ interface Props {
   onClickPoint?: (point: Record<string, unknown>) => void
 }
 
+const GRID = '#232d3f'
+
 export default function PlotlyChart({ figure, onClickPoint }: Props) {
+  // Plotly's own grid is almost white, for a white page.
+  const axes = Object.entries({ xaxis: {}, yaxis: {}, ...figure.layout })
+    .filter(([name]) => /^[xy]axis\d*$/.test(name))
+    .map(([name, axis]) => [name, { gridcolor: GRID, zerolinecolor: GRID, ...(axis as object) }])
   const layout = {
     ...figure.layout,
+    ...Object.fromEntries(axes),
     autosize: true,
     paper_bgcolor: 'rgba(0,0,0,0)',
     plot_bgcolor: 'rgba(0,0,0,0)',

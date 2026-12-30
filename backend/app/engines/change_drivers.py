@@ -89,6 +89,7 @@ class ChangeExplanation:
     where: Optional[Breakdown] = None
     within: Optional[Breakdown] = None
     within_segment: str = ""
+    usual: bool = False                      # no larger than the months vary by themselves
     sentences: List[str] = field(default_factory=list)
 
     @property
@@ -202,7 +203,8 @@ def explain_change(df: pd.DataFrame) -> Optional[ChangeExplanation]:
 
 def explain_change_or_reason(df: pd.DataFrame):
     """(explanation, None) or (None, the reason there is none, in words)."""
-    from app.engines.scorecard import _periods, build_scorecard
+    from app.engines.scorecard import (_change_p_value, _monthly_pair, _periods,
+                                       build_scorecard)
     from app.services.columns import order_column
     sc = build_scorecard(df)
     if not sc.revenue_col:
@@ -237,6 +239,15 @@ def explain_change_or_reason(df: pd.DataFrame):
     if recent is not None:
         return recent, None
     if described is not None:
+        # As the report says of the same change; the page showed it in green.
+        pair = _monthly_pair(data, measure, sc.date_col, periods)
+        p = _change_p_value(*pair) if pair else None
+        if p is not None and p >= 0.05:
+            described.usual = True
+            described.sentences.append(
+                "A change this size is within what this data's month-to-month swings produce "
+                "(p={:.2f}); treat it as a fluctuation, not a trend, until more months confirm "
+                "it.".format(p))
         return described, None
     if headline:
         return None, (headline + ", too little to explain, and in the latest month no "

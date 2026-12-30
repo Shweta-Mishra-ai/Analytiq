@@ -370,7 +370,14 @@ def _messages(sc, data, rev, profit, disc, customer, periods):
         enough = int(periods[0].sum()) >= 30 and int(periods[1].sum()) >= 30
         month = (_single_month(pair[0], pair[1])
                  if pair and not whale and enough else None)
-        if whale:
+        if abs(r.change) < 1:
+            # "Fell 0.0%, most of it from one record" explained nothing at length.
+            title = "{} was flat at {} in the {}".format(sc.revenue_label, fmt(r.value),
+                                                         sc.period)
+            action = ("Look at the segments: a flat total can hide a rise in one and a fall in "
+                      "another.")
+            kind = "info"
+        elif whale:
             v, when, share, without = whale
             title += ", most of it from one record"
             detail = (("One record of {} on {} is larger than the whole change. Without it, "

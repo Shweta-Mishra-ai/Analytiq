@@ -15,7 +15,10 @@ interface Why {
   measure: string
   period: string
   prior_period: string
+  prior: number
+  current: number
   pct: number
+  better: number
   column: string | null
   segments: Segment[]
   sentences: string[]
@@ -62,8 +65,14 @@ function compactMoney(v: number): string {
   const sign = v < 0 ? '−' : ''
   if (a >= 1e9) return `${sign}${(a / 1e9).toFixed(1)}B`
   if (a >= 1e6) return `${sign}${(a / 1e6).toFixed(1)}M`
-  if (a >= 1e3) return `${sign}${(a / 1e3).toFixed(0)}K`
+  if (a >= 1e3) return `${sign}${(a / 1e3).toFixed(a >= 1e5 ? 0 : 1)}K`
   return `${sign}${a.toFixed(0)}`
+}
+
+/** Green and red are for good and bad, which a rise in costs is not and a
+ * change nobody can judge is neither. */
+function tone(change: number, better: number, good: string, bad: string, neither: string) {
+  return !better || !change ? neither : change * better > 0 ? good : bad
 }
 
 const levelStyle: Record<string, string> = {
@@ -148,15 +157,22 @@ export default function Outlook({ ds }: { ds: string }) {
         </Panel>
       )}
 
-      <div className="grid gap-5 lg:grid-cols-2">
+      <div className="grid items-start gap-5 lg:grid-cols-2">
         {data.why && (
           <Panel
             title="What changed and why"
             subtitle={`${data.why.period.charAt(0).toUpperCase()}${data.why.period.slice(1)} against the ${data.why.prior_period}`}
           >
-            <div className={`text-2xl font-bold ${data.why.pct >= 0 ? 'text-teal' : 'text-rose'}`}>
-              {data.why.pct >= 0 ? '+' : '−'}
-              {Math.abs(data.why.pct).toFixed(1)}%
+            <div className="flex flex-wrap items-baseline gap-x-3">
+              <span
+                className={`text-2xl font-bold ${tone(data.why.pct, data.why.better, 'text-teal', 'text-rose', 'text-ink')}`}
+              >
+                {data.why.pct >= 0 ? '+' : '−'}
+                {Math.abs(data.why.pct).toFixed(1)}%
+              </span>
+              <span className="text-xs text-mute">
+                {data.why.measure}: {compactMoney(data.why.prior)} → {compactMoney(data.why.current)}
+              </span>
             </div>
             {data.why.column && data.why.segments.length > 0 && (
               <div className="mt-3 space-y-1.5">
@@ -166,7 +182,7 @@ export default function Outlook({ ds }: { ds: string }) {
                     <span className="w-28 truncate text-ink">{s.segment}</span>
                     <div className="h-2 flex-1 rounded bg-white/5">
                       <div
-                        className={`h-2 rounded ${s.delta < 0 ? 'bg-rose/70' : 'bg-teal/70'}`}
+                        className={`h-2 rounded ${tone(s.delta, data.why!.better, 'bg-teal/70', 'bg-rose/70', 'bg-accent/70')}`}
                         style={{ width: `${Math.max(4, Math.round(s.share * 100))}%` }}
                       />
                     </div>
