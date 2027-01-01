@@ -195,13 +195,15 @@ def generate_pdf(ds_id: str, req: PdfRequest, owner: str = Depends(current_owner
                  _charged: None = Depends(charge("pdf_report"))):
     df = _df_or_404(owner, ds_id)
     from app import i18n
+    from app.engines.sheet_layout import quoted_in
     lang = _check_language(req.language)
     meta = store.get_meta(owner, ds_id)
     data = i18n.data_context(
         df, getattr(meta, "filename", ""), _typed(req.title, "Data Analysis Report"),
         req.subtitle, _typed(req.client_name, "Client"), req.prepared_by,
         # The table the cleaning SQL names is the client's object, not English.
-        table_name_from_filename(getattr(meta, "filename", "")))
+        table_name_from_filename(getattr(meta, "filename", "")),
+        *quoted_in(getattr(meta, "warnings", [])))
     from app.services.limits import heavy_job
     with heavy_job("report", owner), i18n.use_language(lang, **data):
         pdf_bytes = _generate_pdf(df, owner, ds_id, req)
@@ -211,6 +213,7 @@ def generate_pdf(ds_id: str, req: PdfRequest, owner: str = Depends(current_owner
 
 
 def _generate_pdf(df, owner: str, ds_id: str, req: PdfRequest) -> bytes:
+    from app.engines.sheet_layout import is_layout_note
     from app.engines.transactions import is_derivation_note
     from app.engines.data_profiler import profile_dataset
     from app.engines.story_engine import detect_domain, generate_story
@@ -343,10 +346,11 @@ def _generate_pdf(df, owner: str, ds_id: str, req: PdfRequest) -> bytes:
             getattr(store.get_meta(owner, ds_id), "filename", "")),
         "omitted": omitted,
         "source_file": getattr(store.get_meta(owner, ds_id), "filename", "") or "",
-        # How the figures were derived where the file did not hold them
-        # (a revenue column computed from quantity and price).
+        # How the figures were derived where the file did not hold them (a
+        # revenue column computed from quantity and price), and what of the
+        # sheet is not in them.
         "data_notes": [w for w in getattr(store.get_meta(owner, ds_id), "warnings", []) or []
-                       if is_derivation_note(w)],
+                       if is_derivation_note(w) or is_layout_note(w)],
     }
     pdf_bytes = build_pdf(
         df=df, config=pdf_config, profile=profile,

@@ -107,8 +107,12 @@ def store_extracted(owner: str, name: str, size: int, df: pd.DataFrame, source: 
                     warnings: list[str]):
     """The same for a table an AI model read from a picture or a video."""
     from app.engines.data_validator import validate_dataframe
+    from app.engines.sheet_layout import without_totals
     from app.services.dataset_store import store
     from app.services.table_extractor import ExtractionError
+    # A photographed bill or register ends in a total as a rule.
+    warnings = list(warnings)
+    df = without_totals(df, warnings)[0]
     validation = validate_dataframe(df)
     if not validation.is_valid:
         raise ExtractionError("Extracted table is not usable: " + "; ".join(validation.errors))

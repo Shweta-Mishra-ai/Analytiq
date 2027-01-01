@@ -180,9 +180,9 @@ def _date_share(s: pd.Series) -> float:
         return 0.0
     # Read as the upload reads them: a time of day or the name of a month is
     # not a date, and was reported as one that blocks the analysis.
-    from app.engines.data_loader import _parse_dates
+    from app.engines.date_reading import parse_dates
     try:
-        return float(_parse_dates(sample).notna().mean())
+        return float(parse_dates(sample).notna().mean())
     except (ValueError, TypeError):
         return 0.0
 
@@ -220,7 +220,11 @@ def _check_types(df: pd.DataFrame, issues: List[ReadinessIssue]) -> None:
 
 
 def _check_missing(df: pd.DataFrame, issues: List[ReadinessIssue]) -> None:
+    from app.services.blanks import either_or
+    none = either_or(df)
     for col in df.columns:
+        if col in none:
+            continue
         pct = float(df[col].isna().mean() * 100)
         if pct >= 100:
             issues.append(ReadinessIssue(
@@ -387,8 +391,8 @@ def assess_readiness(df: pd.DataFrame) -> ReadinessReport:
     report.issues = issues
     report.ready = not any(i.blocking for i in issues)
     report.personal_data_columns = find_personal_data(df)
-    total_cells = max(int(df.size), 1)
-    report.observed_pct = float((1 - df.isna().sum().sum() / total_cells) * 100)
+    from app.services.blanks import missing_pct
+    report.observed_pct = 100 - missing_pct(df)
     report.summary = _summarise(report)
     return report
 

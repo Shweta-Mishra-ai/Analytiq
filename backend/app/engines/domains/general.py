@@ -92,7 +92,10 @@ def _insights_general(df: pd.DataFrame, stats: Dict, corrs: List, compared=()) -
                        "the typical one.".format(col),
                 severity="info", category="data_quality"
             ))
-        if abs(skew) > 1.5 and col in continuous:
+        # A long tail on one side and a bulge on the other can leave the
+        # average where the typical record is, or beyond it.
+        if abs(skew) > 1.5 and col in continuous and (mean - median) * skew > 0 \
+                and len(set(fmt_pair(mean, median))) == 2:
             said.add(col)
             # "Report median for this column" was a note to an analyst.
             average, typical = fmt_pair(mean, median)

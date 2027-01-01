@@ -53,10 +53,10 @@ def find_date_col(df: pd.DataFrame) -> Optional[str]:
     found = event_date(df, at_least=1)
     if found is not None:
         return found
-    from app.engines.data_loader import _parse_dates
+    from app.engines.date_reading import parse_dates
     for c in df.columns:
         if (is_text_dtype(df[c]) and named(c, "date", "created", "timestamp", "datetime")
-                and _parse_dates(df[c]).notna().mean() > 0.9):
+                and parse_dates(df[c]).notna().mean() > 0.9):
             return c
     return None
 

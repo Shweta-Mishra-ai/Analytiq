@@ -247,6 +247,12 @@ def money_column(df: pd.DataFrame) -> Tuple[Optional[str], str]:
             c, *_NOT_ALL, *PERSONAL, "net", "gross", "operating"))
         if income:
             return income, "Revenue"
+        # A list of expenses had no headline figure, no trend and no forecast.
+        # "Cost" beside a price or a stock is that of one piece, no spending.
+        cost = cost_column(df)
+        if cost and (named(cost, "expense", "expenditure") or event_date(df) is not None) and not any(
+                named(c, "price", "stock", "quantity", "unit", "sku", "inventory") for c in others):
+            return cost, "Spend"
     return None, ""
 
 

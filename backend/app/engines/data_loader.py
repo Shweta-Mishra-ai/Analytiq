@@ -18,6 +18,9 @@ from typing import Optional, List
 logger = logging.getLogger(__name__)
 
 
+from app.engines import sheet_layout as layout
+from app.engines.date_reading import from_eight_digits, read_dates
+from app.config import config
 from app.services.dtypes import text_columns
 from app.services.text import IN_JSON, cleaned, decode, marked_encoding
 from app.services.wording import agree, count
@@ -49,15 +52,18 @@ def load_file(uploaded_file, sheet_name=0) -> LoadResult:
         fname  = uploaded_file.name.lower()
         sheets = []
         df     = None
+        texts  = []                       # what the sheet calls itself: its title, its name
+        merged = set
 
         # ── Read by type ───────────────────────────────────
         # Tab-separated and plain-text exports go through the same reader,
         # which finds the separator (comma, semicolon, tab or bar) itself.
         if fname.endswith((".csv", ".tsv", ".txt")):
-            df = _load_csv(uploaded_file, warnings_list)
+            df = _load_csv(uploaded_file, warnings_list, texts)
 
         elif fname.endswith((".xlsx", ".xls")):
-            df, sheets = _load_excel(uploaded_file, sheet_name, warnings_list)
+            df, sheets = _load_excel(uploaded_file, sheet_name, warnings_list, texts)
+            merged = lambda: _merged_labels(uploaded_file, sheet_name)        # noqa: E731
 
         elif fname.endswith(".json"):
             df = _load_json(uploaded_file, warnings_list)
@@ -70,12 +76,28 @@ def load_file(uploaded_file, sheet_name=0) -> LoadResult:
             return LoadResult(df=None, success=False,
                 error="File is empty or could not be parsed.")
 
+        # ── The table in the sheet ─────────────────────────
+        a_sheet = not fname.endswith(".json")
+        if a_sheet:
+            df = layout.without_empty(df, warnings_list)
+
         # ── Clean column names ─────────────────────────────
         df, col_warnings = _clean_columns(df)
         warnings_list.extend(col_warnings)
 
         # ── Basic sanitization (keep original data) ────────
         df = _sanitize(df, warnings_list)
+
+        # ── Totals, labels given once, a column a month ────
+        as_read = df
+        df, totals = layout.without_totals(df, warnings_list)
+        if a_sheet:
+            df = layout.labels_filled(df, warnings_list, totals, merged)
+            stem = re.sub(r"\.\w+$", "", uploaded_file.name)
+            df = layout.periods_as_rows(df, warnings_list, texts + [stem], totals, config.max_rows)
+        if df is not as_read:
+            # A "Total" in the column of dates had left them all as text.
+            df = _sanitize(df, [])
 
         return LoadResult(
             df=df, success=True,
@@ -101,7 +123,7 @@ def _not_utf8(encoding: str) -> str:
             "characters look right.".format(encoding))
 
 
-def _load_csv(f, warnings: list) -> Optional[pd.DataFrame]:
+def _load_csv(f, warnings: list, texts: Optional[list] = None) -> Optional[pd.DataFrame]:
     """Load CSV — tries multiple encodings and separators.
 
     Encodings are tried strictly. With `encoding_errors="replace"` UTF-8
@@ -133,23 +155,35 @@ def _load_csv(f, warnings: list) -> Optional[pd.DataFrame]:
     def _read(**kw):
         with _warnings.catch_warnings(record=True) as caught:
             _warnings.simplefilter("always", pd.errors.ParserWarning)
-            df = pd.read_csv(io.BytesIO(raw), low_memory=False,
-                             on_bad_lines="warn", **kw)
+            df = pd.read_csv(io.BytesIO(raw), **{"low_memory": False, "on_bad_lines": "warn", **kw})
         skipped = sum(str(w.message).count("Skipping line") for w in caught
                       if issubclass(w.category, pd.errors.ParserWarning))
         return df, skipped
 
     for enc in encodings:
+        # Whole lines from the top, to see where the table begins.
+        top = raw[:200_000].decode(enc, "replace")
+        top = top[:top.rfind("\n") + 1] if len(raw) > 200_000 else top
         for sep in separators:
+            start = layout.csv_start(top.lstrip("\ufeff"), sep)
+            how = dict(encoding=enc, sep=sep)
+            if start:
+                how.update(header=None, names=list(range(len(start.names))), skiprows=start.lines)
             try:
-                df, skipped = _read(encoding=enc, sep=sep)
+                df, skipped = _read(**how)
             except UnicodeDecodeError:
                 break      # this encoding is wrong whatever the separator
             except Exception:
                 logger.debug("_load_csv: suppressed exception", exc_info=True)
                 continue
             if df.shape[1] >= 2:  # at least 2 columns = real CSV
-                df = _restore_leading_zeros(df, raw, enc, sep, warnings)
+                df = _restore_leading_zeros(df, _read, how, warnings, start and start.names)
+                if start:
+                    df.columns = [n or "Unnamed: {}".format(i) for i, n in enumerate(start.names)]
+                    if start.title and texts is not None:
+                        texts.extend(start.title)
+                    if start.row > 1:
+                        warnings.append(layout.title_note(start.row, start.title))
                 if enc != "utf-8":
                     warnings.append(_not_utf8(enc))
                 if sep != ",":
@@ -180,8 +214,8 @@ def _load_csv(f, warnings: list) -> Optional[pd.DataFrame]:
     return None
 
 
-def _restore_leading_zeros(df: pd.DataFrame, raw: bytes, enc: str, sep: str,
-                           warnings: list) -> pd.DataFrame:
+def _restore_leading_zeros(df: pd.DataFrame, read, how: dict, warnings: list,
+                           names: Optional[list] = None) -> pd.DataFrame:
     """Keep codes such as 02134 or 000123 as written.
 
     The parser reads them as integers, so postcode 02134 became 2134 and
@@ -189,16 +223,11 @@ def _restore_leading_zeros(df: pd.DataFrame, raw: bytes, enc: str, sep: str,
     joins to the system it came from. Integer columns are read again as
     text, and any column with a zero-padded value keeps its text form.
     """
-    import warnings as _warnings
     int_cols = [c for c in df.columns if pd.api.types.is_integer_dtype(df[c])]
     if not int_cols:
         return df
     try:
-        with _warnings.catch_warnings():
-            _warnings.simplefilter("ignore", pd.errors.ParserWarning)
-            as_text = pd.read_csv(io.BytesIO(raw), encoding=enc, sep=sep, dtype=str,
-                                  usecols=int_cols, on_bad_lines="warn",
-                                  keep_default_na=False)
+        as_text, _skipped = read(**how, dtype=str, usecols=int_cols, keep_default_na=False)
     except Exception:
         logger.debug("_restore_leading_zeros: re-read failed", exc_info=True)
         return df
@@ -208,7 +237,7 @@ def _restore_leading_zeros(df: pd.DataFrame, raw: bytes, enc: str, sep: str,
     for c in int_cols:
         if as_text[c].str.match(r"^\s*[+-]?0\d").any():
             df[c] = as_text[c].str.strip().values
-            kept.append(str(c))
+            kept.append(str(names[c] if names else c))
     if kept:
         warnings.append("Kept leading zeros in {} — read as codes, not numbers.".format(
             ", ".join("'{}'".format(c) for c in kept)))
@@ -219,7 +248,26 @@ def _restore_leading_zeros(df: pd.DataFrame, raw: bytes, enc: str, sep: str,
 #  EXCEL LOADER
 # ══════════════════════════════════════════════════════════
 
-def _load_excel(f, sheet_name, warnings: list):
+def _merged_labels(f, sheet_name) -> set:
+    """What stands in the cells merged over several rows; nothing for a file
+    whose size makes reading it a second time slow."""
+    if f.size > 5 * 1024 * 1024 or not f.name.lower().endswith(".xlsx"):
+        return set()
+    try:
+        from openpyxl import load_workbook
+        f.seek(0)
+        book = load_workbook(f)
+        names = book.sheetnames
+        ws = book[sheet_name if sheet_name in names else
+                  names[sheet_name if isinstance(sheet_name, int) and sheet_name < len(names) else 0]]
+        return {str(ws.cell(m.min_row, m.min_col).value).strip()
+                for m in ws.merged_cells.ranges if m.max_row > m.min_row}
+    except Exception:
+        logger.warning("reading the merged cells failed", exc_info=True)
+        return set()
+
+
+def _load_excel(f, sheet_name, warnings: list, texts: Optional[list] = None):
     """Load Excel — returns (df, sheet_names)."""
     try:
         xl     = pd.ExcelFile(f)
@@ -233,6 +281,10 @@ def _load_excel(f, sheet_name, warnings: list):
 
         df = xl.parse(sheet_name, na_values=["", "NA", "N/A", "null",
                                                "NULL", "None", "none", "#N/A"])
+        df, title = layout.excel_table(df, warnings)
+        if texts is not None:
+            name = str(sheets[sheet_name] if isinstance(sheet_name, int) else sheet_name)
+            texts.extend(title + [name])
         return df, sheets
     except Exception as e:
         raise Exception("Excel read error: {}".format(str(e)))
@@ -336,7 +388,9 @@ def _clean_columns(df: pd.DataFrame):
     original = list(df.columns)
 
     # Strip whitespace from column names
-    df.columns = [str(c).strip() for c in df.columns]
+    # A date in the head of a column is "2023-01-01", not "… 00:00:00".
+    df.columns = [str(c).strip() if isinstance(c, (str, int)) else layout.written(c) or str(c)
+                  for c in df.columns]
 
     # Find blank/unnamed columns
     blank_cols = [c for c in df.columns
@@ -405,7 +459,7 @@ def _sanitize(df: pd.DataFrame, warnings: list) -> pd.DataFrame:
         logger.warning("_sanitize: suppressed exception", exc_info=True)
 
     # Try to improve dtypes for object columns (safe — won't break values)
-    df = _smart_dtype_inference(df)
+    df = _smart_dtype_inference(df, warnings)
     try:
         _codes_as_labels(df)
     except Exception:
@@ -440,6 +494,7 @@ _DATE_SHAPES = re.compile(
     r"\d{4}-\d{1,2}-\d{1,2}(?:[ T]\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?"
     r"|\d{4}/\d{1,2}/\d{1,2}"
     r"|\d{1,2}[/.-]\d{1,2}[/.-]\d{4}(?:\s+\d{1,2}:\d{2}(?::\d{2})?)?"
+    r"|\d{1,2}/\d{1,2}/\d{2}(?:\s+\d{1,2}:\d{2}(?::\d{2})?)?"
     r"|\d{1,2}[ -](?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*[ -,]+\d{4}"
     r"|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.? \d{1,2},? \d{4}"
     r")\s*$", re.IGNORECASE)
@@ -454,9 +509,9 @@ def _looks_like_dates(s: pd.Series) -> bool:
     return sample.str.match(_DATE_SHAPES).mean() >= 0.95
 
 
-def _smart_dtype_inference(df: pd.DataFrame) -> pd.DataFrame:
+def _smart_dtype_inference(df: pd.DataFrame, warnings: Optional[List[str]] = None) -> pd.DataFrame:
     """
-    Carefully improve dtypes.
+    Carefully improve dtypes; `warnings` takes what the user should check.
     Only converts when >80% of values successfully convert — and even
     then, a cell that fails to convert keeps its ORIGINAL value rather
     than being silently destroyed into a blank. A "Revenue" column that's
@@ -512,7 +567,7 @@ def _smart_dtype_inference(df: pd.DataFrame) -> pd.DataFrame:
         named = bool(words & _DATE_WORDS)
         if named or _looks_like_dates(df[col]):
             try:
-                converted = _parse_dates(df[col])
+                converted, order = read_dates(df[col])
                 filled = int((df[col].notna()
                               & (df[col].astype(str).str.strip() != "")).sum())
                 # By name, 70% of the filled cells; by content, 95% — the
@@ -524,8 +579,26 @@ def _smart_dtype_inference(df: pd.DataFrame) -> pd.DataFrame:
                 if ok:
                     unparsed = df[col][converted.isna() & df[col].notna()]
                     unparsed = unparsed[unparsed.astype(str).str.strip() != ""]
+                    if order and warnings is not None:
+                        i = converted.first_valid_index()
+                        warnings.append(
+                            "The dates in '{}' can be read with the day or the month first, and nothing in "
+                            "the file says which: '{}' was read as {} {:%b %Y}, with the day first.".format(
+                                col, str(df[col][i]).strip(), converted[i].day, converted[i]))
                     df[col] = (converted if unparsed.empty
                                else converted.where(converted.notna(), df[col]))
+            except Exception:
+                logger.warning("_smart_dtype_inference: suppressed exception", exc_info=True)
+
+    # 20240401, as SAP and many banks write a date.
+    for col in df.columns:
+        name = _name_words(col)
+        if name & {"date", "dt", "dob"} and not name & _SKIP_WORDS and not (
+                pd.api.types.is_datetime64_any_dtype(df[col]) or pd.api.types.is_bool_dtype(df[col])):
+            try:
+                converted = from_eight_digits(df[col])
+                if converted is not None:
+                    df[col] = converted
             except Exception:
                 logger.warning("_smart_dtype_inference: suppressed exception", exc_info=True)
 
@@ -562,65 +635,3 @@ def decorated_numbers(s: pd.Series) -> pd.Series:
     raw = raw.where(~neg, "-" + raw.str.strip("()"))
     out = pd.to_numeric(raw, errors="coerce")
     return out.where(s.notna())
-
-
-def _parse_dates(s: pd.Series) -> pd.Series:
-    """Parse dates in whichever day/month order the column actually uses.
-
-    pandas infers a single format from the first value, month-first unless
-    told otherwise. A day-first column (31/01/2024 — the usual order in the
-    UK, India and most of Europe) whose first value is ambiguous
-    (01/02/2024) was read month-first; every value with a day above 12 then
-    failed, and the whole column stayed text. Both orders are tried and the
-    one that parses more values wins; on a tie the default stands.
-
-    A column that mixes year-first values (2025-03-03, from a system
-    export) with day- or month-first ones (13/10/2024, typed in Excel) is
-    parsed as two groups. pandas takes one format from the first value, so
-    the whole column was read as 13/10/2024 and every 2025-03-03 became a
-    blank; with a third of the dates lost the column stayed text, and the
-    dataset had no trend, forecast or customer recency at all. Parsing the
-    lot with format="mixed" is no better: with dayfirst it reads 2025-03-04
-    as the 3rd of April.
-    """
-    text = s.astype(str)
-    year_first = text.str.match(r"^\s*\d{4}[-/.]\d{1,2}[-/.]\d{1,2}") & s.notna()
-    if year_first.any() and (~year_first & s.notna()).any():
-        parts = [_parse_uniform(s[year_first]), _parse_uniform(s[~year_first])]
-        combined = pd.concat(parts).reindex(s.index)
-        if pd.api.types.is_datetime64_any_dtype(combined):
-            return combined
-    return _parse_uniform(s)
-
-
-# "Jan-23" and "Mar'24": a month and a year, as Excel writes them.
-_MONTH_YEAR = re.compile(
-    r"^\s*(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?[\s\-/'’]*(\d{2})\s*$", re.I)
-_TIME_ONLY = r"\s*\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?\s*(?:[ap]\.?m\.?)?\s*"
-
-
-def _parse_uniform(s: pd.Series) -> pd.Series:
-    """Dates written one way throughout: day-first or month-first, whichever
-    reads more of them (see _parse_dates).
-
-    A value without a year is no date. pandas fills in what is missing: "Jan"
-    became January of the year 1, "Jan-23" the 23rd of January of the year 1,
-    and a time of day, "13:08", today's date."""
-    import warnings
-    text = s.astype("string")
-    s = s.mask(text.str.fullmatch(_TIME_ONLY, case=False).fillna(False).astype(bool))
-    short = text.str.extract(_MONTH_YEAR)
-    if len(short) and short[0].notna().sum() >= 0.95 * max(int(s.notna().sum()), 1) \
-            and short[1].nunique() < 20:                 # not the days of a month
-        return pd.to_datetime(short[0].str[:3].str.title() + short[1], format="%b%y",
-                              errors="coerce")
-    with warnings.catch_warnings():
-        # Trying both orders on purpose: pandas warns that ISO dates ignore
-        # dayfirst, and that it fell back to per-value parsing.
-        warnings.simplefilter("ignore", UserWarning)
-        month_first = pd.to_datetime(s, errors="coerce")
-        day_first = pd.to_datetime(s, errors="coerce", dayfirst=True)
-    found = day_first if day_first.notna().sum() > month_first.notna().sum() else month_first
-    if pd.api.types.is_datetime64_any_dtype(found):
-        found = found.where(found.dt.year >= 1000)
-    return found

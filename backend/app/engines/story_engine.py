@@ -31,8 +31,10 @@ from app.engines.domains.sales     import _insights_sales
 from app.engines.domains.finance   import _detect_finance_cols, _insights_finance
 from app.engines.domains.marketing import _insights_marketing
 from app.engines.domains.general   import _insights_general
+from app.engines.domains.cash      import CAME, cash_insights
 from app.engines.domains.over_time import over_time_insights
 from app.engines.domains.plans     import one_thing, plan_insights, readable
+from app.services.blanks import missing_pct
 from app.services.columns import (PERSONAL, PLANS, cost_column, money_column, named, order_column,
                                   words,
                                   summary_of)
@@ -90,6 +92,8 @@ _COMPANY_SIZE = {"employees", "number", "num", "no", "of", "count", "total", "co
 def detect_domain(df: pd.DataFrame) -> Tuple[str, float]:
     """(what the file is about, how much says so): one of the kinds of
     business the report has rules for, or "general"."""
+    from app.engines.domains.kinds import apart
+    df = apart(df)[0]
     # "Employees" in a list of companies is their size.
     names = [c for c in df.columns if not (
         "employees" in words(c) and set(words(c)) <= _COMPANY_SIZE)]
@@ -296,7 +300,7 @@ def _build_narrative_summary(
     """
     n_crit = sum(1 for i in deduped if i.severity == "critical")
     n_warn = sum(1 for i in deduped if i.severity == "warning")
-    miss   = round(df.isna().mean().mean() * 100, 1)
+    miss   = round(missing_pct(df), 1)
     n_rows = len(df)
 
     # ── HEADLINE: pick the single most important claim ─────────────────────
@@ -339,6 +343,10 @@ def _build_narrative_summary(
         if top_business is not None:
             headline = f"{top_business.problem}."
             headline = headline.replace("..", ".")
+
+    # Of a statement the first thing to know is what was left over.
+    if headline is None and CAME in df.columns:
+        headline = next((i.problem for i in deduped if i.category == "cash flow"), None)
 
     # Only fall back to a correlation if it is NOT a mechanical tautology.
     if headline is None:
@@ -421,6 +429,7 @@ def _build_narrative_summary(
 
 def generate_story(df: pd.DataFrame) -> StoryReport:
     domain, confidence = detect_domain(df)
+    cash = cash_insights(df)
     # More than planned is spending in a finance file unless a name says otherwise.
     df, plan, left_out = readable(df, otherwise=-1 if domain == "finance" else 0)
 
@@ -448,7 +457,7 @@ def generate_story(df: pd.DataFrame) -> StoryReport:
     else:
         raw = _insights_general(df, all_stats, corrs, planned.get("compared", ()))
     for key in ("insights", "findings", "risks", "actions"):
-        raw[key] = planned.get(key, []) + list(raw.get(key, []))
+        raw[key] = cash[key] + planned.get(key, []) + list(raw.get(key, []))
     raw["compared"] = set(raw.get("compared", ())) | planned.get("compared", set())
     # A sheet with a row a month is about where its figures went.
     moved = over_time_insights(df, raw["compared"])
@@ -573,7 +582,7 @@ def generate_story(df: pd.DataFrame) -> StoryReport:
                          if not (_nums(f) and _nums(f) <= said)]
     if not findings_flat:
         n_cat = len(df.select_dtypes(include=["object", "string"]).columns)
-        miss_pct = round(df.isna().mean().mean() * 100, 1)
+        miss_pct = round(missing_pct(df), 1)
         findings_flat = [
             "{:,} records × {} columns ({} numeric, {} categorical)".format(
                 len(df), len(df.columns), len(num_cols), n_cat),

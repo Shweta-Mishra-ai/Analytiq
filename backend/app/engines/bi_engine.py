@@ -883,7 +883,8 @@ def run_bi(df: pd.DataFrame) -> BIReport:
     """
     from app.engines.chart_exporter import _group_column, _measures
     from app.engines.domains.base import group_columns, labels_as_text
-    df = labels_as_text(df)
+    from app.engines.domains.kinds import apart
+    df = labels_as_text(apart(df)[0])
     # The measures a reader asks about first, as the charts rank them: money,
     # then those with a good or a bad direction. The first columns of the
     # file were taken, and an HR file was described by age and daily rate.

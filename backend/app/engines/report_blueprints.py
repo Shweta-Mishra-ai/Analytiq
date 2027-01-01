@@ -108,6 +108,9 @@ _PLAN = Section("plan", "Plan & Result",
 _CHANGE = Section("change", "Change over Time",
                   "How the measures moved over the period covered.",
                   ("trend",))
+_CASH = Section("cash", "Cash Flow",
+                "What came in, what went out, and what was left over.",
+                ("cash flow",))
 _DATA = Section("data", "Data Observations",
                 "What to know about the data before relying on a figure.",
                 ("data_quality", "quality"))
@@ -304,7 +307,7 @@ GENERAL = Blueprint(
                 "What the data describes and how it is distributed."),
         Section("findings", "Findings",
                 "What the analysis established, strongest first."),
-        _PLAN, _CUSTOMERS, _GROUPS, _CHANGE,
+        _CASH, _PLAN, _CUSTOMERS, _GROUPS, _CHANGE,
         Section("relationships", "Relationships & Drivers",
                 "What moves with what, and how strongly.",
                 ("correlation", "driver")),

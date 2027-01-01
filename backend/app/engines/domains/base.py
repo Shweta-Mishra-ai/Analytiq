@@ -558,12 +558,12 @@ def correlations(df: pd.DataFrame, min_r: float = 0.25,
             and df[c].nunique(dropna=True) >= 2 and not is_calendar_number(c, df[c])]
     if len(cols) < 2:
         return []
-    steps = steps_of(df)
+    steps, one_or_other = steps_of(df), _one_or_the_other(df, cols)
     if steps is not None:
         df = steps.changes(df, cols)
     R, N = _rank_correlations(df, cols)
     a, b = np.triu_indices(len(cols), k=1)
-    keep = np.isfinite(R[a, b]) & (N[a, b] >= 10)
+    keep = np.isfinite(R[a, b]) & (N[a, b] >= 10) & ~one_or_other[a, b]
     a, b = a[keep], b[keep]
     r, n = R[a, b], N[a, b]
 
@@ -594,6 +594,22 @@ def correlations(df: pd.DataFrame, min_r: float = 0.25,
     results = [e for e in results if abs(e["r"]) >= min_r]
     results.sort(key=lambda x: abs(x["r"]), reverse=True)
     return results
+
+
+def _one_or_the_other(df: pd.DataFrame, cols: List[str]) -> np.ndarray:
+    """Which pairs of columns are never filled together, as a matrix. The debit
+    and the credit of a statement "move in opposite directions" because each
+    row is one of them; that is how the list is written, not a finding."""
+    out = np.zeros((len(cols), len(cols)), dtype=bool)
+    # One credit in fifty lines is enough: of a list with few receipts the
+    # debit is hardly ever 0.
+    some = [j for j, c in enumerate(cols) if (df[c] == 0).mean() >= 0.02]
+    if len(some) < 2:
+        return out
+    held = np.column_stack([(df[cols[j]].fillna(0) != 0).to_numpy(dtype=np.float32) for j in some])
+    both, each = held.T @ held, held.sum(axis=0)
+    out[np.ix_(some, some)] = both <= 0.02 * np.minimum.outer(each, each)
+    return out
 
 
 def correlation(df: pd.DataFrame, a: str, b: str) -> "tuple[float, float, int, dict]":

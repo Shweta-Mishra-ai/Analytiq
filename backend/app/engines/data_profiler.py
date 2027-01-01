@@ -348,10 +348,12 @@ def _missing_measures(df: pd.DataFrame) -> List[str]:
     from app.engines.domains.base import is_id_column
     from app.services.dtypes import text_columns
     out = []
+    from app.services.blanks import either_or
+    none = either_or(df)
     groups = [c for c in text_columns(df)
               if 2 <= df[c].nunique() <= 30 and not is_id_column(c, df[c])]
     for col in df.select_dtypes(include="number").columns:
-        if pd.api.types.is_bool_dtype(df[col]) or is_id_column(col, df[col]):
+        if pd.api.types.is_bool_dtype(df[col]) or is_id_column(col, df[col]) or col in none:
             continue
         miss = df[col].isna()
         rate = float(miss.mean())
@@ -594,7 +596,9 @@ def profile_dataset(df: pd.DataFrame) -> DatasetProfile:
     datetime_cols    = df.select_dtypes(include="datetime").columns.tolist()
 
     total_cells   = df.shape[0] * df.shape[1]
-    missing_cells = int(df.isnull().sum().sum())
+    from app.services.blanks import either_or, missing
+    none          = either_or(df)
+    missing_cells = int(missing(df).to_numpy().sum())
     repeats       = repeated_rows(df)
     dup_rows      = repeats.copies
 
@@ -602,7 +606,7 @@ def profile_dataset(df: pd.DataFrame) -> DatasetProfile:
     col_profiles = []
     for col in df.columns:
         try:
-            col_profiles.append(_profile_column(df, col))
+            col_profiles.append(_profile_column(df if col not in none else df[df[col].notna()], col))
         except Exception:
             # Absolute fallback — never crash
             col_profiles.append(ColumnProfile(

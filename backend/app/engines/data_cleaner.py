@@ -264,8 +264,10 @@ def auto_clean(df: pd.DataFrame) -> tuple[pd.DataFrame, CleaningReport]:
                         "-- ROW_NUMBER() OVER (PARTITION BY <all columns>) and delete rn > 1."))
 
     # ── 5. Per-column cleaning ─────────────────────────────
+    from app.services.blanks import either_or
+    none = either_or(df)
     for col in df.columns:
-        _clean_column(df, col, report)
+        _clean_column(df, col, report, none)
 
     # ── 6. Identity duplicates ─────────────────────────────
     # drop_duplicates above removes only byte-identical rows. The commoner
@@ -335,8 +337,9 @@ def _merge_case_variants(df: pd.DataFrame, col: str, report: CleaningReport) -> 
                    c=_q(col), k=_lit(b), v=_lit(a)) for a, b in mapping.items()))
 
 
-def _clean_column(df: pd.DataFrame, col: str, report: CleaningReport):
-    """Apply all relevant cleaning to one column."""
+def _clean_column(df: pd.DataFrame, col: str, report: CleaningReport, none=frozenset()):
+    """Apply all relevant cleaning to one column. `none`: the columns whose
+    empty cells say "none" (services/blanks.py)."""
     s = df[col]
 
     # ── 5a. Strip string whitespace ────────────────────────
@@ -398,8 +401,22 @@ def _clean_column(df: pd.DataFrame, col: str, report: CleaningReport):
                             "FROM {{table}} GROUP BY 1;").format(c=_q(col)))
             return
 
-        if missing_pct > 60:
-            # Too many missing — drop the column
+        if col in none:
+            report.add(col,
+                       "{} empty cells ({:.1f}%)".format(missing, missing_pct),
+                       "left as they are — each row fills this column or the other, and an "
+                       "empty cell means none",
+                       "{} nulls".format(missing), "{} nulls".format(missing), 0,
+                       sql=("-- {c} is empty where the row fills its counterpart: nothing is missing.\n"
+                            "SELECT COUNT(*) AS empty_cells FROM {{table}} WHERE {c} IS NULL;"
+                            ).format(c=_q(col)))
+            return
+
+        amount = (pd.api.types.is_numeric_dtype(s) and not pd.api.types.is_bool_dtype(s)
+                  and _is_amount(col))
+        if missing_pct > 60 and not amount:
+            # Too many missing — drop the column. Not an amount: a refund on
+            # one sale in five is money, and its total went with it.
             df.drop(columns=[col], inplace=True)
             report.add(col,
                        "{:.1f}% missing ({} cells)".format(missing_pct, missing),
@@ -442,8 +459,7 @@ def _clean_column(df: pd.DataFrame, col: str, report: CleaningReport):
                             "WHERE {c} IS NULL;").format(c=_q(col)))
             return
 
-        elif (pd.api.types.is_numeric_dtype(s) and not pd.api.types.is_bool_dtype(s)
-                and _is_amount(col)):
+        elif amount:
             # An amount is never invented. Filling a blank profit or sale with
             # the median added money that was never earned to every total: 58
             # blanks in a sales file became 46,000 of profit, and a profit

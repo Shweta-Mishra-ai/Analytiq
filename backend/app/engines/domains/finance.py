@@ -605,6 +605,8 @@ def _finance_margin_volatility(df, cols, stats, insights, findings, risks, opps)
         over = count(len(margin), period_word(period))
 
         findings.append(
+            f"The margin was {mean_m:.1f}% throughout the {over}."
+            if f"{lo:.1f}" == f"{hi:.1f}" else
             f"Margin averages {mean_m:.1f}% across {over} but ranges "
             f"{lo:.1f}% to {hi:.1f}% (SD {sd_m:.1f}pp, CV {cv:.2f})"
         )
@@ -674,7 +676,9 @@ def _finance_loss_making_segments(df, cols, stats, insights, findings, risks, op
             profit = df[cols["rev"]].astype(float) - df[cols["cost"]].astype(float)
         else:
             return
-        col, seg = _losing_groups(df, profit, cols["cat"])
+        # A line of rent has no revenue and loses nothing.
+        earns = df[cols["rev"]] if cols["rev"] and not cols["profit"] else None
+        col, seg = _losing_groups(df, profit, cols["cat"], earns)
         if col is None:
             return
         losers, earned = seg[seg < 0].sort_values(), float(seg[seg > 0].sum())
@@ -726,7 +730,7 @@ def _finance_loss_making_segments(df, cols, stats, insights, findings, risks, op
         logger.warning("Loss-making segment analysis failed", exc_info=True)
 
 
-def _losing_groups(df, profit: pd.Series, first: Optional[str]):
+def _losing_groups(df, profit: pd.Series, first: Optional[str], earns=None):
     """(column, the profit of each of its groups): the grouping whose
     loss-making groups take the most of what the others earn; (None, None)
     without one that matters. Only the category or department was looked at,
@@ -743,6 +747,8 @@ def _losing_groups(df, profit: pd.Series, first: Optional[str]):
             continue
         by = profit.groupby(df[col])
         seg = by.sum(min_count=1).dropna()
+        if earns is not None and (earns.groupby(df[col]).sum() <= 0).mean() >= 0.5:
+            continue
         earned, lost = float(seg[seg > 0].sum()), float(-seg[seg < 0].sum())
         # Below 1% it is a rounding error on the total.
         if len(seg) < 2 or earned <= 0 or lost / earned < 0.01:

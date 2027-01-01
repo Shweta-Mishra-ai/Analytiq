@@ -213,7 +213,9 @@ def _lines(d: pd.DataFrame, labels: List[str], plan: str, result: str) -> Tuple[
         income = {v for v in found if _comes_in(v)} if not named(c, *_WHO) else set()
         if any(named(v, *_TEAMS) for v in found):
             income = {v for v in income if words(v) != ("sales",)}
-        if income and len(income) < len(found):
+        # "Direct sales, Online sales, Referral" are three ways to sell.
+        from app.engines.domains.kinds import _COSTS, _RESULTS
+        if income and any(named(v, *_COSTS, *_RESULTS) for v in found if v not in income):
             return c, {v: 1 if v in income else -1 for v in found}
     return "", {}
 
@@ -335,11 +337,13 @@ def readable(df: pd.DataFrame, otherwise: int = 0) -> Tuple[pd.DataFrame, Option
     was left out in a sentence each). Every engine adds up and averages what it
     is given: a year's budget "fell to 0" in the months to come, and revenue
     and costs made one total of which revenue was 55%."""
+    from app.engines.domains.kinds import apart
+    df, notes = apart(df)
     df, ahead = so_far(dated(df))
     found = plan_of(df, otherwise)
     if found is not None and found.lines:
         df = df.drop(columns=[found.plan, found.result])
-    return df, found, [ahead] if ahead else []
+    return df, found, notes + ([ahead] if ahead else [])
 
 
 def one_thing(a: str, b: str) -> bool:

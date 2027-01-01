@@ -28,11 +28,12 @@ from app.services.wording import agree, count
 logger = logging.getLogger(__name__)
 
 
+from app.services import blanks  # noqa: E402
 from app.services.stat_guards import HEADLINE_P, p_eq  # noqa: E402
 
 def compute_health(df: pd.DataFrame) -> dict:
     rows, cols   = len(df), len(df.columns)
-    missing_pct  = (df.isna().sum().sum() / max(df.size, 1)) * 100
+    missing_pct  = blanks.missing_pct(df)
     dup_pct      = repeated_rows(df).copies / max(rows, 1) * 100
     num_cols     = df.select_dtypes(include="number").columns.tolist()
     # The report's one outlier rule (app.engines.outliers), so this count
@@ -338,7 +339,7 @@ def build_insights(df: pd.DataFrame, niche: str) -> list:
                 ))
 
     # ── Universal: Missing data risk ──────────────────────
-    miss = df.isna().sum()
+    miss = blanks.missing(df).sum()
     bad_cols = miss[miss / len(df) > 0.3].sort_values(ascending=False)
     if len(bad_cols) > 0:
         col_list = ", ".join(

@@ -25,6 +25,9 @@ interface TileSpec {
   x?: string
   y?: string
   agg?: string
+  // Drawn from the table with income and expenses, or actual and budget, in
+  // columns of their own.
+  apart?: boolean
 }
 
 interface TileState {
@@ -132,6 +135,7 @@ export default function DashboardPage() {
         y: t.y,
         agg: t.agg ?? 'sum',
         title: '',
+        apart: t.apart ?? false,
         filters,
       })
         .then((r) =>

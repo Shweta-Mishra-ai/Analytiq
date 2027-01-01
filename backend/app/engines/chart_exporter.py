@@ -39,7 +39,7 @@ from app.engines.domains.base import (  # noqa: E402
     group_columns, is_calendar_number, is_id_column, labels_as_text)
 from app.i18n import column_name, month_year, tr  # noqa: E402
 from app.services.columns import (  # noqa: E402
-    PERSONAL, PLANS, RUNNING, cost_column, covered, event_date, is_rate, money_column, named,
+    PERSONAL, PLANS, RUNNING, _periods_from, cost_column, covered, event_date, is_rate, money_column, named,
     profit_column, summary_of, words)
 from app.services.dtypes import MONTH_END, text_columns  # noqa: E402
 
@@ -64,14 +64,17 @@ class ReportChart:
 # A total of these means something; of anything else it does not.
 _ADDITIVE = {"revenue", "sales", "amount", "cost", "costs", "expense", "expenses",
              "spend", "profit", "income", "units", "quantity", "qty", "orders",
-             "volume", "budget", "opex", "capex", "payment", "payments", "fee",
+             "volume", "budget", "opex", "capex", "payment", "payments", "fee", "amt",
+             "debit", "debits", "deposit", "deposits", "withdrawal", "withdrawals",
              "fees", "tax", "sold", "gmv", "turnover", "bookings", "hours",
              # Counted: "average conversions is highest in Email" was the
              # exhibit of a campaign file.
              "clicks", "impressions", "conversions", "leads", "signups", "visits",
              "sessions", "views", "installs", "downloads", "visitors", "registrations",
              "applications", "enquiries", "inquiries", "calls", "tickets", "complaints",
-             "defects", "deliveries", "shipments", "admissions", "joiners", "leavers", "hires"}
+             "defects", "deliveries", "shipments", "admissions", "joiners", "leavers", "hires",
+             # What a sheet adds up itself without saying of what (sheet_layout).
+             "figures"}
 _MONEY = {"revenue", "sales", "amount", "cost", "expense", "spend", "profit",
           "income", "budget", "gmv", "turnover", "bookings", "salary", "price"}
 _GROUP_WORDS = {"region", "department", "dept", "category", "segment", "channel",
@@ -115,7 +118,9 @@ def is_additive(col) -> bool:
     if named(col, "income") and named(col, *PERSONAL):
         return False
     # "Actual" beside a budget is what was spent; an "actual temperature" is not.
-    if words(col) in (("actual",), ("actuals",), ("achieved",), ("achievement",)):
+    # "Credit" of a bank statement is; a credit limit or a credit score is not.
+    if words(col) in (("actual",), ("actuals",), ("achieved",), ("achievement",), ("credit",), ("cr",),
+                      ("dr",), ("money", "in"), ("money", "out")):
         return True
     if named(col, *RUNNING):
         return False
@@ -283,9 +288,18 @@ def _drawing(T: dict):
 
 
 def _png(fig) -> bytes:
+    """The picture, cut to what is drawn. A label written far outside the axes
+    would make it as wide: one of 60 million pixels was asked for, and one of
+    8 million, which is allowed, takes 13 GB."""
     buf = io.BytesIO()
-    fig.savefig(buf, format="png", dpi=200, bbox_inches="tight", pad_inches=0.08)
-    plt.close(fig)
+    try:
+        drawn = fig.get_tightbbox(fig.canvas.get_renderer())
+        wide, high = fig.get_size_inches()
+        if drawn.width > 2 * wide or drawn.height > 2 * high:
+            raise ValueError("a chart of {:.0f} × {:.0f} inches".format(drawn.width, drawn.height))
+        fig.savefig(buf, format="png", dpi=200, bbox_inches=drawn.padded(0.08))
+    finally:
+        plt.close(fig)
     return buf.getvalue()
 
 
@@ -312,15 +326,18 @@ def _bars(T, labels, values, value_label, ref=None, ref_label="",
         ax.barh(y, values, color=T["accent"], height=0.62)
         ax.set_yticks(y)
         ax.set_yticklabels([str(l)[:28] for l in labels])
-        top = max(values) if len(values) else 0
+        low, top = min([0, *values]), max([0, *values])
+        span = (top - low) or 1
         for yi, v in zip(y, values):
-            ax.text(v + top * 0.01, yi, (_pct(v) if percent else fmt(v)),
-                    va="center", fontsize=8.5, color=T["text"])
+            ax.text(v + (0.01 if v >= 0 else -0.01) * span, yi, (_pct(v) if percent else fmt(v)),
+                    va="center", ha="left" if v >= 0 else "right", fontsize=8.5, color=T["text"])
         if ref is not None:
             ax.axvline(ref, color=T["text_muted"], linestyle="--", linewidth=0.9)
             ax.text(ref, n - 0.35, " " + ref_label, fontsize=8, color=T["text_muted"],
                     va="bottom")
-        ax.set_xlim(0, top * 1.15 if top > 0 else 1)
+        ax.set_xlim(low - (0.15 * span if low < 0 else 0), top + (0.15 * span if top > 0 or low == 0 else 0))
+        if low < 0:
+            ax.axvline(0, color=T["text_muted"], linewidth=0.9)
         ax.set_xlabel(value_label)
         _value_axis(ax, T, horizontal=True, percent=percent)
         ax.spines["left"].set_visible(False)
@@ -467,6 +484,8 @@ def _by_group(df, T, metric, group, summary=None) -> Optional[ReportChart]:
     data = data[data[group].isin(top)]
     agg = data.groupby(group)[metric].agg("sum" if additive else "mean")
     agg = agg.sort_values(ascending=False)
+    if additive:
+        agg = agg[agg != 0]                          # salaries bring in no income
     if len(agg) < 2:
         return None
     m_lbl = _mid(_label(metric))
@@ -478,7 +497,12 @@ def _by_group(df, T, metric, group, summary=None) -> Optional[ReportChart]:
     high, low = fmt_pair(float(agg.iloc[0]), float(agg.iloc[-1]))
     gap = (agg.iloc[0] - agg.iloc[-1]) / abs(agg.iloc[-1]) * 100 if agg.iloc[-1] else float("nan")
     parts = []
-    if additive:
+    if additive and agg.iloc[-1] < 0:                # with a minus among them there are no shares
+        parts.append(tr("{high} has the largest total {measure} ({high_value}); {low} the smallest "
+                        "({low_value}).", high=hi, measure=m_lbl, high_value=high, low=lo,
+                        low_value=low))
+        shows = True
+    elif additive:
         share = agg.iloc[0] / agg.sum() * 100 if agg.sum() else 0
         parts.append(tr("{high} has the largest total {measure} ({high_value}, {share} of "
                         "the total shown); {low} the smallest ({low_value}).",
@@ -1101,6 +1125,86 @@ def _top_items(df, T, metric, item) -> Optional[ReportChart]:
                        png=png, caption=caption, kind="top_items", columns=(metric, item))
 
 
+# ── a bank statement ──────────────────────────────────────
+
+def _money_by_month(T, months: pd.DataFrame) -> Optional[ReportChart]:
+    """What came in beside what went out, month by month."""
+    from app.engines.domains.cash import CAME, WENT
+    if len(months) < 2:
+        return None
+    names, x = [month_year(m.start_time) for m in months.index], np.arange(len(months))
+    with _drawing(T):
+        fig, ax = plt.subplots(figsize=(7.6, 3.0))
+        for name, off, color in ((CAME, -0.2, T["accent"]), (WENT, 0.2, T["text_muted"])):
+            ax.bar(x + off, months[name].to_numpy(), 0.38, color=color, label=_label(name))
+        ax.legend(loc="lower left", bbox_to_anchor=(0, 1.0), frameon=False, fontsize=8.5, ncol=2,
+                  borderaxespad=0.2)
+        every = max(1, int(np.ceil(len(months) / 12)))
+        ax.set_xticks(x[::every])
+        ax.set_xticklabels(names[::every], rotation=0 if len(x[::every]) <= 8 else 35,
+                           ha="center" if len(x[::every]) <= 8 else "right")
+        ax.set_ylabel(tr("Amount"))
+        _value_axis(ax, T, horizontal=False)
+        png = _png(fig)
+    gap = months[WENT] - months[CAME]
+    k, n = int((gap > 0).sum()), len(months)
+    caption = (tr("More came in than went out in each of the {n} months.", n=n) if not k else
+               tr("More went out than came in in {k} of {n} months, most in {month} (by {gap}).", k=k, n=n,
+                  month=names[int(gap.to_numpy().argmax())], gap=fmt(float(gap.max()))))
+    return ReportChart(title=tr("Money in and money out by month"), png=png, caption=caption, kind="cash",
+                       columns=(CAME, WENT))
+
+
+def _money_went_to(T, table: Optional[pd.DataFrame], spent: float) -> Optional[ReportChart]:
+    """Who was paid most."""
+    if table is None or not spent:
+        return None
+    top = table.head(10)
+    share = top["paid"] / spent * 100
+    png = _bars(T, list(top.index), top["paid"].to_numpy(), tr("Money out"))
+    caption = tr("'{name}' took the most: {amount}, {share} of all that went out.", name=top.index[0],
+                 amount=fmt(float(top["paid"].iloc[0])), share="{:.0f}%".format(share.iloc[0]))
+    if len(top) > 1:
+        caption += " " + tr("The {n} names shown took {share} together.", n=len(top),
+                            share="{:.0f}%".format(share.sum()))
+    return ReportChart(title=tr("Where the money went"), png=png, caption=caption, kind="paid to")
+
+
+def _balance_by_day(df, st, T) -> Optional[ReportChart]:
+    """The balance at the end of each day, its lowest point marked."""
+    if st.balance is None:
+        return None
+    d = df[[st.date, st.balance]].dropna()
+    if len(d) < 5 or d[st.date].nunique() < 5:
+        return None
+    if d[st.date].iloc[0] > d[st.date].iloc[-1]:          # the newest line first
+        d = d.iloc[::-1]
+    day = d.groupby(d[st.date].dt.normalize())[st.balance].last().astype(float)
+    low_at, high_at = day.idxmin(), day.idxmax()
+
+    def on(t):
+        return "{} {}".format(t.day, month_year(t))
+    with _drawing(T):
+        fig, ax = plt.subplots(figsize=(7.6, 3.0))
+        ax.step(day.index, day.to_numpy(), where="post", color=T["accent"], linewidth=1.6)
+        ax.plot([low_at], [day[low_at]], marker="o", markersize=5, color=T["negative"])
+        ax.axhline(0, color=T["text_muted"], linewidth=0.9)
+        ax.set_ylabel(_label(st.balance))
+        _value_axis(ax, T, horizontal=False)
+        import matplotlib.dates as mdates
+        from matplotlib.ticker import FuncFormatter
+        long = (day.index[-1] - day.index[0]).days > 120
+        ax.xaxis.set_major_locator(mdates.AutoDateLocator(maxticks=8))
+        ax.xaxis.set_major_formatter(FuncFormatter(
+            lambda v, _: month_year(mdates.num2date(v)) if long else on(mdates.num2date(v))))
+        png = _png(fig)
+    low, high, last = (fmt(float(v)) for v in (day[low_at], day[high_at], day.iloc[-1]))
+    return ReportChart(
+        title=tr("Balance at the end of each day"), png=png, kind="balance", columns=(st.balance,),
+        caption=tr("The balance was lowest on {day} ({low}) and highest on {other} ({high}).", day=on(low_at),
+                   low=low, other=on(high_at), high=high) + " " + tr("It ended at {last}.", last=last))
+
+
 def build_report_charts(df: pd.DataFrame, theme_name: str = "", domain: str = "general",
                         max_charts: int = 5) -> List[ReportChart]:
     """The charts worth printing for this dataset, most useful first.
@@ -1112,7 +1216,13 @@ def build_report_charts(df: pd.DataFrame, theme_name: str = "", domain: str = "g
     pure chance. Such a chart is printed only where there is little else."""
     from app.engines import report_theme
     from app.engines.domains.plans import readable
+    from app.engines.domains import cash
     T = report_theme.get(theme_name, domain)
+    given, statement = df, None
+    try:
+        statement = cash.statement_of(df)
+    except Exception:
+        logger.warning("reading the statement failed", exc_info=True)
     df, found, _left_out = readable(df, otherwise=-1 if domain == "finance" else 0)
     measures = _measures(df)
     # A plan is not a result: "Monthly total budget" and its distribution
@@ -1126,10 +1236,12 @@ def build_report_charts(df: pd.DataFrame, theme_name: str = "", domain: str = "g
         measures = [rev] + [m for m in measures if m != rev]
     outcome = _outcome(df)
     df = labels_as_text(df)
-    groupings = _groupings(df, exclude=(outcome[0],) if outcome else ())
-    group = groupings[0] if groupings else None
     date_col = _event_date(df)
     summary = summary_of(df)
+    # The months of a sheet are its time, not groups to compare.
+    when = _periods_from(df)[1] if summary is not None else []
+    groupings = _groupings(df, exclude=[*when, *(outcome[:1] if outcome else ())])
+    group = groupings[0] if groupings else None
     primary = measures[0] if measures else None
     factor, gaps, moved, apart = None, [], [], None
     try:
@@ -1149,6 +1261,10 @@ def build_report_charts(df: pd.DataFrame, theme_name: str = "", domain: str = "g
         logger.warning("choosing the exhibits failed", exc_info=True)
 
     plan, planned = [], None
+    if statement is not None:
+        plan = [lambda: _money_by_month(T, cash.by_month(given, statement)),
+                lambda: _money_went_to(T, cash.payees(given, statement), float(statement.went.sum())),
+                lambda: _balance_by_day(given, statement, T)]
     if found is not None:
         planned = found if found.result == primary else None
         plan.append(lambda: _against_plan(found, T))

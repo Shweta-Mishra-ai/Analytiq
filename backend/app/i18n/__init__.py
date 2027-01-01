@@ -132,8 +132,22 @@ def data_context(df, *extra: str) -> dict:
         s = df[c]
         if s.dtype == object or str(s.dtype) in ("string", "str", "category"):
             values.update(_norm(v) for v in s.dropna().astype(str).unique()[:200_000])
-    return {"protected": protected_from(df, *extra),
-            "columns": [str(c) for c in df.columns], "values": values}
+    columns = [str(c) for c in df.columns]
+    try:
+        # The names the report gives to amounts it has told apart: "Money in".
+        from app.engines.domains.kinds import apart
+        columns += [str(c) for c in apart(df)[0].columns if str(c) not in columns]
+    except Exception:
+        logger.warning("the names of the amounts told apart are not known", exc_info=True)
+    return {"protected": protected_from(df, *(x for c in columns[len(df.columns):] for x in _as_written(c)),
+                                        *extra),
+            "columns": columns, "values": values}
+
+
+def _as_written(column: str) -> List[str]:
+    """A column's name in the ways the reports write it."""
+    label = column.replace("_", " ").strip()
+    return [column, label, label.lower(), label[:1].upper() + label[1:]]
 
 
 _WORD = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|\d+")
@@ -180,11 +194,7 @@ def column_name(name: str) -> str:
 def protected_from(df, *extra: str, max_values: int = 200_000) -> List[str]:
     """The data's own words: column names as the reports write them, and
     the values of text columns."""
-    out = []
-    for c in df.columns:
-        name = str(c)
-        label = name.replace("_", " ").strip()
-        out += [name, label, label.lower(), label[:1].upper() + label[1:]]
+    out = [x for c in df.columns for x in _as_written(str(c))]
     for c in df.columns:
         s = df[c]
         if s.dtype == object or str(s.dtype) in ("string", "str", "category"):

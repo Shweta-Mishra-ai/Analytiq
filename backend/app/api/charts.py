@@ -41,6 +41,9 @@ class ChartRequest(BaseModel):
     top_n: int = Field(20, ge=1, le=1000)
     title: str = ""
     filters: List[FilterSpec] = Field(default_factory=list)
+    # Drawn from the table with amounts of different kinds in columns of their
+    # own, as the opening tiles are chosen.
+    apart: bool = False
 
 
 class FiltersBody(BaseModel):
@@ -55,6 +58,14 @@ def _df(owner: str, ds_id: str, filters: List[FilterSpec] | None = None) -> pd.D
         return apply_filters(df, [f.model_dump() for f in (filters or [])])
     except FilterError as e:
         raise HTTPException(422, str(e))
+
+
+def _apart(owner: str, ds_id: str, filters: List[FilterSpec] | None = None) -> pd.DataFrame:
+    """The rows the filters leave, read as the report reads them: income and
+    expenses, actual and budget each in a column of its own."""
+    from app.engines.domains.kinds import apart
+    df = _df(owner, ds_id, filters)
+    return apart(df, _df(owner, ds_id) if filters else None)[0]
 
 
 @router.get("/{ds_id}/fields")
@@ -72,11 +83,12 @@ def kpis(ds_id: str, body: FiltersBody, owner: str = Depends(current_owner)):
     read "Σ age" and "Σ tenure_years" — sums nobody can use.
     """
     from app.engines.chart_exporter import _label, _measures, _outcome, fmt, is_additive
-    df = _df(owner, ds_id, body.filters)
-    business, period = _scorecard_cards(df, _df(owner, ds_id) if body.filters else None)
+    rows = len(_df(owner, ds_id, body.filters))
+    df = _apart(owner, ds_id, body.filters)
+    business, period = _scorecard_cards(df, _apart(owner, ds_id) if body.filters else None)
     if business:
         return {"kpis": to_jsonable(business), "period": period}
-    cards = [{"label": "Rows", "value": len(df), "format": "int",
+    cards = [{"label": "Rows", "value": rows, "format": "int",
               "sub": "after filters" if body.filters else "in the dataset"}]
     out = _outcome(df) if len(df) else None
     if out:
@@ -116,7 +128,6 @@ _CARD_ORDER = ("Revenue", "Deal value", "Spend", "Amount", "Profit", "Profit mar
                  for each in ("record", "month", "quarter", "year")),
                "Average discount",
                "Customers", "Units")
-_UP_IS_BAD = {"Average discount", "Budget used", "Estimate used"}
 
 
 def _compact(v: float) -> str:
@@ -133,7 +144,7 @@ def _scorecard_cards(df: pd.DataFrame, whole: pd.DataFrame = None):
     """The report's headline measures as cards, each with its change on the
     prior period, so the dashboard and the PDF state the same figures. Empty
     when the data has no revenue-like measure."""
-    from app.engines.scorecard import build_scorecard, period_bounds
+    from app.engines.scorecard import build_scorecard, good_way, period_bounds
     from app.services.columns import event_date
     try:
         bounds = None
@@ -165,7 +176,8 @@ def _scorecard_cards(df: pd.DataFrame, whole: pd.DataFrame = None):
         if ch is not None:
             card["delta"] = round(ch, 1)
             card["delta_unit"] = "pp" if m.kind == "pct" else "%"
-            card["delta_good"] = (ch > 0) != (label in _UP_IS_BAD) if abs(ch) >= 0.05 else None
+            way = good_way(label)
+            card["delta_good"] = (ch > 0) == (way > 0) if way and abs(ch) >= 0.05 else None
             prior = ("{:.1f}%".format(m.prior * 100) if m.kind == "pct" else _compact(m.prior))
             card["sub"] = ("vs {} prior {}".format(prior, sc.prior_period.split(" to ")[0])
                            if " to " in sc.prior_period else
@@ -196,6 +208,7 @@ def auto_tiles(df: pd.DataFrame) -> List[dict]:
     """
     from app.engines.chart_exporter import (_event_date, _group_column, _label,
                                             _measures, _outcome, is_additive)
+    from app.services.columns import summary_of
     measures = _measures(df)
     out = _outcome(df)
     # The outcome is what the tiles break down, never a way to group it:
@@ -228,7 +241,12 @@ def auto_tiles(df: pd.DataFrame) -> List[dict]:
     if out and second:
         tiles.append({"title": "{} rate by {}".format(_label(out[0]), _label(second).lower()),
                       "type": "rate", "x": second, "y": out[0]})
-    if measures:
+    if measures and summary_of(df) is not None:
+        # How the totals of 24 months are distributed is no question.
+        for m in measures[1:3] if date else []:
+            tiles.append({"title": "{} {} over time".format(word(m), _label(m).lower()),
+                          "type": "line", "x": date, "y": m, "agg": agg(m)})
+    elif measures:
         tiles.append({"title": "Distribution of {}".format(_label(measures[0]).lower()),
                       "type": "histogram", "x": measures[0]})
     if len(measures) > 1 and (second or group):
@@ -246,13 +264,18 @@ def auto_tiles(df: pd.DataFrame) -> List[dict]:
 
 @router.get("/{ds_id}/auto-tiles")
 def auto_tiles_route(ds_id: str, owner: str = Depends(current_owner)):
-    return {"tiles": auto_tiles(_df(owner, ds_id))}
+    from app.engines.domains.kinds import apart
+    df = _df(owner, ds_id)
+    read = apart(df)[0]
+    # A tile says which table it is drawn from; the page's own charts, made
+    # from the columns of the file, are drawn from the file.
+    return {"tiles": [dict(t, apart=read is not df) for t in auto_tiles(read)]}
 
 
 @router.post("/{ds_id}/recommend")
 def recommend(ds_id: str, body: FiltersBody, owner: str = Depends(current_owner)):
     """The opening tiles, rendered."""
-    df = _df(owner, ds_id, body.filters)
+    df = _apart(owner, ds_id, body.filters)
     charts = []
     for t in auto_tiles(df):
         req = ChartRequest(type=t["type"], x=t.get("x"), y=t.get("y"),
@@ -266,7 +289,7 @@ def recommend(ds_id: str, body: FiltersBody, owner: str = Depends(current_owner)
 
 @router.post("/{ds_id}/build")
 def build(ds_id: str, req: ChartRequest, owner: str = Depends(current_owner)):
-    df = _df(owner, ds_id, req.filters)
+    df = (_apart if req.apart else _df)(owner, ds_id, req.filters)
     if df.empty:
         raise HTTPException(422, "No rows match the current filters")
     if req.type == "table":

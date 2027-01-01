@@ -39,6 +39,7 @@ from reportlab.platypus import (
 )
 from reportlab.pdfgen import canvas as CV
 from app.engines.report_blueprints import blueprint_for
+from app.services.blanks import missing_pct
 from app.services.columns import event_date, summary_of
 from app.services.dtypes import is_text_dtype, text_columns
 
@@ -787,13 +788,9 @@ def _exec_summary(story, s, T, summary, findings, risks, opps, CW, scorecard=Non
                 s["bl"]))
 
 
-# Measures where a rise is bad news; the rest read up = good.
-_UP_IS_BAD = {"Average discount", "Budget used", "Estimate used"}
-
-
 def _scorecard_table(story, s, T, sc, CW):
     """Headline measures, this period against the last, as one table."""
-    from app.engines.scorecard import fmt_change, fmt_value
+    from app.engines.scorecard import fmt_change, fmt_value, good_way
     from app.engines.chart_exporter import fmt_pair
     story.append(Paragraph(_clean(tr("Performance scorecard")), s["h3"]))
     if sc.has_comparison:
@@ -808,17 +805,18 @@ def _scorecard_table(story, s, T, sc, CW):
                 now, prior = fmt_pair(m.value, m.prior)
             ch = m.change
             colour = T["text_muted"]
-            if ch is not None and abs(ch) >= 0.05:
-                good = (ch > 0) != (m.label in _UP_IS_BAD)
-                colour = T["positive"] if good else T["negative"]
+            way = good_way(m.label)
+            if ch is not None and abs(ch) >= 0.05 and way:
+                colour = T["positive"] if (ch > 0) == (way > 0) else T["negative"]
             rows.append([tr(m.label), now, prior,
                          _coloured(fmt_change(m), colour)])
         _gtable(story, T, headers, rows, [CW*0.34, CW*0.22, CW*0.22, CW*0.22])
+        rates = any(m.kind == "pct" for m in sc.metrics)
         if sc.date_col:
             story.append(Paragraph(_clean(tr(
-                "Whole calendar months; the change for a percentage is in percentage points.")),
-                s["note"]))
-        elif any(m.kind == "pct" for m in sc.metrics):
+                "Whole calendar months; the change for a percentage is in percentage points."
+                if rates else "Whole calendar months.")), s["note"]))
+        elif rates:
             story.append(Paragraph(_clean(tr(
                 "The change for a percentage is in percentage points.")), s["note"]))
     else:
@@ -912,8 +910,8 @@ def _dq_note(story, s, T, df: pd.DataFrame, profile, CW):
 
     raw_rows  = getattr(profile, "total_rows",     len(df))
     dupes     = getattr(profile, "duplicate_rows", 0)
-    miss_pct  = getattr(profile, "missing_pct",
-                        df.isna().mean().mean() * 100)
+    miss_pct  = getattr(profile, "missing_pct", None)
+    miss_pct  = missing_pct(df) if miss_pct is None else miss_pct
     qual      = getattr(profile, "overall_quality_score", "—")
     grade     = getattr(profile, "data_quality_grade", "")
 
@@ -1957,7 +1955,7 @@ def build_pdf(
     report_date  = date_text(datetime.now())
 
     # ── Facts about the data for the cover ────────────────
-    complete = 100 - df.isna().mean().mean() * 100 if len(df.columns) else 100
+    complete = 100 - missing_pct(df)
     kpis_cover = [
         {"label": "Records", "value": "{:,}".format(len(df))},
         {"label": "Columns", "value": str(df.shape[1])},

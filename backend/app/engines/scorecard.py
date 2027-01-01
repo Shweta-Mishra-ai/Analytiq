@@ -23,9 +23,10 @@ from typing import List, Optional
 import numpy as np
 import pandas as pd
 
+from app.engines.domains.cash import CAME, LEFT, WENT
 from app.services.columns import (
-    covered, customer_column, discount_rate, event_date, money_column, named, order_column, pick,
-    profit_column, summary_of)
+    cost_column, covered, customer_column, discount_rate, event_date, money_column, named,
+    order_column, pick, profit_column, summary_of)
 from app.services.stat_guards import HEADLINE_P, series_move
 
 logger = logging.getLogger(__name__)
@@ -48,6 +49,20 @@ class Metric:
         if self.prior == 0:
             return None
         return (self.value - self.prior) / abs(self.prior) * 100
+
+
+_MORE_IS_GOOD = ("Revenue", "Deal value", "Profit", "Orders", "Average order value", "Customers", "Units",
+                 CAME, LEFT)
+_MORE_IS_BAD = ("Spend", "Average discount", "Budget used", "Estimate used", WENT)
+
+
+def good_way(label: str) -> int:
+    """1 for a measure whose rise is good news, -1 for one whose fall is, 0
+    where nothing says: 20% more spending was printed in green, as good as
+    20% more revenue, and so was any "Amount"."""
+    if label.startswith(_MORE_IS_BAD):
+        return -1
+    return int(label.startswith(_MORE_IS_GOOD) or label.endswith(" reached"))
 
 
 @dataclass
@@ -73,6 +88,7 @@ class Message:
 class Scorecard:
     revenue_col: Optional[str] = None
     profit_col: Optional[str] = None
+    profit_from: str = ""            # the cost it was worked out with, without a column of its own
     date_col: Optional[str] = None
     period: str = ""               # e.g. "12 months to Dec 2024"
     prior_period: str = ""
@@ -201,6 +217,9 @@ def _periods(dates: pd.Series, bounds=None, summary=None):
 
 # ── scorecard ────────────────────────────────────────────────────────────
 
+_LEFT = "Profit"                     # revenue less cost, where the file has no such column
+
+
 def build_scorecard(df: pd.DataFrame, bounds=None, filtered: bool = False) -> Scorecard:
     """The scorecard of `df`. `bounds` (from period_bounds on the whole
     dataset) fixes the comparison periods for a `filtered` view."""
@@ -210,6 +229,8 @@ def build_scorecard(df: pd.DataFrame, bounds=None, filtered: bool = False) -> Sc
     if filtered and planned is not None and planned.once:
         planned = None
     sc = Scorecard(notes=left_out)
+    if {CAME, WENT} <= set(df.columns):
+        return _money_in_and_out(df, sc, bounds, filtered)
     rev, sc.revenue_label = money_column(df)
     if rev is None:
         return _plan_only(planned, sc)
@@ -236,6 +257,15 @@ def build_scorecard(df: pd.DataFrame, bounds=None, filtered: bool = False) -> Sc
     data = df.copy()
     data[rev] = pd.to_numeric(data[rev], errors="coerce")
     data = data[data[rev].notna()]
+    # "Month, Revenue, Expenses" had a scorecard without what was left. Not
+    # where the cost is that of the goods alone, or may be that of one unit.
+    cost = cost_column(df) if label == "Revenue" and profit is None and qty is None else None
+    spent = pd.to_numeric(data[cost], errors="coerce") if cost else None
+    if cost and not named(cost, "cogs", "cost of goods", "cost of sales") \
+            and _LEFT not in data.columns and spent.abs().sum() > 0:
+        profit = _LEFT
+        data[_LEFT] = data[rev] - spent
+        sc.profit_from = cost
     sc.total_revenue = float(data[rev].sum())
     # Lines that reverse a sale: they net off revenue but are not orders.
     cancelled = cancellation_mask(data) if order else None
@@ -332,6 +362,23 @@ def build_scorecard(df: pd.DataFrame, bounds=None, filtered: bool = False) -> Sc
     return sc
 
 
+def _money_in_and_out(df: pd.DataFrame, sc: Scorecard, bounds, filtered: bool) -> Scorecard:
+    """The figures of a bank statement: what came in, what went out, what was
+    left, for the latest months against the ones before."""
+    sc.date_col, summary = event_date(df), summary_of(df)
+    data = df[[CAME, WENT]].astype(float).fillna(0.0)
+    data[LEFT] = data[CAME] - data[WENT]
+    periods = (_periods(df[sc.date_col], bounds, summary) if sc.date_col else
+               _summed(summary) if summary and not filtered else None)
+    if periods:
+        cur, pri, sc.period, sc.prior_period = periods
+        sc.metrics = [Metric(c, "money", float(data.loc[cur, c].sum()), float(data.loc[pri, c].sum()))
+                      for c in data]
+    else:
+        sc.metrics = [Metric(c, "money", float(data[c].sum())) for c in data]
+    return sc
+
+
 def _plan_only(planned, sc: Scorecard) -> Scorecard:
     """The figures of a file about a plan and what came of it, that names no
     revenue and no spending: its report opened without any."""
@@ -362,7 +409,9 @@ def _definitions(sc, rev, profit, order, customer, qty, disc, cancels: bool,
     out = []
     if _says_more(rev, sc.revenue_label):
         out.append((sc.revenue_label, "{} is the total of '{}'.".format(sc.revenue_label, rev)))
-    if profit and "Profit" in shown and _says_more(profit, "Profit"):
+    if profit and "Profit" in shown and sc.profit_from:
+        out.append(("Profit", "Profit is '{}' less '{}'.".format(rev, sc.profit_from)))
+    elif profit and "Profit" in shown and _says_more(profit, "Profit"):
         out.append(("Profit", "Profit is the total of '{}'.".format(profit)))
     if order and "Orders" in shown:
         out.append(("Orders", ("Orders are counted as distinct values of '{}', leaving out "

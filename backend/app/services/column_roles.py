@@ -97,10 +97,10 @@ def _filled(s: pd.Series) -> pd.Series:
 def _convert(s: pd.Series, col: str, kind: str, strict: bool) -> Tuple[pd.Series, int]:
     """Convert to dates or numbers; returns the series and how many filled
     values could not be read."""
-    from app.engines.data_loader import _parse_dates
+    from app.engines.date_reading import parse_dates
 
     if kind == "date":
-        converted = _parse_dates(s)
+        converted = parse_dates(s)
     else:
         text = s.astype(str).str.replace(",", "", regex=False).str.strip()
         converted = pd.to_numeric(text.where(s.notna()), errors="coerce")

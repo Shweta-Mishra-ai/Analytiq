@@ -108,7 +108,8 @@ def validate_dataframe(df: pd.DataFrame) -> ValidationResult:
 
     # High missing rate overall
     total_cells   = df.shape[0] * df.shape[1]
-    missing_cells = df.isna().sum().sum()
+    from app.services.blanks import missing
+    missing_cells = missing(df).to_numpy().sum()
     missing_pct   = missing_cells / max(total_cells, 1) * 100
     if missing_pct > 50:
         result.warnings.append(
