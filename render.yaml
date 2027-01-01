@@ -2,9 +2,10 @@ services:
   - type: web
     name: analytiq
     runtime: docker
-    # At least 2 GB of memory. Measured: 240 MB idle, 700 MB with a few
-    # reports running, 1 GB while a 59 MB file loads. A 512 MB instance is
-    # killed by the first large upload. Check what your plan provides.
+    # At least 2 GB of memory. Measured: 270 MB idle, 400 MB with three
+    # reports running, 770 MB while a 55 MB CSV loads, more for Excel files.
+    # A 512 MB instance is killed by the first large upload. Check what your
+    # plan provides.
     plan: standard
     healthCheckPath: /api/health
     envVars:

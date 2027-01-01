@@ -5,8 +5,9 @@ figures are measurements of this app, not estimates.
 
 ## Before the first client
 
-1. **Memory: at least 2 GB.** The app idles at about 240 MB, reaches 700 MB
-   with a few reports running and 1 GB while a 59 MB file loads.
+1. **Memory: at least 2 GB.** The app idles at about 270 MB, reaches 400 MB
+   with three reports running and 770 MB while a CSV of a million rows
+   (55 MB) loads. Excel files need more: see `MAX_FILE_MB` below.
 2. **Set `APP_ADMIN_KEY`** to a long random value
    (`python3 -c "import secrets; print(secrets.token_urlsafe(32))"`).
    The Docker image sets `REQUIRE_AUTH=1`, so a deployment without it is
@@ -39,7 +40,7 @@ figures are measurements of this app, not estimates.
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `MAX_FILE_MB` | 50 | Largest upload. Allow about 20 MB of memory per MB of file, on top of 700 MB for the app: 50 MB files fit in 2 GB, 150 MB files need about 4 GB. |
+| `MAX_FILE_MB` | 50 | Largest upload. On top of 400 MB for the app, allow 20 MB of memory for each MB of an Excel file and 10 MB for each MB of a CSV: 50 MB files fit in 2 GB, 150 MB files need about 4 GB. |
 | `MAX_HEAVY_JOBS` | 2 | Uploads, reports and trainings that run at once. Others wait up to `HEAVY_JOB_WAIT` (90 s), then are told the server is busy. With more memory and CPUs, raise it. |
 | `MAX_MEDIA_MB` | 100 | Largest picture, video or document. |
 | `MAX_MEDIA_JOBS` | 3 | Pictures, videos and documents worked on at once. |
