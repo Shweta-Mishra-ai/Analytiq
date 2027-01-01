@@ -114,6 +114,8 @@ _CASH = Section("cash", "Cash Flow",
 _DATA = Section("data", "Data Observations",
                 "What to know about the data before relying on a figure.",
                 ("data_quality", "quality"))
+# Any file can hold a statement, a plan or customers, whatever it is about.
+_SHARED = (_CASH, _PLAN, _CUSTOMERS, _GROUPS, _CHANGE, _DATA)
 
 
 FINANCE = Blueprint(
@@ -341,6 +343,12 @@ def blueprint_for(domain: str) -> Blueprint:
     return BLUEPRINTS.get(str(domain or "").strip().lower(), GENERAL)
 
 
+def sections_of(blueprint: Blueprint) -> List[Section]:
+    """Its own sections, and the shared ones for what none of them covers."""
+    own = {c for s in blueprint.sections for c in s.categories}
+    return [*blueprint.sections, *(s for s in _SHARED if not own & set(s.categories))]
+
+
 _WORST_FIRST = {"critical": 0, "high": 1, "warning": 2, "medium": 2, "info": 3, "low": 3,
                 "positive": 4}
 
@@ -364,7 +372,7 @@ def group_insights(blueprint: Blueprint, insights: List) -> List:
 
     used: set = set()
     grouped: List = []
-    for section in blueprint.sections:
+    for section in sections_of(blueprint):
         if not section.categories:
             continue
         items: List = []

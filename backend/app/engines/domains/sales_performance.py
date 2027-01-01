@@ -37,7 +37,7 @@ from app.services.stat_guards import bh_adjust
 
 logger = logging.getLogger(__name__)
 
-from app.services.stat_guards import p_eq  # noqa: E402
+from app.services.stat_guards import HEADLINE_P, p_eq  # noqa: E402
 
 # A rep with fewer opportunities than this has no rate worth testing.
 MIN_DEALS_PER_REP = 20
@@ -138,7 +138,8 @@ def rep_win_rates(df: pd.DataFrame, insights: List, findings: List,
         for t, q in zip(tested, qs):
             t["q"] = float(q)
 
-        significant = [t for t in tested if t["q"] < 0.05]
+        # A name in a client's performance review takes more than 1 in 20.
+        significant = [t for t in tested if t["q"] < HEADLINE_P]
         above = sorted([t for t in significant if t["rate"] > pooled * 100],
                        key=lambda t: -t["rate"])
         below = sorted([t for t in significant if t["rate"] < pooled * 100],
@@ -151,6 +152,13 @@ def rep_win_rates(df: pd.DataFrame, insights: List, findings: List,
                 pooled * 100, len(work), len(counts), MIN_DEALS_PER_REP,
                 min(rates), max(rates)))
 
+        perhaps = min(tested, key=lambda t: t["q"])
+        if not significant and perhaps["q"] < 0.05:
+            findings.append(
+                "{} converts {:.1f}% of {} deals against a team rate of {:.1f}%; with {} reps "
+                "compared at once, a gap of this size could still be chance.".format(
+                    perhaps["rep"], perhaps["rate"], perhaps["n"], pooled * 100, len(tested)))
+            return
         if not significant:
             findings.append(
                 "No rep's win rate differs from the team rate by more than deal "
@@ -192,7 +200,7 @@ def rep_win_rates(df: pd.DataFrame, insights: List, findings: List,
                   "of them are held constant here. A difference this size is real in "
                   "the data, but it is not by itself evidence about the individual.",
             evidence="Exact binomial test of each rep against the pooled rate, "
-                     "Benjamini-Hochberg corrected across {} reps at q<0.05: {}".format(
+                     "Benjamini-Hochberg corrected across {} reps: {}".format(
                          len(tested), detail),
             action="1. Compare lead source and deal size for {} against the team  "
                    "2. Rule out territory before drawing a conclusion about "
@@ -250,6 +258,11 @@ def cycle_by_outcome(df: pd.DataFrame, insights: List, findings: List,
             "{:+.2f}).".format(med_won, med_lost, len(won), len(lost), p_eq(p), rbc))
 
         # Significance without an effect worth acting on is noise dressed up.
+        if HEADLINE_P <= p < 0.05 and abs(rbc) >= 0.15:
+            findings.append(
+                "The difference in cycle length between won and lost deals could still be "
+                "chance, so it is not yet a signal to qualify on.")
+            return
         if p >= 0.05 or abs(rbc) < 0.15:
             findings.append(
                 "Cycle length does not usefully separate won from lost deals in "

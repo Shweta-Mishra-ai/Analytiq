@@ -597,10 +597,12 @@ def customer_churn(df: pd.DataFrame, insights: List, findings: List,
         who = "customers"
         findings.insert(0, "Churn is {:.1f}%: {:,} of {:,} {} left.".format(
             a.rate, a.n_left, a.n_total, who))
-        lead = a.top_drivers[0] if a.top_drivers else None
+        lead = a.lead
         if lead is None:
             findings.insert(1, "No factor in this data separates the customers who left "
-                               "from those who stayed beyond chance.")
+                               "from those who stayed beyond chance." if not a.top_drivers else
+                            "The customers who left differ most from those who stayed on '{}', "
+                            "which could still be chance.".format(a.top_drivers[0]["factor"]))
             return
         q = lead.get("q_value", lead.get("p_value", 1.0))
         qtxt = "q<0.001" if q < 0.001 else "q={:.3f}".format(q)
@@ -616,7 +618,8 @@ def customer_churn(df: pd.DataFrame, insights: List, findings: List,
                                        lead["stay_mean"], qtxt)
         findings.insert(1, line)
         evidence = " · ".join(
-            ("'{}': {}".format(d["factor"], d["detail"])) for d in a.top_drivers[:4])
+            ("'{}': {}".format(d["factor"], d["detail"])) for d in a.top_drivers[:4]
+            if d.get("q_value", 1.0) < HEADLINE_P)
         value_col = find_value_col(df)
         impact = "{:,} customers left in this data.".format(a.n_left)
         if value_col and value_col in work.columns:
@@ -639,7 +642,8 @@ def customer_churn(df: pd.DataFrame, insights: List, findings: List,
             severity="high" if a.rate >= 20 else "warning", category="customer_churn"))
         # The group to act on: the strongest categorical driver, which the
         # summary's lead line may not be.
-        group = next((d for d in a.top_drivers if d["type"] == "categorical"), None)
+        group = next((d for d in a.top_drivers if d["type"] == "categorical"
+                      and d.get("q_value", 1.0) < HEADLINE_P), None)
         if group is not None:
             gq = group.get("q_value", group.get("p_value", 1.0))
             risks.insert(0, "Customers with '{}' = '{}' churn at {:.0f}%, against {:.0f}% "

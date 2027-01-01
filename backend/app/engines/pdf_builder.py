@@ -49,7 +49,7 @@ from app.engines.pdf_fonts import (FONT_BOLD, FONT_ITALIC, FONT_REG, draw_mixed,
                                     mixed_width, script_markup)
 logger = logging.getLogger(__name__)
 
-from app.services.stat_guards import p_eq  # noqa: E402
+from app.services.stat_guards import HEADLINE_P, p_eq  # noqa: E402
 
 W, H = A4
 CW_DEFAULT = W - 36 * mm   # content width (18mm each side)
@@ -1288,7 +1288,7 @@ def _attrition_page(story, s, T, attrition, CW):
 
     dept = getattr(attrition, "dept_attrition", {}) or {}
     dept_p = getattr(attrition, "dept_p", None)
-    dept_differs = dept_p is not None and dept_p < 0.05
+    dept_differs = dept_p is not None and dept_p < HEADLINE_P
     # A "highest department" is only worth a headline figure when the
     # departments really differ; otherwise it is whichever one chance put on top.
     top_dept = max(dept.items(), key=lambda kv: kv[1]) if dept and dept_differs else None
@@ -1329,8 +1329,12 @@ def _attrition_page(story, s, T, attrition, CW):
         _gtable(story, T, ["Factor", "Finding", "Adjusted p"],
                 rows, [CW*x for x in [0.26, 0.57, 0.17]])
         story.append(Paragraph(
-            "Strongest first, with p adjusted for the number of factors tested. A factor "
-            "that goes with leaving is where to look, not proof of its cause.", s["note"]))
+            ("Strongest first, with p adjusted for the number of factors tested. " if all(
+                d["q_value"] < HEADLINE_P for d in drivers[:6]) else
+             "Strongest first, with p adjusted for the number of factors tested; where it is "
+             "0.01 or more, the difference could still be chance. ") +
+            "A factor that goes with leaving is where to look, not proof of its cause.",
+            s["note"]))
 
     # Dept breakdown
     dept_atr = getattr(attrition, "dept_attrition", {})
@@ -1351,6 +1355,9 @@ def _attrition_page(story, s, T, attrition, CW):
             story.append(Paragraph(
                 "Departments differ in attrition by more than chance (chi-square "
                 "p{}).".format(p_eq(dept_p)) if dept_differs else
+                "The differences between departments could still be chance (chi-square "
+                "p{}); the ranking should not be relied on.".format(p_eq(dept_p))
+                if dept_p < 0.05 else
                 "The differences between departments are within what chance alone "
                 "produces (chi-square p={:.2f}); the ranking should not be relied "
                 "on.".format(dept_p), s["note"]))

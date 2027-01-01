@@ -924,7 +924,7 @@ def _discount_message(data, rev, profit) -> Optional[Message]:
     row_margin = sub["profit"] / sub["rev"]
     groups = [row_margin[sub["band"] == b].values for b in g.index]
     p = float(sc_stats.kruskal(*groups).pvalue)
-    if gap_pp < 5 or share < 5 or p >= 0.05:
+    if gap_pp < 5 or share < 5 or p >= HEADLINE_P:
         return None
     # Losing money means a margin that is negative as printed: -0.04%
     # printed as "lose money: -0.0% margin", a headline that reads as an
@@ -1000,7 +1000,7 @@ def _segment_margin_message(data, rev, profit) -> Optional[Message]:
     best = None
     for (c, g, _p), q in zip(tested, bh_adjust([t[2] for t in tested])):
         spread = float(g["margin"].max() - g["margin"].min()) * 100
-        if q < 0.05 and spread >= 5 and (best is None or spread > best[0]):
+        if q < HEADLINE_P and spread >= 5 and (best is None or spread > best[0]):
             best = (spread, c, g, q)
     if not best:
         return None

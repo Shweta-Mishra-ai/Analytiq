@@ -342,7 +342,7 @@ def _run_attrition(df: pd.DataFrame) -> Optional[AttritionAnalysis]:
 
     dept_gap = group_exit_gap(df[dept_col], left_mask) if dept_col else None
 
-    return AttritionAnalysis(
+    a = AttritionAnalysis(
         rate=rate, n_left=n_left, n_total=n_total,
         severity=severity, top_drivers=top_drivers[:8],
         dept_attrition=dept_attrition,
@@ -352,12 +352,13 @@ def _run_attrition(df: pd.DataFrame) -> Optional[AttritionAnalysis]:
         cost_low=cost_low, cost_high=cost_high,
         dept_p=dept_gap["p"] if dept_gap else None,
         satisfaction_col=_sat_col,
-        interpretation="{:.1f}% attrition ({:,} employees).{}".format(
-            rate, n_left,
-            " The factor most associated with leaving is '{}'.".format(
-                top_drivers[0]["factor"]) if top_drivers else
-            " No factor in this data clearly separates leavers from stayers."),
+        interpretation="",
     )
+    a.interpretation = "{:.1f}% attrition ({:,} employees).{}".format(
+        rate, n_left,
+        " The factor most associated with leaving is '{}'.".format(a.lead["factor"]) if a.lead else
+        " No factor in this data clearly separates leavers from stayers.")
+    return a
 
 
 # ══════════════════════════════════════════════════════════
@@ -439,9 +440,8 @@ def _insights_hr(df: pd.DataFrame, stats: Dict,
                       "reported across US industries for 2022 (23% voluntary); rates "
                       "differ widely by sector.".format(rate - SHRM_TOTAL),
                 evidence=("Leavers differ from stayers most on '{}' ({}).".format(
-                              attrition.top_drivers[0]["factor"],
-                              attrition.top_drivers[0]["detail"])
-                          if attrition.top_drivers else
+                              attrition.lead["factor"], attrition.lead["detail"])
+                          if attrition.lead else
                           "No measured factor clearly separates leavers from stayers."),
                 action="Interview leavers where possible to learn why they left, and "
                        "compare pay with the market for the roles with the most exits.",
@@ -532,7 +532,7 @@ def _insights_hr(df: pd.DataFrame, stats: Dict,
         # The strongest factor of all. It stood in one bullet of the summary
         # and a table, above a section saying that no finding met the
         # threshold. Department, pay and satisfaction have cards of their own.
-        lead = attrition.top_drivers[0] if attrition.top_drivers else None
+        lead = attrition.lead
         if lead and lead["factor"] not in (dept_c, pay_c, sat_col):
             insights.append(_lead_insight(lead))
 
@@ -707,7 +707,7 @@ def _insights_hr(df: pd.DataFrame, stats: Dict,
         # departments could be one of three people the test left out.
         where = average_gap(df[dept_col], df[eval_col], 0)
         compared.add((dept_col, eval_col))
-        if where and where["p"] < 0.05:
+        if where and where["p"] < HEADLINE_P:
             (low, a), (high, b) = where["low"], where["high"]
             findings.append("'{}' scores {:.2f} on '{}' against {:.2f} in '{}' (Kruskal-Wallis "
                             "p{}).".format(low, a, eval_col, b, high, p_eq(where["p"])))

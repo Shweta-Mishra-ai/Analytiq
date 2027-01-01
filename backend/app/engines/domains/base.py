@@ -334,6 +334,13 @@ class AttritionAnalysis:
     # is none — the count is then 0 and must not be shown.
     satisfaction_col: Optional[str] = None
 
+    @property
+    def lead(self) -> Optional[Dict]:
+        """What goes most with leaving, for a sentence or a card of its own.
+        The table lists also what could still be chance, each with its p."""
+        from app.services.stat_guards import HEADLINE_P
+        return next((d for d in self.top_drivers if d.get("q_value", 1.0) < HEADLINE_P), None)
+
 
 @dataclass
 class StoryReport:

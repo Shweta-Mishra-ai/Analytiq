@@ -31,6 +31,7 @@ import re
 from dataclasses import dataclass, field
 from typing import List
 
+import numpy as np
 import pandas as pd
 
 from app.engines.domains.base import is_id_column
@@ -159,14 +160,16 @@ def find_personal_data(df: pd.DataFrame) -> List[str]:
 # ══════════════════════════════════════════════════════════
 
 def _numeric_share(s: pd.Series) -> float:
-    sample = s.dropna().astype(str).str.strip()
-    sample = sample[sample != ""]
-    if sample.empty:
-        return 0.0
-    cleaned = (sample.str.replace(r"[,\s]", "", regex=True)
-                     .str.replace(r"^[\$₹€£]", "", regex=True)
-                     .str.replace(r"%$", "", regex=True))
-    return float(pd.to_numeric(cleaned, errors="coerce").notna().mean())
+    # Each text is read once and counts as often as it stands there: the same
+    # four regions were read 600,000 times, a second and a half a column.
+    rows = s.dropna().astype(str).value_counts()
+    text = pd.Series(rows.index, dtype="str").str.strip()
+    cleaned = (text.str.replace(r"[,\s]", "", regex=True)
+                   .str.replace(r"^[\$₹€£]", "", regex=True)
+                   .str.replace(r"%$", "", regex=True))
+    here = np.where(text != "", rows.to_numpy(), 0)
+    number = pd.to_numeric(cleaned, errors="coerce").notna().to_numpy()
+    return float(here[number].sum() / here.sum()) if here.sum() else 0.0
 
 
 def _date_share(s: pd.Series) -> float:

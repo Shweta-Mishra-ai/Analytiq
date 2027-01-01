@@ -460,7 +460,7 @@ def _telling_factor(df: pd.DataFrame, outcome, columns) -> Optional[str]:
     for c in columns:
         if c != col and not is_obvious_pair(str(c), str(col)):
             tested += _driver_test(df.loc[known, c], happened, c)
-    found = significant_findings(tested)
+    found = significant_findings(tested, HEADLINE_P)
     return max(found, key=lambda d: d["strength"])["factor"] if found else None
 
 
@@ -534,6 +534,12 @@ def _by_group(df, T, metric, group, summary=None) -> Optional[ReportChart]:
                         "(Kruskal-Wallis p{p}).",
                         measure=m_lbl, high=hi, high_value=high, low=lo, low_value=low,
                         p=p_eq(p)))
+    elif p is not None and p >= HEADLINE_P:
+        shows = False
+        parts.append(tr("Average {measure} runs from {low_value} in {low} to {high_value} in "
+                        "{high}, a difference that could still be chance (Kruskal-Wallis p{p}).",
+                        measure=m_lbl, high=hi, high_value=high, low=lo, low_value=low,
+                        p=p_eq(p)))
     elif np.isfinite(gap):
         shows = p is not None
         parts.append(tr("Average {measure} is highest in {high} ({high_value}) and lowest "
@@ -551,7 +557,11 @@ def _by_group(df, T, metric, group, summary=None) -> Optional[ReportChart]:
             if additive:
                 # A total also grows with the number of records, so say
                 # which of the two is behind the ranking.
-                if p < 0.05:
+                if HEADLINE_P <= p < 0.05:
+                    parts.append(tr(
+                        "Individual {measure} values differ between groups, but that could "
+                        "still be chance (Kruskal-Wallis p{p}).", measure=m_lbl, p=p_eq(p)))
+                elif p < 0.05:
                     med = data.groupby(group)[metric].median().reindex(agg.index)
                     parts.append(tr(
                         "Individual {measure} values differ between groups by more than "
@@ -578,7 +588,7 @@ def _by_group(df, T, metric, group, summary=None) -> Optional[ReportChart]:
                         low=lo, high=hi, low_n=fmt(int(counts[lo])),
                         high_n=fmt(int(counts[hi])), low_avg=fmt(avg[lo]),
                         high_avg=fmt(avg[hi])))
-            elif p < 0.05:
+            elif p < HEADLINE_P:
                 parts.append(tr("The groups differ by more than chance would explain "
                                 "(Kruskal-Wallis p{p}).", p=p_eq(p)))
         except Exception:
@@ -626,7 +636,7 @@ def _rate_by_group(df, T, outcome, group) -> Optional[ReportChart]:
     png = _bars(T, list(rate.index), rate.values, tr("Share of records where {what}", what=what),
                 ref=overall, ref_label=tr("overall {rate}", rate=_pct(overall)), percent=True)
     test = chi2_association(pd.crosstab(data["g"], data["y"]))
-    shows = bool(test and test["p"] < 0.05)
+    shows = bool(test and test["p"] < HEADLINE_P)
     names = dict(outcome=_label(col), group=_mid(_label(group)), high=hi, low=lo,
                  high_rate=high_rate, low_rate=low_rate)
     if shows:
@@ -634,6 +644,11 @@ def _rate_by_group(df, T, outcome, group) -> Optional[ReportChart]:
                     "{low} ({low_rate}).", **names),
                  tr("The difference between groups is statistically significant "
                     "(chi-square p{p}).", p=p_eq(test["p"]))]
+    elif test and test["p"] < 0.05:
+        parts = [tr("{outcome} rate by {group}: from {low_rate} in {low} to {high_rate} in "
+                    "{high}.", **names),
+                 tr("The difference between groups could still be chance (chi-square p{p}).",
+                    p=p_eq(test["p"]))]
     else:
         parts = [tr("{outcome} rate by {group}: much the same in every group, from {low_rate} in "
                     "{low} to {high_rate} in {high}.", **names)]
@@ -673,12 +688,12 @@ def _by_period(df, metric, date_col, summary):
     if data.empty:
         return data[metric], [], "month", False
     monthly = data[metric].resample(MONTH_END).agg(how)
-    days = data[metric].resample(MONTH_END).apply(lambda s: s.index.normalize().nunique())
+    rows = data[metric].resample(MONTH_END).count()
     # A month the data only partly covers is not comparable to the others.
     first, last = covered(data.index)
     month = monthly.index.to_period("M")
     whole = (month >= first) & (month <= last)
-    monthly = monthly[whole & (days > 0).to_numpy()]
+    monthly = monthly[whole & (rows > 0).to_numpy()]
     return monthly, [month_year(m) for m in monthly.index], "month", not whole.all()
 
 

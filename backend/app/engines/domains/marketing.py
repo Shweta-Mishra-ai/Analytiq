@@ -163,17 +163,25 @@ def _row(name: str, part: pd.DataFrame, c: MarketingColumns) -> GroupRow:
                     conversions=_sum(part, c.conversions), revenue=_sum(part, c.revenue))
 
 
+def _rows(df: pd.DataFrame, by: str, c: MarketingColumns) -> List[GroupRow]:
+    """One row for each group, the one that spent most first."""
+    of = {f: getattr(c, f) for f in ("spend", "impressions", "clicks", "conversions", "revenue")}
+    sums = pd.DataFrame({f: _numbers(df, col) for f, col in of.items() if col}).groupby(
+        df[by], observed=True).sum()
+    none = dict.fromkeys(of, float("nan"))
+    return sorted((GroupRow(name=str(k), **{**none, **row})
+                   for k, row in sums.to_dict("index").items()), key=lambda r: -r.spend)
+
+
 def analyse(df: pd.DataFrame, cols: Optional[MarketingColumns] = None) -> Optional[MarketingReport]:
     c = cols or detect_columns(df)
     if not c.usable:
         return None
     rep = MarketingReport(columns=c, total=_row("All", df, c))
     if c.channel:
-        rep.by_channel = sorted((_row(k, g, c) for k, g in df.groupby(c.channel, observed=True)),
-                                key=lambda r: -r.spend)
+        rep.by_channel = _rows(df, c.channel, c)
     if c.campaign and c.campaign != c.channel:
-        rep.by_campaign = sorted((_row(k, g, c) for k, g in df.groupby(c.campaign, observed=True)),
-                                 key=lambda r: -r.spend)
+        rep.by_campaign = _rows(df, c.campaign, c)
     return rep
 
 

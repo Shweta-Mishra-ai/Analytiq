@@ -16,7 +16,7 @@ from app.engines.benchmarking import metric_direction
 from app.services.columns import summary_of
 from app.services.dtypes import is_categorical_like
 from app.services.stat_guards import (
-    FDR_Q, MIN_STRENGTH, SMALL_GAP_PCT, bh_adjust, chi2_association, gap_pct, p_eq,
+    FDR_Q, HEADLINE_P, MIN_STRENGTH, SMALL_GAP_PCT, bh_adjust, chi2_association, gap_pct, p_eq,
     significant_findings, value_gap)
 
 logger = logging.getLogger(__name__)
@@ -301,7 +301,8 @@ def analyze_root_cause(
                 tested += _compare_values(df[col], here, rest, col)
         except Exception:
             logger.warning("analyze_root_cause: suppressed exception", exc_info=True)
-    drivers = sorted(significant_findings(tested), key=lambda d: d["impact"], reverse=True)
+    drivers = sorted(significant_findings(tested, HEADLINE_P), key=lambda d: d["impact"],
+                     reverse=True)
     for d in drivers:
         d["detail"] = _describe_driver(d, short)
     top_driver = drivers[0]["factor"] if drivers else "No significant driver found"

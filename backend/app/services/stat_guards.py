@@ -149,9 +149,11 @@ def chi2_association(ct) -> Optional[dict]:
             "cramers_v": round(v, 4), "effect_label": label}
 
 
-def significant_findings(tested: List[Tuple[float, Optional[dict]]]) -> List[dict]:
+def significant_findings(tested: List[Tuple[float, Optional[dict]]],
+                         level: float = FDR_Q) -> List[dict]:
     """The findings that hold up against every test that was made to find
-    them, each with its adjusted p-value ("q_value").
+    them, each with its adjusted p-value ("q_value"). `level`: HEADLINE_P
+    where the first of them is told by itself.
 
     `tested` has (p, finding) for each test, and None for the finding where
     the difference is too small to report: that test was made all the same.
@@ -161,7 +163,7 @@ def significant_findings(tested: List[Tuple[float, Optional[dict]]]) -> List[dic
     "attrition driver"."""
     return [{**finding, "q_value": round(float(q), 6)}
             for (_, finding), q in zip(tested, bh_adjust([p for p, _ in tested]))
-            if finding is not None and q < FDR_Q]
+            if finding is not None and q < level]
 
 
 def gap_pct(a: float, b: float) -> Optional[float]:
@@ -189,7 +191,8 @@ class Trend:
 # One comparison that becomes a card, or a headline, of its own. At the usual
 # 0.05, 60 staff files of random numbers got five critical findings ("Of the
 # least satisfied employees 19% left, against 14% of the rest"): each file is
-# asked several such questions.
+# asked several such questions. Between the two a difference "could still be
+# chance", and the text says that.
 HEADLINE_P = 0.01
 
 MIN_PERIODS = 10          # fewer points than this do not show a direction

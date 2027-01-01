@@ -313,7 +313,7 @@ def _build_narrative_summary(
         # Who they are. It said "concentrated among a specific cohort"
         # whenever any factor differed, and never which; at a lower rate it
         # said only that "the findings break it down by group".
-        lead = attrition.top_drivers[0] if attrition.top_drivers else None
+        lead = attrition.lead
         gap = next((i for i in deduped if i.category in ("department", "pay")), None)
         if lead and lead["type"] == "categorical":
             headline += (f" It is highest where '{lead['factor']}' is '{lead['worst_cat']}': "

@@ -30,7 +30,9 @@ def _totals_differ(df: pd.DataFrame, cat: str, num: str) -> bool:
 def generate_insights(df: pd.DataFrame) -> List[Dict]:
     insights  = []
     from app.engines.domains.base import group_columns, labels_as_text, measure_columns
+    from app.engines.domains.over_time import _better
     from app.services.columns import event_date
+    from app.services.stat_guards import HEADLINE_P
     df = labels_as_text(df)
     num_cols  = measure_columns(df)
     # Groups with something to compare: a share "across 1,200 narrations" is none.
@@ -82,13 +84,17 @@ def generate_insights(df: pd.DataFrame) -> List[Dict]:
             p_half = float(mannwhitneyu(series.iloc[:mid], series.iloc[mid:]).pvalue)
         except ValueError:
             p_half = 1.0
-        if abs(change) > 15 and p_half < 0.05 / max(len(num_cols[:3]), 1):
+        if abs(change) > 15 and p_half < HEADLINE_P / max(len(num_cols[:3]), 1):
             direction = "higher" if change > 0 else "lower"
+            # Costs that rise are no good news, and of many a measure nobody
+            # can say which way is good.
+            better = _better(col, s)
+            good = None if not better else (change > 0) == (better > 0)
             insights.append({
                 "title": f"'{col}' is {direction} in the later half of the period",
                 "body":  (f"Average {change:+.1f}% in the second half of the "
                           f"'{time_col}' range versus the first."),
-                "type":  "positive" if change > 0 else "negative",
+                "type":  "info" if good is None else "positive" if good else "negative",
                 "icon":  "📈" if change > 0 else "📉"
             })
 
