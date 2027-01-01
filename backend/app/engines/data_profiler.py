@@ -636,12 +636,12 @@ def profile_dataset(df: pd.DataFrame) -> DatasetProfile:
 
     # ── Recommendations ───────────────────────────────────
     from app.engines.domains.base import is_id_column
-    from app.services.columns import summary_of
+    from app.engines.domains.totals import held_totals
     recs     = _generate_recommendations(
         col_profiles, dup_rows, repeats.alike, missing_cells, total_cells, len(df),
         identifiers={p.name for p in col_profiles
                      if p.is_id_like or is_id_column(p.name, df[p.name])},
-        totals=summary_of(df) is not None)
+        totals=bool(held_totals(df)))
     # A measure missing on many rows, said first: its totals and averages
     # cover only part of the data. "87.6% of cells are filled" hid a profit
     # column missing on 37% of rows and on 92% of one region's.

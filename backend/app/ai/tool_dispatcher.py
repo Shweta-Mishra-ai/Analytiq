@@ -97,10 +97,11 @@ def _aggregate(df, p):
     period = res.attrs.get("period")
     text   = _finding(df, res, grp, val, agg)
     # The latest periods, or the highest groups.
-    shown  = res.tail(15) if period else res.head(15)
-    more   = f"- … and {len(res) - 15:,} {'before that' if period else 'more'}\n" if len(res) > 15 else ""
+    latest = period or res.attrs.get("in_time")
+    shown  = res.tail(15) if latest else res.head(15)
+    more   = f"- … and {len(res) - 15:,} {'before that' if latest else 'more'}\n" if len(res) > 15 else ""
     lines  = [f"- {_group(g, period)}: {fmt(v)}\n" for g, v in zip(shown[grp], shown[val])]
-    listed = (more + "".join(lines)) if period else ("".join(lines) + more)
+    listed = (more + "".join(lines)) if latest else ("".join(lines) + more)
     return ToolResult(success=True, text_output=(text + "\n\n" + listed).strip(), dataframe=res)
 
 
@@ -136,7 +137,7 @@ def _finding(df, res, grp, val, agg) -> str:
             text = f"{named} shows no clear trend: it ranged from **{at(low)}** to **{at(top)}**."
         left_out = res.attrs.get("left_out")
         return text + (f" ({left_out[0].upper()}{left_out[1:]}.)" if left_out else "")
-    top, low = res.iloc[0], res.iloc[-1]
+    top, low = res.loc[res[val].idxmax()], res.loc[res[val].iloc[::-1].idxmin()]
     of = "" if is_categorical_like(df[grp]) else f"{grp} "          # "quantity 9", not "9"
     text = (f"**{of}{_group(top[grp])}** has the highest {what} {val} ({fmt(top[val])}) and "
             f"**{of}{_group(low[grp])}** the lowest ({fmt(low[val])}), across {len(res):,} "
@@ -317,8 +318,9 @@ def _plot_bar(df, p):
     df, res, y, agg, name, title = _figures_for(df, p, x, p.get("y"))
     text = _finding(df, res, x, y, agg)
     if not res.attrs.get("period") and len(res) > chart_engine.MAX_BARS:
-        left_out = f"{chart_engine.MAX_BARS} highest of {len(res):,}"
-        res = res.head(chart_engine.MAX_BARS)
+        late = res.attrs.get("in_time")
+        left_out = f"{chart_engine.MAX_BARS} {'latest' if late else 'highest'} of {len(res):,}"
+        res = res.tail(chart_engine.MAX_BARS) if late else res.head(chart_engine.MAX_BARS)
         res.attrs["left_out"] = left_out
     return ToolResult(success=True, text_output=text,
                       figure=chart_engine.make_bar(res, x, y, title, name))

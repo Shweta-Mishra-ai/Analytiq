@@ -74,6 +74,8 @@ graph TD
 | Category | Feature | Description |
 |---|---|---|
 | 📥 **Smart Ingestion** | **Robust Upload** | Handles CSV, Multi-Sheet Excel, and JSON files up to 50 MB (`MAX_FILE_MB`) with strict dirty-data tolerance. |
+| 📑 **Office Sheets** | **Reads Them as They Are** | A title above the table, column names over two rows, merged labels, a column for each month, "Total" rows (left out of the sums only when they really add up), two years side by side, income and expenses in one column, several currencies. Dates are read day first unless the file shows otherwise. Whatever was left out or read differently is said on the upload page and in the report. |
+| 🏦 **Bank Statements** | **Cash Flow Report** | What came in, what went out, what was left over by month, where the money went, and how low the balance fell, from a bank's own CSV or Excel export. |
 | 🧹 **Data Sanitization** | **Data Quality Hub** | Instant per-column quality profiling, outlier detection, and one-click auto-cleaning with undo features. |
 | 📊 **BI & Analytics** | **Power BI Dashboard** | Draggable, resizable layout tiles, dynamic KPI strip, custom tile builder, and automatic cross-filtering. |
 | 🔬 **Statistical Suite** | **Deep EDA** | Normality testing, distribution fitting, time-series stationarity checks, ANOVA, and VIF calculations. |

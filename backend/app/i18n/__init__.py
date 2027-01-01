@@ -305,13 +305,15 @@ def catalog(lang: str) -> Optional[_Catalog]:
 # A list marker or section number in front of a sentence, kept as it is.
 _LEAD = re.compile(r"^(\s*(?:[•·\-–—]\s+|\d{1,2}(?:\.\d{1,2})*[.)]\s+|\d{2}\s+(?=[A-Z]))?)(.*?)(\s*)$",
                    re.S)
-_STEP = re.compile(r"(?<=\S)\s+(?=\d{1,2}\.\s+(?:[^\W\d_]|['\"(]))")
+_STEP = re.compile(r"(?<=\S)\s+(?=\d{1,2}\.\s+(?:[^\W\d_]|['\"(\x00]))")
 _DONE_SPLIT = re.compile(r"(?<=[।.!?;])\s+")
 _ENTITY = re.compile(r"&\w+;|&#\d+;")
 _LIST = re.compile(r"\s*(?:,|·|;)\s*")
 # The next sentence may start with a word already in the report's language
 # (a month name localised when the sentence was built), so any letter counts.
-_SENTENCE = re.compile(r"(?<=[.!?])\s+(?=[^\W_]|['\"(])")
+# \x00 stands before a name already set in the font of its script
+# (`pdf_fonts.translate_markup`): a sentence can open with one.
+_SENTENCE = re.compile(r"(?<=[.!?])\s+(?=[^\W_]|['\"(\x00])")
 
 
 def tr(text, **values) -> str:

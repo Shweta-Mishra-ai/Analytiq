@@ -38,15 +38,21 @@ class Metric:
     kind: str                      # money | pct | count | number
     value: float
     prior: Optional[float] = None
+    good: Optional[int] = None     # what more of it means, where the label does not say
+
+    @property
+    def way(self) -> int:
+        return good_way(self.label) if self.good is None else self.good
 
     @property
     def change(self) -> Optional[float]:
-        """Relative change for amounts; percentage points for a percentage."""
+        """Relative change for amounts; percentage points for a percentage.
+        From a loss to a profit, or the other way, no percentage says it."""
         if self.prior is None or not np.isfinite(self.prior):
             return None
         if self.kind == "pct":
             return (self.value - self.prior) * 100
-        if self.prior == 0:
+        if self.prior == 0 or self.value * self.prior < 0:
             return None
         return (self.value - self.prior) / abs(self.prior) * 100
 
@@ -92,6 +98,7 @@ class Scorecard:
     date_col: Optional[str] = None
     period: str = ""               # e.g. "12 months to Dec 2024"
     prior_period: str = ""
+    beside: bool = False           # the two stand side by side in the file: "2023", "last year"
     metrics: List[Metric] = field(default_factory=list)
     messages: List[Message] = field(default_factory=list)
     total_revenue: float = 0.0
@@ -224,6 +231,7 @@ def build_scorecard(df: pd.DataFrame, bounds=None, filtered: bool = False) -> Sc
     """The scorecard of `df`. `bounds` (from period_bounds on the whole
     dataset) fixes the comparison periods for a `filtered` view."""
     from app.engines.domains.plans import readable
+    from app.engines.domains.totals import latest, parts_of
     df, planned, left_out = readable(df)
     # A rep's quota on each deal is not the quota of the deals picked here.
     if filtered and planned is not None and planned.once:
@@ -233,7 +241,7 @@ def build_scorecard(df: pd.DataFrame, bounds=None, filtered: bool = False) -> Sc
         return _money_in_and_out(df, sc, bounds, filtered)
     rev, sc.revenue_label = money_column(df)
     if rev is None:
-        return _plan_only(planned, sc)
+        return _of_lines(df, sc) or _plan_only(planned, sc)
     sc.revenue_col = rev
     try:
         from app.engines.domains.pipeline import detect_columns
@@ -245,8 +253,9 @@ def build_scorecard(df: pd.DataFrame, bounds=None, filtered: bool = False) -> Sc
     label = sc.revenue_label
     profit = profit_column(df) if label == "Revenue" else None
     sc.profit_col = profit
-    qty = pick(df, "quantity", "unit", "volume", kind="number",
-               but=("price", "cost", "per", "average", "rate", "percent", "stock"))
+    qty = latest(df, pick(df, "quantity", "unit", "volume", kind="number",
+                          but=("price", "cost", "per", "average", "rate", "percent", "stock", "last", "ly",
+                               "previous", "prior", "py")))
     disc, rates = discount_rate(df)
     customer = customer_column(df)
     from app.engines.transactions import cancellation_mask
@@ -321,8 +330,10 @@ def build_scorecard(df: pd.DataFrame, bounds=None, filtered: bool = False) -> Sc
 
     if summary is not None:
         summary = replace(summary, at=summary.at[data.index])
+    before = {} if sc.date_col else _two_periods(
+        df, data, sc, {label: rev, "Profit": profit, "Units": qty})
     periods = (_periods(data[sc.date_col], bounds, summary) if sc.date_col else
-               _summed(summary) if summary and not filtered else None)
+               _summed(summary) if summary and not filtered and not before else None)
     if periods:
         cur_mask, pri_mask, sc.period, sc.prior_period = periods
         cur, pri = figures(data[cur_mask]), figures(data[pri_mask])
@@ -335,7 +346,12 @@ def build_scorecard(df: pd.DataFrame, bounds=None, filtered: bool = False) -> Sc
         sc.metrics = [Metric(k, kind, v, pri.get(k, (kind, None))[1])
                       for k, (kind, v) in cur.items()]
     else:
-        sc.metrics = [Metric(k, kind, v) for k, (kind, v) in figures(data).items()]
+        whole, unit = figures(data), summary.unit if summary else "record"
+        if before or parts_of(df):
+            # A row for each region is no record of a sale.
+            whole = {k: v for k, v in whole.items()
+                     if k not in (unit.capitalize() + "s", "{} per {}".format(label, unit))}
+        sc.metrics = [Metric(k, kind, v, before.get(k)) for k, (kind, v) in whole.items()]
     if planned is not None and planned.result == rev and not planned.lines:
         if periods and sc.date_col:
             start, cut, end = (bounds or period_bounds(data[sc.date_col]))[:3]
@@ -359,6 +375,43 @@ def build_scorecard(df: pd.DataFrame, bounds=None, filtered: bool = False) -> Sc
     # The state of the business first (revenue and its change), then the
     # findings by the revenue they concern.
     sc.messages.sort(key=lambda m: (not m.lead, -m.at_stake))
+    return sc
+
+
+def _two_periods(df: pd.DataFrame, data: pd.DataFrame, sc: Scorecard, columns: dict) -> dict:
+    """What the earlier of two periods came to, of a sheet that has "Sales
+    2023" beside "Sales 2024"; names the two in the scorecard."""
+    from app.engines.domains.totals import changes
+    found = {x.after: x for x in changes(df)}
+    first = next((found[c] for c in columns.values() if c in found), None)
+    if first is None:
+        return {}
+    sc.period, sc.prior_period, sc.beside = first.now, first.was, True
+    out = {name: float(pd.to_numeric(data[found[c].before], errors="coerce").sum())
+           for name, c in columns.items() if c in found and found[c].was == first.was}
+    revenue = next(iter(columns))
+    if out.get(revenue) and "Profit" in out:
+        out["Profit margin"] = out["Profit"] / out[revenue]
+    return out
+
+
+def _of_lines(df: pd.DataFrame, sc: Scorecard) -> Optional[Scorecard]:
+    """Of a file with two periods side by side that names no revenue: the
+    income and the profit of a statement, or the totals; None for any other."""
+    from app.engines.domains.totals import changes, main_lines, statement_lines, table
+    found = changes(df)
+    if not found:
+        return None
+    lines, x = statement_lines(df), found[0]
+    sc.period, sc.prior_period, sc.beside = x.now, x.was, True
+    if not lines:
+        sc.metrics = [Metric(y.label if y.what else "Total", "money", float(t["now"].sum()),
+                             float(t["was"].sum()), y.good)
+                      for y in found[:4] if (y.was, y.now) == (x.was, x.now) for t in [table(df, y)]]
+        return sc
+    g = table(df, x, lines[0])
+    sc.metrics = [Metric(str(k), "money", float(g.loc[k, "now"]), float(g.loc[k, "was"]), 1)
+                  for k in main_lines(df, lines[0])]
     return sc
 
 
@@ -438,7 +491,7 @@ def _messages(sc, data, rev, profit, disc, customer, periods, summary=None):
 
     # 1. Growth against the prior period, with the margin beside it.
     r = by.get(sc.revenue_label)
-    if r and r.change is not None:
+    if r and r.change is not None and periods:
         up = r.change >= 0
         detail = "{} against {} in the {}.".format(*fmt_pair(r.value, r.prior), sc.prior_period)
         pm = by.get("Profit margin")

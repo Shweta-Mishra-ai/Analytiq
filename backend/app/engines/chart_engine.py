@@ -11,12 +11,14 @@ import plotly.graph_objects as go
 import plotly.io as pio
 from plotly.subplots import make_subplots
 
+from app.services.columns import covered, time_order
 from app.services.dtypes import is_categorical_like
 
 logger = logging.getLogger(__name__)
 
 # How many points a scatter draws, and categories a chart shows.
 MAX_POINTS, MAX_BARS = 3000, 25
+MOST_TIMES = 60              # months, quarters or years, which are not ranked by size
 
 
 class ChartError(ValueError):
@@ -85,19 +87,37 @@ def _axis(col, data) -> str:
 
 # ── grouping ─────────────────────────────────────────────────────────────
 
-_PERIODS = {"D": "day", "W": "week", "ME": "month"}
+_PERIODS = {"D": "day", "W": "week", "ME": "month", "QE": "quarter", "YE": "year"}
+
+
+def _rule_for(dates: pd.DatetimeIndex) -> str:
+    """Days, weeks, months, quarters or years to add a date's figures up by:
+    no finer than the file has dates. Five months dated on the 1st were drawn
+    by week, and fell to nothing three weeks in four."""
+    rules = list(_PERIODS)
+    span = (dates.max() - dates.min()).days
+    # Monthly beyond six months: two years of weekly points was a line of
+    # noise in which no trend could be read.
+    fine = 0 if span <= 62 else 1 if span <= 183 else 2
+    days = pd.Series(dates.normalize().unique()).sort_values()
+    gap = days.diff().median().days if len(days) > 1 else 0
+    given = 4 if gap > 300 else 3 if gap > 80 else 2 if gap > 25 else 1 if gap > 5 else 0
+    return rules[max(fine, given)]
 
 
 def period_name(t, period: str) -> str:
-    """The last day of a day, week or month, as a reader names the period."""
+    """A day, week, month, quarter or year as a reader names it: the week by
+    its last day."""
     if period == "month":
         return "{:%B %Y}".format(t)
+    if period in ("quarter", "year"):
+        return ("Q{} {}".format(t.quarter, t.year) if period == "quarter" else str(t.year))
     day = "{} {:%B %Y}".format(t.day, t)
     return "the week to " + day if period == "week" else day
 
 
 def _drop_partial_periods(out: pd.DataFrame, x: str, rule: str, agg: str,
-                          first: pd.Timestamp, last: pd.Timestamp) -> pd.DataFrame:
+                          dates: pd.DatetimeIndex) -> pd.DataFrame:
     """Remove a first or last week/month the data only partly covers.
 
     A sum or count over half a month is about half a month's worth, so a
@@ -108,26 +128,13 @@ def _drop_partial_periods(out: pd.DataFrame, x: str, rule: str, agg: str,
     """
     if agg not in ("sum", "count") or rule not in ("W", "ME") or len(out) < 3:
         return out
-    labels = pd.to_datetime(out[x])
-    if rule == "W":
-        starts = labels - pd.Timedelta(days=6)
-    else:
-        starts = labels - pd.offsets.MonthBegin(1)
-    keep = pd.Series(True, index=out.index)
-    omitted = []
-    first_d, last_d = first.normalize(), last.normalize()
-    # A month the data reaches to within three days counts as complete — the
-    # rule the KPI cards and the report's scorecard use, so a file ending on
-    # 30 December keeps December everywhere. Weeks are short enough that a
-    # missing day matters, so they must be covered fully.
-    slack = pd.Timedelta(days=3 if rule == "ME" else 0)
-    if first_d > starts.iloc[0].normalize() + slack:
-        keep.iloc[0] = False
-        omitted.append("first")
-    if last_d < labels.iloc[-1].normalize() - slack:
-        keep.iloc[-1] = False
-        omitted.append("last")
-    trimmed = out[keep].reset_index(drop=True)
+    # The rule the KPI cards, the scorecard and the forecast use, so a file
+    # ending on 30 December keeps December everywhere, and one with a date for
+    # each month keeps its latest.
+    at = pd.to_datetime(out[x]).dt.to_period(rule[0])
+    start, end = covered(dates, rule[0])
+    omitted = [w for w, gone in (("first", at.iloc[0] < start), ("last", at.iloc[-1] > end)) if gone]
+    trimmed = out[at.between(start, end)].reset_index(drop=True)
     if omitted:
         trimmed.attrs["left_out"] = "{} partial {} excluded".format(
             " and ".join(omitted), _PERIODS[rule])
@@ -138,8 +145,9 @@ def aggregate(df: pd.DataFrame, x: str, y: str, agg: str = "sum",
               top: int = None) -> pd.DataFrame:
     """One row per group of `x`, with its `y` summed, averaged, counted…, the
     highest first (the `top` highest, if given); per day, week or month, in
-    order, when `x` is a date. The attributes of the result name the `period`
-    and what was `left_out`."""
+    order, when `x` is a date, and as time runs when it is a month, a quarter
+    or a year ("in_time"). The attributes of the result name the `period` and
+    what was `left_out`."""
     if x not in df.columns or y not in df.columns:
         raise KeyError(x if x not in df.columns else y)
     # Both checks used to surface as a 500 from pandas ("cannot insert x,
@@ -155,13 +163,12 @@ def aggregate(df: pd.DataFrame, x: str, y: str, agg: str = "sum",
         data = data.dropna().set_index(x).sort_index()
         if data.empty:
             raise ChartError(f"No rows have both '{x}' and '{y}'")
-        first, last = data.index.min(), data.index.max()
-        span_days = (last - first).days or 1
-        # Monthly beyond six months: two years of weekly points was a line of
-        # noise in which no trend could be read.
-        rule = "D" if span_days <= 62 else ("W" if span_days <= 183 else "ME")
+        rule = _rule_for(data.index)
         out = getattr(data[y].resample(rule), agg)().reset_index()
-        out = _drop_partial_periods(out, x, rule, agg, first, last)
+        out = _drop_partial_periods(out, x, rule, agg, data.index)
+        if rule in ("ME", "QE", "YE"):
+            # January's figure stood at its 31st, under the axis's "Feb".
+            out[x] = pd.to_datetime(out[x]).dt.to_period(rule[0]).dt.start_time
         out.attrs["period"] = _PERIODS[rule]
         return out
     if pd.api.types.is_object_dtype(data[x]) or pd.api.types.is_bool_dtype(data[x]):
@@ -173,6 +180,15 @@ def aggregate(df: pd.DataFrame, x: str, y: str, agg: str = "sum",
            .sort_values(y, ascending=False, kind="stable", ignore_index=True))
     if not len(out):
         raise ChartError(f"No rows have both '{x}' and '{y}'")
+    at = time_order(data[x])
+    if at:
+        out = out.sort_values(x, key=lambda v: v.map(at), kind="stable", ignore_index=True)
+        out.attrs["in_time"] = True
+        if top and len(out) > max(top, MOST_TIMES):
+            left_out = "{:,} latest of {:,}".format(max(top, MOST_TIMES), len(out))
+            out = out.tail(max(top, MOST_TIMES)).reset_index(drop=True)
+            out.attrs.update(in_time=True, left_out=left_out)
+        return out
     if top and len(out) > top:
         left_out = "{:,} highest of {:,}".format(top, len(out))
         out = out.head(top)
@@ -200,9 +216,13 @@ def make_bar(df, x, y, title="", name=""):
 
 @_serial
 def make_line(df, x, y, title="", fill=False, name=""):
-    fig = px.line(df.sort_values(x), x=x, y=y, template=TEMPLATE,
+    at = time_order(df[x])
+    fig = px.line(df.sort_values(x, key=(lambda v: v.map(at)) if at else None), x=x, y=y, template=TEMPLATE,
                   labels={x: _axis(x, df), y: _lab(name or y)},
                   color_discrete_sequence=PALETTE, markers=len(df) <= 40)
+    said = {"month": "%b %Y", "quarter": "Q%q %Y", "year": "%Y"}.get(df.attrs.get("period"))
+    if said:
+        fig.update_xaxes(hoverformat=said)
     if fill:
         fig.update_traces(fill="tozeroy")
     return _style(fig, title)

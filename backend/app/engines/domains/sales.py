@@ -13,6 +13,7 @@ from app.engines.domains.pipeline import deal_dates, detect_columns, run_pipelin
 from app.engines.domains.sales_performance import find_rep_col, run_sales_performance
 from app.engines.domains.separates import describe, factors, where_to_look
 from app.engines.industry_benchmarks import lookup_benchmark
+from app.engines.domains.totals import parts_of
 from app.services.columns import (cost_column, customer_column, named,
                                   order_column, pick, profit_column, revenue_column, row_word,
                                   summary_of, words)
@@ -151,7 +152,7 @@ def _insights_sales(df: pd.DataFrame, stats: Dict, corrs: List) -> Dict:
 
     # ── Revenue Analysis ───────────────────────────────────
     # A row of monthly totals is no sale: it has no typical size.
-    if rev_col and rev_col in stats and not is_pipeline and summary_of(df) is None:
+    if rev_col and rev_col in stats and not is_pipeline and summary_of(df) is None and not parts_of(df):
         unit, sizes = _sizes(df, rev_col)
         skew, mean, med = float(sizes.skew()), float(sizes.mean()), float(sizes.median())
 

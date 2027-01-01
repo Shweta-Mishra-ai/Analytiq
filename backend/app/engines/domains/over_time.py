@@ -286,7 +286,7 @@ def apart_said(a: Apart) -> List[str]:
 
 def _shares(a: Apart) -> str:
     """How the make-up of the whole changed, or ""."""
-    from app.engines.chart_exporter import _label, is_additive
+    from app.engines.chart_exporter import _label, _mid, is_additive
     if not is_additive(a.measure) or any((w.values < 0).any() for w in a.lines):
         return ""
     k = max(1, len(a.whole.values) // 4)
@@ -300,7 +300,7 @@ def _shares(a: Apart) -> str:
         return ""
     begin, end = _lead(a)[0].ends
     return "'{}' went from {:.0f}% of all {} in {} to {:.0f}% in {}.".format(
-        a.lines[i].name, first[i], _label(a.measure).lower(), begin, last[i], end)
+        a.lines[i].name, first[i], _mid(_label(a.measure)), begin, last[i], end)
 
 
 def _apart_card(df, a: Apart, out: Dict) -> None:

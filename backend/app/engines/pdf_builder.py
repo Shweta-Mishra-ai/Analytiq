@@ -40,7 +40,7 @@ from reportlab.platypus import (
 from reportlab.pdfgen import canvas as CV
 from app.engines.report_blueprints import blueprint_for
 from app.services.blanks import missing_pct
-from app.services.columns import event_date, summary_of
+from app.services.columns import event_date
 from app.services.dtypes import is_text_dtype, text_columns
 
 from app.i18n import (
@@ -50,7 +50,6 @@ from app.engines.pdf_fonts import (FONT_BOLD, FONT_ITALIC, FONT_REG, draw_mixed,
 logger = logging.getLogger(__name__)
 
 from app.services.stat_guards import p_eq  # noqa: E402
-from app.services.wording import count  # noqa: E402
 
 W, H = A4
 CW_DEFAULT = W - 36 * mm   # content width (18mm each side)
@@ -725,10 +724,10 @@ def _exec_summary(story, s, T, summary, findings, risks, opps, CW, scorecard=Non
     figure; the statistical findings support them. Without a revenue-like
     measure there is no scorecard and the summary is the analysis's own."""
     _sec(story, s, T, "Executive Summary")
-    if totals is not None:
+    if totals:
         # Eighteen months of totals are no sample of eighteen records.
-        story.append(Paragraph(_clean(tr("{}: they show where the figures went, not why.".format(
-            count(len(totals.names), totals.unit) + " of totals"))), s["note"]))
+        story.append(Paragraph(_clean(tr(
+            "{} of totals: they show where the figures went, not why.".format(totals))), s["note"]))
     elif n_rows is not None and n_rows < SMALL_SAMPLE:
         # Forty rows cannot carry the comparisons a report makes between
         # periods and groups; the reader is told before the first figure.
@@ -790,7 +789,7 @@ def _exec_summary(story, s, T, summary, findings, risks, opps, CW, scorecard=Non
 
 def _scorecard_table(story, s, T, sc, CW):
     """Headline measures, this period against the last, as one table."""
-    from app.engines.scorecard import fmt_change, fmt_value, good_way
+    from app.engines.scorecard import fmt_change, fmt_value
     from app.engines.chart_exporter import fmt_pair
     story.append(Paragraph(_clean(tr("Performance scorecard")), s["h3"]))
     if sc.has_comparison:
@@ -805,7 +804,7 @@ def _scorecard_table(story, s, T, sc, CW):
                 now, prior = fmt_pair(m.value, m.prior)
             ch = m.change
             colour = T["text_muted"]
-            way = good_way(m.label)
+            way = m.way
             if ch is not None and abs(ch) >= 0.05 and way:
                 colour = T["positive"] if (ch > 0) == (way > 0) else T["negative"]
             rows.append([tr(m.label), now, prior,
@@ -1361,7 +1360,7 @@ def _attrition_page(story, s, T, attrition, CW):
 #  DATASET OVERVIEW
 # ══════════════════════════════════════════════════════════
 
-def _dataset_overview(story, s, T, df, profile, CW):
+def _dataset_overview(story, s, T, df, profile, CW, figures: bool = True):
     _sec(story, s, T, "The Data", "What the dataset contains")
 
     # Identifiers get their own row and stay out of the statistics: the mean
@@ -1381,7 +1380,7 @@ def _dataset_overview(story, s, T, df, profile, CW):
     _gtable(story, T, ["Kind", "Columns", "Names"], rows,
             [CW*0.20, CW*0.12, CW*0.68])
 
-    if num_cols:
+    if num_cols and figures:
         # One row per measure, figures formatted as a reader writes them;
         # the old table printed 59333.386 and cut headers to 10 letters.
         from app.engines.chart_exporter import fmt
@@ -1399,9 +1398,10 @@ def _dataset_overview(story, s, T, df, profile, CW):
                 [CW * x for x in (0.24, 0.10, 0.11, 0.11, 0.11, 0.11, 0.11, 0.11)])
         # A scale or a set of levels is left out: a discount column's
         # median is 0, which describes no typical record at all.
+        from app.engines.domains.totals import held_totals
         from app.engines.outliers import HEAVY_SKEW, is_discrete
         skewed = [str(c) for c in num_cols[:10]
-                  if summary_of(df) is None and not is_discrete(df[c])
+                  if not held_totals(df) and not is_discrete(df[c])
                   and abs(float(pd.to_numeric(df[c], errors="coerce").skew() or 0)) > HEAVY_SKEW]
         if skewed:
             story.append(Paragraph(
@@ -1907,6 +1907,9 @@ def _source_line(df: pd.DataFrame, config: dict) -> str:
         if pd.notna(lo) and pd.notna(hi):
             return tr("Source: {file}; {n} records, {start} to {end}", file=name, n=n,
                       start=lo.strftime("%b %Y"), end=hi.strftime("%b %Y"))
+    from app.engines.domains.totals import held_totals
+    if held_totals(df):
+        return tr("Source: {file}; {n} rows", file=name, n=n)
     return tr("Source: {file}; {n} records", file=name, n=n)
 
 
@@ -1956,8 +1959,12 @@ def build_pdf(
 
     # ── Facts about the data for the cover ────────────────
     complete = 100 - missing_pct(df)
+    from app.engines.domains.totals import held_totals, statement_lines
+    held = held_totals(df)
+    # The mean of revenue, rent and profit describes nothing.
+    lines = statement_lines(df) is not None
     kpis_cover = [
-        {"label": "Records", "value": "{:,}".format(len(df))},
+        {"label": "Rows" if held else "Records", "value": "{:,}".format(len(df))},
         {"label": "Columns", "value": str(df.shape[1])},
         {"label": "Cells filled", "value": "{:.1f}%".format(complete)},
     ]
@@ -2007,7 +2014,7 @@ def build_pdf(
 
     _exec_summary(story, s, T, executive_summary,
                   findings, risks, opportunities, CW, scorecard=scorecard,
-                  n_rows=len(df), insights=top_insights, totals=summary_of(df))
+                  n_rows=len(df), insights=top_insights, totals=held)
     _dq_note(story, s, T, df, profile, CW)
     # Findings come straight after the summary and the data-quality note; the
     # step-by-step preparation and its SQL are reference material and sit at
@@ -2019,10 +2026,10 @@ def build_pdf(
     _charts_section(story, s, T, chart_data, CW, source=_source_line(df, config))
     if _has_reference_ranges(domain, df):
         _benchmark_section(story, s, T, domain, CW, df=df)
-    _dataset_overview(story, s, T, df, profile, CW)
-    if stats_report:
+    _dataset_overview(story, s, T, df, profile, CW, figures=not lines)
+    if stats_report and not lines:
         _stats_section(story, s, T, stats_report, CW)
-    if bi_report:
+    if bi_report and not lines:
         _bi_section(story, s, T, bi_report, CW)
     if getattr(ml_report, "best_model", None) is not None:
         _ml_section(story, s, T, ml_report, CW)

@@ -34,10 +34,9 @@ from app.engines.domains.general   import _insights_general
 from app.engines.domains.cash      import CAME, cash_insights
 from app.engines.domains.over_time import over_time_insights
 from app.engines.domains.plans     import one_thing, plan_insights, readable
+from app.engines.domains.totals    import held_totals, same_figure, totals_insights
 from app.services.blanks import missing_pct
-from app.services.columns import (PERSONAL, PLANS, cost_column, money_column, named, order_column,
-                                  words,
-                                  summary_of)
+from app.services.columns import PERSONAL, PLANS, cost_column, money_column, named, order_column, words
 from app.services.wording import count
 
 logger = logging.getLogger(__name__)
@@ -239,7 +238,7 @@ def _is_tautological_pair(a: str, b: str) -> bool:
         if has(plan, PLANS) and has(other, results) and not (
                 has(plan, ("budget",)) and has(other, _REVENUE_WORDS)):
             return True                      # a film's budget and its takings
-    if one_thing(a, b):
+    if one_thing(a, b) or same_figure(a, b):
         return True
     # Both are counts of the same thing
     return (has(a, ("count",)) and has(b, ("count",))
@@ -290,7 +289,7 @@ def _first_meaningful_corr(corrs: List[Dict]) -> Optional[Dict]:
 def _build_narrative_summary(
     df: pd.DataFrame, domain: str, confidence: float,
     deduped: List[Insight], corrs: List[Dict],
-    attrition: Optional[AttritionAnalysis], raw: Dict,
+    attrition: Optional[AttritionAnalysis], raw: Dict, totals: Optional[Dict] = None,
 ) -> str:
     """
     Synthesises a single headline narrative claim instead of listing facts.
@@ -372,9 +371,7 @@ def _build_narrative_summary(
         domain_phrase = (
             f" of {_kind} data" if confidence >= 0.4 and domain != "general" else ""
         )
-        summary = summary_of(df)
-        covered = (count(n_rows, "record") if summary is None else
-                   count(len(summary.names), summary.unit))
+        covered = held_totals(df) or count(n_rows, "record")
         headline = (
             f"This review covers {covered} and {len(df.columns)} columns"
             f"{domain_phrase}."
@@ -420,6 +417,12 @@ def _build_narrative_summary(
                 f"(r={top['r']:+.2f}, {top['strength']})."
             )
 
+    if totals and totals["whole"]:
+        # "Sales of 'Agra' fell 31%" is half of it where the total rose 18%.
+        whole = " ".join(totals["whole"])
+        said = headline.startswith("This review covers ") or any(
+            headline.startswith(i.problem) for i in totals["insights"])
+        headline = whole if said else whole + " " + headline
     return headline + (" " + " ".join(support) if support else "")
 
 
@@ -456,9 +459,11 @@ def generate_story(df: pd.DataFrame) -> StoryReport:
         raw = _insights_marketing(df, all_stats, corrs)
     else:
         raw = _insights_general(df, all_stats, corrs, planned.get("compared", ()))
+    totals = totals_insights(df)
     for key in ("insights", "findings", "risks", "actions"):
-        raw[key] = cash[key] + planned.get(key, []) + list(raw.get(key, []))
-    raw["compared"] = set(raw.get("compared", ())) | planned.get("compared", set())
+        raw[key] = cash[key] + planned.get(key, []) + totals.get(key, []) + list(raw.get(key, []))
+    raw["opportunities"] = totals["opportunities"] + list(raw.get("opportunities", []))
+    raw["compared"] = set(raw.get("compared", ())) | planned.get("compared", set()) | totals["compared"]
     # A sheet with a row a month is about where its figures went.
     moved = over_time_insights(df, raw["compared"])
     for key in ("insights", "findings", "risks", "opportunities"):
@@ -555,7 +560,7 @@ def generate_story(df: pd.DataFrame) -> StoryReport:
     try:
         exec_s = _build_narrative_summary(
             df=df, domain=domain, confidence=confidence,
-            deduped=deduped, corrs=corrs, attrition=attrition, raw=raw)
+            deduped=deduped, corrs=corrs, attrition=attrition, raw=raw, totals=totals)
     except Exception:
         logger.warning("narrative summary failed — falling back to a factual "
                        "summary line", exc_info=True)
@@ -605,9 +610,8 @@ def generate_story(df: pd.DataFrame) -> StoryReport:
                 if avg_miss < 20
                 else "{:.1f}% of values are blank — read the figures with care.".format(avg_miss))
 
-    totals = summary_of(df)
-    conf = ("{} of totals: they show where the figures went, not why.".format(
-                count(len(totals.names), totals.unit)) if totals is not None else
+    held = held_totals(df)
+    conf = ("{} of totals: they show where the figures went, not why.".format(held) if held else
             "{:,} rows — enough for firm comparisons between groups.".format(len(df))
             if len(df) >= 300
             else "{:,} rows — enough for broad comparisons; small groups within it are "

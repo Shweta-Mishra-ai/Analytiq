@@ -1,10 +1,12 @@
 """
-core/data_loader.py
-===================
-Production-grade file loader.
-Handles ALL dirty data — original files, not just clean ones.
-Supports: CSV, Excel (multi-sheet), JSON up to 200MB.
-NO Streamlit imports. Always returns LoadResult.
+engines/data_loader.py — from an uploaded file to a table.
+
+CSV and its relatives (tabs, semicolons, pipes; UTF-8, UTF-16 and Windows
+encodings), Excel with one or several sheets, and JSON, up to MAX_FILE_MB.
+Which part of a sheet is its table is decided in sheet_layout.py, what its
+dates mean in date_reading.py. Always returns a LoadResult: the table and a
+sentence for whatever was left out, turned or read differently, or an error
+in words for the person who uploaded the file.
 """
 import io
 import json

@@ -73,6 +73,7 @@ _ADDITIVE = {"revenue", "sales", "amount", "cost", "costs", "expense", "expenses
              "sessions", "views", "installs", "downloads", "visitors", "registrations",
              "applications", "enquiries", "inquiries", "calls", "tickets", "complaints",
              "defects", "deliveries", "shipments", "admissions", "joiners", "leavers", "hires",
+             "population", "inhabitants", "households",
              # What a sheet adds up itself without saying of what (sheet_layout).
              "figures"}
 _MONEY = {"revenue", "sales", "amount", "cost", "expense", "spend", "profit",
@@ -103,12 +104,18 @@ def _label(col) -> str:
 # Kept in capitals in the middle of a sentence: "distribution of cogs".
 _ACRONYMS = {"AOV", "ARPU", "ARR", "CLV", "COGS", "CPA", "CPC", "CPM", "CSAT", "CTR", "EBIT",
              "EBITDA", "GMV", "GST", "HR", "INR", "KPI", "LTV", "MRP", "MRR", "NPS", "OEE", "ROAS",
-             "ROI", "SKU", "SLA", "USD", "VAT"}
+             "ROI", "SKU", "SLA", "USD", "VAT",
+             # and the periods a figure is given for
+             "FY", "LY", "PY", "TY", "CY", "YTD", "MTD", "QTD",
+             "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+             "January", "February", "March", "April", "June", "July", "August", "September",
+             "October", "November", "December"}
+_NUMBERED = re.compile(r"[A-Z]{1,3}\d")              # "FY23", "Q1", "H2"
 
 
 def _mid(label: str) -> str:
     """A label in the middle of a sentence: "Net revenue" as "net revenue"."""
-    return " ".join(w if w in _ACRONYMS else w.lower() for w in label.split(" "))
+    return " ".join(w if w in _ACRONYMS or _NUMBERED.match(w) else w.lower() for w in label.split(" "))
 
 
 def is_additive(col) -> bool:
@@ -896,6 +903,71 @@ def _marketing(df, T, returns: bool) -> Optional[ReportChart]:
         columns=(c.spend, c.revenue if returns else c.conversions, by), shows=shows)
 
 
+def _off_bars(T, off: pd.Series, bad: pd.Series, axis: str, percent: bool = True) -> bytes:
+    """A bar for each group to the left or the right of 0."""
+    said, n = "{:+.1f}%".format if percent else lambda v: ("+" if v > 0 else "") + fmt(v), len(off)
+    with _drawing(T):
+        fig, ax = plt.subplots(figsize=(7.6, max(1.6, 0.36 * n + 0.7)))
+        y = np.arange(n)[::-1]
+        ax.barh(y, off.values, height=0.62,
+                color=[T["negative"] if b >= 10 else T["accent"] for b in bad])
+        ax.set_yticks(y)
+        ax.set_yticklabels([str(l)[:28] for l in off.index])
+        far = max(float(off.abs().max()), 1.0)
+        for yi, v in zip(y, off.values):
+            ax.text(v + (0.015 if v >= 0 else -0.015) * far, yi, said(v), va="center",
+                    ha="left" if v >= 0 else "right", fontsize=8.5, color=T["text"])
+        ax.axvline(0, color=T["text_muted"], linewidth=0.9)
+        ax.set_xlim(min(float(off.min()), 0) - 0.18 * far, max(float(off.max()), 0) + 0.18 * far)
+        ax.set_xlabel(axis)
+        _value_axis(ax, T, horizontal=True, percent=percent, signed=percent)
+        ax.spines["left"].set_visible(False)
+        ax.tick_params(axis="y", length=0)
+        return _png(fig)
+
+
+def _what_changed(df, T, x) -> Optional[ReportChart]:
+    """How far each group moved between the two periods a sheet has side by
+    side, the furthest up first."""
+    from app.engines.domains.plans import _OUTGOING
+    from app.engines.domains.totals import statement_lines, table, told_by, whole_title
+    lines = statement_lines(df)
+    by = lines[0] if lines else told_by(df, x)[0]
+    if by is None:
+        return None
+    g = table(df, x, by)
+    if len(g) < 2:
+        return None
+    was, now = float(g["was"].sum()), float(g["now"].sum())
+    g = g.loc[g[["was", "now"]].abs().max(axis=1).nlargest(12).index]
+    percent = bool(g["pct"].notna().all())   # from nothing, or from a loss, there is none
+    off = g["pct" if percent else "over"].sort_values(ascending=False)
+    bad = -off * pd.Series([(lines[1].get(k) or -named(k, *_OUTGOING)) if lines else x.good for k in off.index],
+                           index=off.index)
+    bad = bad if percent else bad / max(float(g["was"].abs().sum()), 1e-9) * 100
+    k, said, n = bad.idxmax() if bad.max() >= 2 else off.abs().idxmax(), "{:+.1f}%".format, len(off)
+    rest = off.drop(k)
+    if not percent:
+        k = off.abs().idxmax()
+        head = (tr("{group} changed most, by {amount} more", group=k, amount=fmt(off[k])) if off[k] > 0 else
+                tr("{group} changed most, by {amount} less", group=k, amount=fmt(-off[k])))
+    elif off.max() - off.min() < 1:
+        head = tr("All {n} changed by about as much, {pct}", n=n, pct=said(off.median()))
+    else:
+        head = (tr("{group} rose {pct}%", group=k, pct="{:.0f}".format(off[k])) if off[k] > 0 else
+                tr("{group} fell {pct}%", group=k, pct="{:.0f}".format(-off[k])))
+        head += "; " + (
+            tr("{group} is at {pct}", group=rest.index[0], pct=said(rest.iloc[0])) if len(rest) == 1 else
+            tr("the others run from {low} to {high}", low=said(rest.min()), high=said(rest.max())))
+    whole = "" if lines else " " + tr(whole_title(x, was, now) + ".")
+    return ReportChart(
+        title=tr("{actual} against {budget} by {group}", actual=_label(x.after), budget=_label(x.before),
+                 group=_mid(_label(by))),
+        png=_off_bars(T, off, bad, tr("% change") if percent else tr("Change"), percent),
+        caption=head + "." + whole, kind="change",
+        columns=(x.after, x.before, by))
+
+
 def _against_plan(found, T, first=None) -> Optional[ReportChart]:
     """How far each group is from its plan, the furthest over first."""
     from app.engines.domains.plans import grouping
@@ -932,25 +1004,7 @@ def _against_plan(found, T, first=None) -> Optional[ReportChart]:
             head += "; " + (
                 tr("{group} is at {pct}", group=rest.index[0], pct=said(rest.iloc[0])) if len(rest) == 1
                 else tr("the others run from {low} to {high}", low=said(rest.min()), high=said(rest.max())))
-    n = len(off)
-    with _drawing(T):
-        fig, ax = plt.subplots(figsize=(7.6, max(1.6, 0.36 * n + 0.7)))
-        y = np.arange(n)[::-1]
-        ax.barh(y, off.values, height=0.62,
-                color=[T["negative"] if b >= 10 else T["accent"] for b in bad])
-        ax.set_yticks(y)
-        ax.set_yticklabels([str(l)[:28] for l in off.index])
-        far = max(float(off.abs().max()), 1.0)
-        for yi, v in zip(y, off.values):
-            ax.text(v + (0.015 if v >= 0 else -0.015) * far, yi, said(v), va="center",
-                    ha="left" if v >= 0 else "right", fontsize=8.5, color=T["text"])
-        ax.axvline(0, color=T["text_muted"], linewidth=0.9)
-        ax.set_xlim(min(float(off.min()), 0) - 0.18 * far, max(float(off.max()), 0) + 0.18 * far)
-        ax.set_xlabel(tr("% from budget") if found.noun == "budget" else tr("% from plan"))
-        _value_axis(ax, T, horizontal=True, percent=True, signed=True)
-        ax.spines["left"].set_visible(False)
-        ax.tick_params(axis="y", length=0)
-        png = _png(fig)
+    png = _off_bars(T, off, bad, tr("% from budget") if found.noun == "budget" else tr("% from plan"))
     if found.lines:                # revenue and costs have no total
         caption = head + "."
     else:
@@ -1232,6 +1286,13 @@ def build_report_charts(df: pd.DataFrame, theme_name: str = "", domain: str = "g
     # ranked by spread alone, profit led every exhibit of a sales file whose
     # first message was "Revenue fell 7.8%".
     rev = money_column(df)[0]
+    sides = []
+    try:
+        from app.engines.domains.totals import changes, earlier
+        sides, past = changes(df), earlier(df)
+        measures = [m for m in measures if m not in past] or measures
+    except Exception:
+        logger.warning("looking for two periods failed", exc_info=True)
     if rev in measures:
         measures = [rev] + [m for m in measures if m != rev]
     outcome = _outcome(df)
@@ -1268,6 +1329,8 @@ def build_report_charts(df: pd.DataFrame, theme_name: str = "", domain: str = "g
     if found is not None:
         planned = found if found.result == primary else None
         plan.append(lambda: _against_plan(found, T))
+    for x in sorted(sides, key=lambda x: x.after != rev)[:2]:
+        plan.append(lambda x=x: _what_changed(df, T, x))
     if domain == "marketing":
         plan += [lambda: _marketing(df, T, returns=False), lambda: _marketing(df, T, returns=True)]
     if outcome and (factor or group):
@@ -1275,8 +1338,9 @@ def build_report_charts(df: pd.DataFrame, theme_name: str = "", domain: str = "g
     item = _item_column(df)
     if primary and (date_col or summary):
         # What came in, what went out and what was left are one picture.
-        beside = [c for c in dict.fromkeys((cost_column(df), profit_column(df)))
-                  if c and c != primary and is_additive(c)] if domain == "finance" and rev == primary else []
+        beside = [x.before for x in sides if x.after == primary] or [
+            c for c in dict.fromkeys((cost_column(df), profit_column(df)))
+            if c and c != primary and is_additive(c)] if domain == "finance" or sides and rev == primary else []
         moved = [m for m in moved if m not in beside]
         across_time = [lambda: _trend(df, T, primary, date_col, planned, summary, beside)]
         across_time += [lambda m=m: _trend(df, T, m, date_col, None, summary) for m in moved]

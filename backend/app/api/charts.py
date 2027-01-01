@@ -5,6 +5,7 @@ Charts are returned as Plotly JSON (rendered by react-plotly on the frontend).
 """
 from __future__ import annotations
 import logging
+import math
 
 from typing import List, Literal, Optional
 
@@ -82,7 +83,7 @@ def kpis(ds_id: str, body: FiltersBody, owner: str = Depends(current_owner)):
     units, hours); salary, age or a score is averaged. The cards used to
     read "Σ age" and "Σ tenure_years" — sums nobody can use.
     """
-    from app.engines.chart_exporter import _label, _measures, _outcome, fmt, is_additive
+    from app.engines.chart_exporter import _label, _measures, _mid, _outcome, fmt, is_additive
     rows = len(_df(owner, ds_id, body.filters))
     df = _apart(owner, ds_id, body.filters)
     business, period = _scorecard_cards(df, _apart(owner, ds_id) if body.filters else None)
@@ -109,11 +110,11 @@ def kpis(ds_id: str, body: FiltersBody, owner: str = Depends(current_owner)):
         if not len(s):
             continue
         if is_additive(col):
-            cards.append({"label": "Total {}".format(_label(col).lower()),
+            cards.append({"label": "Total {}".format(_mid(_label(col))),
                           "value": float(s.sum()), "format": "num",
                           "sub": "average {}".format(fmt(float(s.mean())))})
         else:
-            cards.append({"label": "Average {}".format(_label(col).lower()),
+            cards.append({"label": "Average {}".format(_mid(_label(col))),
                           "value": float(s.mean()), "format": "num",
                           "sub": "median {}".format(fmt(float(s.median())))})
     missing = round(float(df.isna().mean().mean()) * 100, 1) if df.size else 0.0
@@ -144,7 +145,7 @@ def _scorecard_cards(df: pd.DataFrame, whole: pd.DataFrame = None):
     """The report's headline measures as cards, each with its change on the
     prior period, so the dashboard and the PDF state the same figures. Empty
     when the data has no revenue-like measure."""
-    from app.engines.scorecard import build_scorecard, good_way, period_bounds
+    from app.engines.scorecard import build_scorecard, period_bounds
     from app.services.columns import event_date
     try:
         bounds = None
@@ -174,12 +175,15 @@ def _scorecard_cards(df: pd.DataFrame, whole: pd.DataFrame = None):
                 "sub": sc.period if sc.has_comparison else "all records"}
         ch = m.change
         if ch is not None:
-            card["delta"] = round(ch, 1)
+            card["delta"] = round(ch, 1) + 0.0                 # never "-0.0"
             card["delta_unit"] = "pp" if m.kind == "pct" else "%"
-            way = good_way(label)
+            way = m.way
             card["delta_good"] = (ch > 0) == (way > 0) if way and abs(ch) >= 0.05 else None
+        if ch is not None or m.prior and math.isfinite(m.prior):
             prior = ("{:.1f}%".format(m.prior * 100) if m.kind == "pct" else _compact(m.prior))
-            card["sub"] = ("vs {} prior {}".format(prior, sc.prior_period.split(" to ")[0])
+            card["sub"] = ("vs {} {}".format(prior, sc.prior_period if sc.prior_period.startswith(
+                               ("last ", "the ")) else "in " + sc.prior_period) if sc.beside else
+                           "vs {} prior {}".format(prior, sc.prior_period.split(" to ")[0])
                            if " to " in sc.prior_period else
                            "vs {} in the {}".format(prior, sc.prior_period))
         if label in sc.sources:
@@ -192,6 +196,7 @@ def _scorecard_cards(df: pd.DataFrame, whole: pd.DataFrame = None):
         if len(cards) == 6:
             break
     period = ("" if not sc.has_comparison else
+              "{} against {}".format(sc.period, sc.prior_period) if sc.beside else
               "{} against the {} before".format(sc.period, sc.prior_period.split(" to ")[0])
               if " to " in sc.prior_period else
               "{} against the {}".format(sc.period, sc.prior_period))
@@ -207,9 +212,13 @@ def auto_tiles(df: pd.DataFrame) -> List[dict]:
     tenure — by the first text column and draw a pie of the sums.
     """
     from app.engines.chart_exporter import (_event_date, _group_column, _label,
-                                            _measures, _outcome, is_additive)
-    from app.services.columns import summary_of
+                                            _measures, _mid, _outcome, is_additive)
+    from app.engines.domains.totals import earlier, parts_of
+    from app.services.columns import period_column, summary_of
+    # Of "Sales 2023" and "Sales 2024" the later one.
+    past = earlier(df)
     measures = _measures(df)
+    measures = [m for m in measures if m not in past] or measures
     out = _outcome(df)
     # The outcome is what the tiles break down, never a way to group it:
     # "Attrition rate by attrition" is 0% and 100%.
@@ -226,32 +235,48 @@ def auto_tiles(df: pd.DataFrame) -> List[dict]:
     def word(m):
         return "Total" if is_additive(m) else "Average"
 
+    def name(col):
+        return _mid(_label(col))
+
+    parts = [c for c in parts_of(df) if df[c].nunique() <= 60] if not out and summary_of(df) is None else []
+    if parts and measures:
+        # A bar for each of the eight cities: how eight totals are
+        # distributed is no question.
+        alone = any(not df[c].duplicated().any() for c in parts)
+        return [{"id": "t{}".format(i), "type": "bar", "x": g, "y": m, "agg": "sum" if alone else agg(m),
+                 "title": "{} by {}".format(_label(m) if alone else "{} {}".format(word(m), name(m)), name(g))}
+                for i, (m, g) in enumerate([(m, g) for m in measures[:3] for g in parts[:2]][:6], 1)]
     tiles = []
     if out and group:
-        tiles.append({"title": "{} rate by {}".format(_label(out[0]), _label(group).lower()),
+        tiles.append({"title": "{} rate by {}".format(_label(out[0]), name(group)),
                       "type": "rate", "x": group, "y": out[0]})
     if measures and group:
         m = measures[0]
-        tiles.append({"title": "{} {} by {}".format(word(m), _label(m).lower(), _label(group).lower()),
+        tiles.append({"title": "{} {} by {}".format(word(m), name(m), name(group)),
                       "type": "bar", "x": group, "y": m, "agg": agg(m)})
     if measures and date:
         m = measures[0]
-        tiles.append({"title": "{} {} over time".format(word(m), _label(m).lower()),
+        tiles.append({"title": "{} {} over time".format(word(m), name(m)),
                       "type": "line", "x": date, "y": m, "agg": agg(m)})
+    elif measures and summary_of(df) is not None and (when := period_column(df)):
+        # "Jan", "Q1 2024" or a year as a number: no date, but a line.
+        for m in measures[:3]:
+            tiles.append({"title": "{} {} by {}".format(word(m), name(m), name(when)),
+                          "type": "line", "x": when, "y": m, "agg": agg(m)})
     if out and second:
-        tiles.append({"title": "{} rate by {}".format(_label(out[0]), _label(second).lower()),
+        tiles.append({"title": "{} rate by {}".format(_label(out[0]), name(second)),
                       "type": "rate", "x": second, "y": out[0]})
     if measures and summary_of(df) is not None:
         # How the totals of 24 months are distributed is no question.
         for m in measures[1:3] if date else []:
-            tiles.append({"title": "{} {} over time".format(word(m), _label(m).lower()),
+            tiles.append({"title": "{} {} over time".format(word(m), name(m)),
                           "type": "line", "x": date, "y": m, "agg": agg(m)})
     elif measures:
-        tiles.append({"title": "Distribution of {}".format(_label(measures[0]).lower()),
+        tiles.append({"title": "Distribution of {}".format(name(measures[0])),
                       "type": "histogram", "x": measures[0]})
     if len(measures) > 1 and (second or group):
         m, g = measures[1], second or group
-        tiles.append({"title": "{} {} by {}".format(word(m), _label(m).lower(), _label(g).lower()),
+        tiles.append({"title": "{} {} by {}".format(word(m), name(m), name(g)),
                       "type": "bar", "x": g, "y": m, "agg": agg(m)})
     if len(measures) >= 3:
         from app.engines.domains.base import correlations

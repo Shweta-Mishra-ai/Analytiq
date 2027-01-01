@@ -206,7 +206,9 @@ def test_a_two_year_trend_is_drawn_by_month(client):
                       json={"type": "line", "x": "order_date", "y": "sales", "agg": "sum"}).json()
     xs = pd.to_datetime(pd.Series(fig["figure"]["data"][0]["x"]))
     assert len(xs) == 24                              # Jan 2023 – Dec 2024, by month
-    assert (xs.dt.is_month_end).all()
+    # Each stands at its own month on the axis: January's figure stood at the
+    # 31st, under the axis's "Feb".
+    assert xs.dt.is_month_start.all() and xs.iloc[0] == pd.Timestamp("2023-01-01")
 
 
 def test_the_trend_and_the_cards_agree_on_whether_the_last_month_is_complete(client):

@@ -283,6 +283,7 @@ def _check_duplicates(df: pd.DataFrame, issues: List[ReadinessIssue]) -> None:
 
 
 def _check_shape(df: pd.DataFrame, issues: List[ReadinessIssue]) -> None:
+    from app.engines.domains.totals import held_totals
     from app.services.columns import summary_of
     totals = summary_of(df)
     if totals is not None:
@@ -297,7 +298,7 @@ def _check_shape(df: pd.DataFrame, issues: List[ReadinessIssue]) -> None:
                     "chance. Each figure is still a full total."),
                 fix="Add earlier ones, or read the figures as indicative.",
                 blocking=False))
-    elif len(df) < MIN_ROWS_FOR_ANALYSIS:
+    elif len(df) < MIN_ROWS_FOR_ANALYSIS and not held_totals(df):
         issues.append(ReadinessIssue(
             column="(dataset)",
             issue=f"only {len(df)} rows",

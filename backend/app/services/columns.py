@@ -223,7 +223,7 @@ def money_column(df: pd.DataFrame) -> Tuple[Optional[str], str]:
                       and not named(c, *_NOT_ALL, "cost", "profit", "price", "rep", "person",
                                     "team")))
     if found:
-        return found, "Revenue"
+        return _latest(df, found), "Revenue"
     others = [c for c in df.columns if not _what_a_sale_comes_to(c)]
     # Customers who come back make a list of sales; one row for each makes
     # a list of customers, whose card spending is not our revenue.
@@ -271,21 +271,34 @@ _WHOLE_COST = {"cost", "costs", "total", "of", "goods", "sold", "sales", "produc
 def cost_column(df: pd.DataFrame) -> Optional[str]:
     """What the revenue costs, all of it: "cogs", "cost", "total expense".
     Not a shipping or a unit cost: a margin worked out on a part is wrong."""
-    return (_best(df, lambda c: named(c, "cogs", "cost of goods", "cost of sales")
-                  and set(words(c)) <= _WHOLE_COST)
-            or _best(df, lambda c: named(c, "cost", "expense", "expenditure")
-                     and set(words(c)) <= _WHOLE_COST))
+    return _latest(df, _best(df, lambda c: named(c, "cogs", "cost of goods", "cost of sales")
+                             and set(_undated(c)) <= _WHOLE_COST)
+                   or _best(df, lambda c: named(c, "cost", "expense", "expenditure")
+                            and set(_undated(c)) <= _WHOLE_COST))
+
+
+def _undated(c) -> tuple:
+    """The words of a name without its period: "cost" of "Cost 2024"."""
+    from app.engines.sheet_layout import period_in
+    period = period_in(c)
+    return words(period[2]) if period else words(c)
+
+
+def _latest(df: pd.DataFrame, col: Optional[str]) -> Optional[str]:
+    """Of "Sales 2023" and "Sales 2024" the later one."""
+    from app.engines.domains.totals import latest
+    return latest(df, col)
 
 
 def profit_column(df: pd.DataFrame) -> Optional[str]:
     """The profit in money, not a margin: net before gross before plain;
     "gross income" and "net income" are profits too."""
     but = RATES + _NO_RESULT + ("tax", "loss")
-    return (pick(df, "net profit", "gross profit", "operating profit", "profit",
-                 kind="number", but=but)
-            or pick(df, "net income", "gross income", "operating income", "ebitda", "ebit",
-                    "earnings", "contribution", kind="number",
-                    but=but + PERSONAL + ("weekly", "hourly")))
+    return _latest(df, pick(df, "net profit", "gross profit", "operating profit", "profit",
+                            kind="number", but=but)
+                   or pick(df, "net income", "gross income", "operating income", "ebitda", "ebit",
+                           "earnings", "contribution", kind="number",
+                           but=but + PERSONAL + ("weekly", "hourly")))
 
 
 def as_rate(s: pd.Series) -> Optional[pd.Series]:
@@ -517,6 +530,45 @@ def _periods_from(df: pd.DataFrame, most: int = 60) -> Tuple[Optional[pd.Series]
                              pd.Period(year=int(a), **{word: int(b)}, freq=word[0].upper()))
         return out, [year, part]
     return y, [year] if year is not None else []
+
+
+_WEEKDAYS = {w[:k]: n for n, w in enumerate(("monday", "tuesday", "wednesday", "thursday", "friday",
+                                             "saturday", "sunday")) for k in (3, len(w))}
+_WEEKDAYS.update({"tues": 1, "weds": 2, "thur": 3, "thurs": 3})
+
+
+def time_order(s: pd.Series) -> Optional[Dict]:
+    """{value: its place in time} for a column of months, quarters, years or
+    weekdays, in words or as numbers; None for any other. In the order of the
+    alphabet a line of months ran from April to August to December."""
+    from app.engines.domains.base import is_calendar_number
+    if pd.api.types.is_datetime64_any_dtype(s):
+        return None
+    if pd.api.types.is_numeric_dtype(s):
+        return {v: float(v) for v in s.dropna().unique()} if is_calendar_number(s.name, s) else None
+    found = pd.Series(s.dropna().unique(), dtype="object")
+    if not 2 <= len(found) <= 400:
+        return None
+    text = found.astype(str).str.strip().str.lower().str.rstrip(".")
+    for names in (_MONTHS, _WEEKDAYS):
+        if text.isin(names).all():
+            return dict(zip(found, text.map(names).astype(float)))
+    if text.str.fullmatch(r"(?:q|qtr|quarter)[\s\-]*[1-4]").all():
+        return dict(zip(found, text.str[-1].astype(float)))
+    if not named(s.name, "period", "quarter", "year", "fy", "month", "week"):
+        return None                                   # "1001" is a shop, no year
+    p = _written_periods(found)
+    if p is None or p.isna().any():
+        return None
+    return dict(zip(found, p.cat.codes if isinstance(p.dtype, pd.CategoricalDtype) else
+                    (getattr(v, "ordinal", v) for v in p)))
+
+
+def period_column(df: pd.DataFrame) -> Optional[str]:
+    """The one column that says which month, quarter or year a row belongs
+    to; None without one, or where a year and a month stand apart."""
+    source = _periods_from(df)[1]
+    return source[0] if len(source) == 1 else None
 
 
 def period_word(p: pd.Series) -> str:

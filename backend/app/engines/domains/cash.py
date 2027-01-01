@@ -147,11 +147,12 @@ def _a_card(df, amount) -> bool:
     if story is None or not (amount < 0).any() or (amount > 0).mean() < 0.6:
         return False
     return df.loc[amount < 0, story].astype(str).str.contains(
-        r"payment|thank you|refund|cashback|reversal", case=False).mean() >= 0.5
+        r"payment|thank you|refund|cashback|reversal|sales? return|credit note|cancel", case=False).mean() >= 0.5
 
 
 def _by_sign(df, balance) -> Optional[Tuple[Read, List[str], str]]:
     """One column of plus and minus amounts."""
+    from app.engines.domains.kinds import _BACK, _SOLD, _labels, _plain
     found = _numbers(df, {tuple(w for w in ws if w not in _BESIDE) for ws in _SIGNED}) or []
     found = [c for c in found if words(c) in _SIGNED or set(words(c)) <= _BESIDE | {"transaction", "net"}]
     if len(found) != 1 or _a_card(df, df[found[0]]):
@@ -161,7 +162,9 @@ def _by_sign(df, balance) -> Optional[Tuple[Read, List[str], str]]:
     if not 0.1 <= minus <= 0.97 or (amount > 0).sum() < 2:
         return None
     if (balance is None or _follows(df[balance], amount) != 1) and (
-            pick(df, *_STORY, kind="text") is None or pick(df, "product", "item", "sku", "store", "order")):
+            _told(df) is None or pick(df, "product", "item", "sku", "store", "order")
+            # A shop's sales less what came back.
+            or any({_plain(v) for v in df[c].dropna().unique()} <= _SOLD | _BACK for c in _labels(df, 6))):
         return None
 
     def read(d, a=found[0]):
@@ -213,11 +216,12 @@ def _who(text) -> str:
     return ""
 
 
-def _story_of(df: pd.DataFrame, st: Statement) -> Optional[str]:
-    """The column that tells what a line was for."""
+def _told(df: pd.DataFrame, but=()) -> Optional[str]:
+    """The column that tells what a line was for. "Transaction type: Sale or
+    Return" does not."""
     for phrase in _STORY:
         c = pick(df, phrase, kind="text", but=("type", "mode", "id", "code"))
-        if c is not None and c not in st.columns and df[c].nunique() > 2:
+        if c is not None and c not in but and df[c].nunique() > 2:
             return c
     return None
 
@@ -225,7 +229,7 @@ def _story_of(df: pd.DataFrame, st: Statement) -> Optional[str]:
 def payees(df: pd.DataFrame, st: Statement) -> Optional[pd.DataFrame]:
     """What went to whom ("paid", "times"), the most first, or None when the
     statement has no names that come back."""
-    story = _story_of(df, st)
+    story = _told(df, st.columns)
     if story is None:
         return None
     spent = st.went.dropna()
@@ -367,7 +371,7 @@ def _where_it_went(df, st: Statement, out: Dict) -> None:
         title="'{}' took {:.0f}% of what went out".format(top, share.iloc[0]),
         problem="Most went to {}.".format(listed),
         cause="Names are taken from '{}'; payments written in different words are counted "
-              "apart.".format(_story_of(df, st)),
+              "apart.".format(_told(df, st.columns)),
         evidence="{} to {} in all.".format(count(int(table["times"].sum()), "payment"),
                                            count(len(table), "name")),
         action="1. Check that each of the largest is still needed  2. Ask for a better price where the "
