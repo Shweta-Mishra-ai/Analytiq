@@ -119,14 +119,15 @@ class Apart:
     rose: Optional[Went]
     lines: List[Went]
     better: int                  # +1 when more of the measure is good, -1 when less is
+    adds: bool                   # whether its lines are totals
 
 
 def lines_apart(df: pd.DataFrame, summary: Summary, measures: List[Went]) -> Optional[Apart]:
     """The grouping whose lines pull apart the most, or None: when they all
     go one way, that is what the total says."""
-    from app.engines.chart_exporter import is_additive
+    from app.engines.chart_exporter import adds_up
     best, most = None, 0.0
-    for whole in [w for w in measures if is_additive(w.name)][:2] or measures[:1]:
+    for whole in [w for w in measures if adds_up(df, w.name)][:2] or measures[:1]:
         size = float(np.abs(whole.values).mean()) or 1.0
         for g in group_columns(df)[:MOST_GROUPINGS]:
             if not 2 <= df[g].nunique() <= MOST_LINES:
@@ -149,7 +150,7 @@ def lines_apart(df: pd.DataFrame, summary: Summary, measures: List[Went]) -> Opt
             pull = min(abs(w.move.last - w.move.first) for w in (fell, rose) if w) / size
             if pull * (2 if fell and rose else 1) > most:
                 best = Apart(whole.name, g, whole, fell, rose, lines,
-                             _better(whole.name, df[whole.name]))
+                             _better(whole.name, df[whole.name]), adds_up(df, whole.name))
                 most = pull * (2 if fell and rose else 1)
     return best
 
@@ -182,9 +183,28 @@ def _evidence(w: Went) -> str:
                                        p_eq(w.move.p)))
 
 
-def over_time_insights(df: pd.DataFrame, told=()) -> Dict:
+def _parts(df: pd.DataFrame, measures: List[Went], said, out: Dict) -> None:
+    """Who holds how much of the main measure. Of a sheet "Branch wise sales"
+    the report only told that the total did not move. `said`: findings that
+    may tell it already."""
+    from app.engines.chart_exporter import _groupings, _label, adds_up
+    from app.engines.domains.cash import CAME, WENT
+    from app.engines.domains.sales import _shares
+    if {CAME, WENT} <= set(df.columns):
+        return                               # a statement tells who was paid
+    main = next((w.name for w in measures if adds_up(df, w.name)), None)
+    by = next((g for g in _groupings(df) if 2 <= df[g].nunique() <= MOST_LINES), None)
+    if main is None or by is None or any("by '{}'".format(by) in str(f) for f in said):
+        return
+    held = df.groupby(by, observed=True)[main].sum()
+    if len(held) > 1 and (held >= 0).all() and held.sum():
+        out["findings"].append("{} by '{}': {}.".format(_label(main), by, _shares(held)))
+
+
+def over_time_insights(df: pd.DataFrame, told=(), said=()) -> Dict:
     """Insights, findings, risks and what they compared, of a sheet of totals;
-    empty for any other file. `told`: ("", measure) where a card says it."""
+    empty for any other file. `told`: ("", measure) where a card says it;
+    `said`: the findings so far."""
     out: Dict = {"insights": [], "findings": [], "risks": [], "opportunities": [], "actions": [],
                  "compared": set()}
     try:
@@ -197,6 +217,7 @@ def over_time_insights(df: pd.DataFrame, told=()) -> Dict:
         apart = lines_apart(df, summary, measures)
         if apart is not None:
             _apart_card(df, apart, out)
+        _parts(df, measures, said, out)
         moved = [w for w in measures if w.move and ("", w.name) not in told]
         moved.sort(key=lambda w: (w is not measures[0], -(w.move.pct or 100)))
         for w in moved[:MOST_CARDS]:
@@ -273,11 +294,11 @@ def apart_title(a: Apart) -> str:
 
 def apart_said(a: Apart) -> List[str]:
     """The amounts, and what the lines come to together."""
-    from app.engines.chart_exporter import _label, fmt_pair, is_additive
+    from app.engines.chart_exporter import _label, fmt_pair
     lead, _ = _lead(a)
     begin, end = lead.ends
     return ["{}{}, {} against {}: {}.".format(
-        _label(a.measure), " a " + lead.unit if is_additive(a.measure) else "", end, begin,
+        _label(a.measure), " a " + lead.unit if a.adds else "", end, begin,
         "; ".join("'{}' from {} to {}".format(w.name, *fmt_pair(w.move.first, w.move.last))
                   for w in _lead(a) if w)),
         "All {} lines together {}.".format(
@@ -286,8 +307,8 @@ def apart_said(a: Apart) -> List[str]:
 
 def _shares(a: Apart) -> str:
     """How the make-up of the whole changed, or ""."""
-    from app.engines.chart_exporter import _label, _mid, is_additive
-    if not is_additive(a.measure) or any((w.values < 0).any() for w in a.lines):
+    from app.engines.chart_exporter import _label, _mid
+    if not a.adds or any((w.values < 0).any() for w in a.lines):
         return ""
     k = max(1, len(a.whole.values) // 4)
     first, last = (pd.Series([float(w.values.reindex(at).sum()) for w in a.lines])

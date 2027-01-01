@@ -26,7 +26,7 @@ reported, on the same basis as the domain engines.
 from __future__ import annotations
 
 import logging
-from typing import List
+from typing import List, Optional
 
 import numpy as np
 import pandas as pd
@@ -83,7 +83,10 @@ def _time_column(df: pd.DataFrame):
 def trend_over_time(df: pd.DataFrame, insights: List, findings: List,
                     risks: List, opps: List, told=()) -> None:
     """Is the average of the main measure moving, and is the movement real?
-    See `stat_guards.fit_trend`. `told`: ("", measure) where a card says it."""
+    See `stat_guards.fit_trend`. `told`: ("", measure) where a card says it.
+
+    Every sentence says that it is about the average: "'Sales' shows no trend"
+    stood below "Revenue rose 20%", which is about their total."""
     from app.engines.chart_exporter import _measures as _ranked_measures
     time_col = _time_column(df)
     measures = _ranked_measures(df)
@@ -101,17 +104,17 @@ def trend_over_time(df: pd.DataFrame, insights: List, findings: List,
         if not t.moved:
             if t.p < TREND_P and t.pct is not None:
                 findings.append(
-                    "'{}' is steady over the period: its average changed by {:+.1f}% between "
+                    "Average '{}' is steady over the period: it changed by {:+.1f}% between "
                     "the first and the last {} {}s.".format(target, t.pct, t.ends, t.unit))
             elif t.p < 0.05:
                 findings.append(
-                    "'{}' leans {} over the period, but not clearly enough to call it a trend "
+                    "Average '{}' leans {} over the period, but not clearly enough to call it a trend "
                     "(R²={:.2f}, p{}, n={} {}s).".format(
                         target, "up" if t.last > t.first else "down", t.r2, p_eq(t.p),
                         t.periods, t.unit))
             else:
                 findings.append(
-                    "'{}' shows no trend over the period beyond ordinary variation "
+                    "Average '{}' shows no trend over the period beyond ordinary variation "
                     "(R²={:.2f}, p{}, n={} {}s).".format(
                         target, t.r2, p_eq(t.p), t.periods, t.unit))
             return
@@ -120,7 +123,7 @@ def trend_over_time(df: pd.DataFrame, insights: List, findings: List,
         direction = "rising" if up else "falling"
         lo, hi = fmt_pair(t.first, t.last)
         findings.append(
-            "'{}' is {}: it averaged {} in the first {} {u}s and {} in the last {} {u}s "
+            "Average '{}' is {}: {} in the first {} {u}s and {} in the last {} {u}s "
             "(R²={:.2f}, p{}, n={} {u}s).".format(target, direction, lo, t.ends, hi, t.ends,
                                                   t.r2, p_eq(t.p), t.periods, u=t.unit))
         # Whether more of it is good news depends on what it is: costs and
@@ -132,7 +135,7 @@ def trend_over_time(df: pd.DataFrame, insights: List, findings: List,
         change = "{:.0f}% across the period".format(abs(t.pct)) if t.pct is not None \
             else "from {} to {} across the period".format(lo, hi)
         insights.append(build_insight(
-            title="'{}' {} {}".format(target, direction, change),
+            title="Average '{}' {} {}".format(target, direction, change),
             problem="'{}' averaged {} in the first {} {u}s and {} in the last {} {u}s.".format(
                 target, lo, t.ends, hi, t.ends, u=t.unit),
             cause="What is driving the movement is not identifiable from "
@@ -149,7 +152,7 @@ def trend_over_time(df: pd.DataFrame, insights: List, findings: List,
                    "2. Check whether the change is a step or a drift  "
                    "3. Compare against the same period last year if you "
                    "have it".format(target),
-            impact="The same change once more would move '{}' by about {} — a straight-line "
+            impact="The same change once more would move average '{}' by about {} — a straight-line "
                    "projection, not a forecast.".format(target, _signed(t.last - t.first)),
             severity=("high" if far and better else "warning") if bad
                      else "positive" if better else "info",
@@ -157,10 +160,10 @@ def trend_over_time(df: pd.DataFrame, insights: List, findings: List,
         ))
         if better > 0 and up and t.pct is not None:
             opps.append(
-                "'{}' has risen {:.0f}% over the period; identifying what "
+                "Average '{}' has risen {:.0f}% over the period; identifying what "
                 "changed is worth more than the figure itself.".format(target, t.pct))
         elif bad:
-            risks.append("'{}' is {} {}.".format(target, direction, change))
+            risks.append("Average '{}' is {} {}.".format(target, direction, change))
     except Exception:
         logger.warning("trend analysis failed", exc_info=True)
 
@@ -306,15 +309,16 @@ def thin_segments(df: pd.DataFrame, insights: List, findings: List,
         logger.warning("thin segment check failed", exc_info=True)
 
 
-def _complete_months(df: pd.DataFrame, metric: str, time_col: str):
+def _complete_months(df: pd.DataFrame, metric: str, time_col: str, adds: Optional[bool] = None):
     """Monthly totals (or averages, for a measure that does not add up)
     and record counts over the months the data fully covers, as the trend
     chart draws them."""
-    from app.engines.chart_exporter import MONTH_END, is_additive
+    from app.engines.chart_exporter import MONTH_END, adds_up
+    adds = adds_up(df, metric) if adds is None else adds
     data = df[[time_col, metric]].dropna().set_index(time_col).sort_index()
     if data.empty:
         return pd.Series(dtype=float), pd.Series(dtype=int)
-    monthly = data[metric].resample(MONTH_END).agg("sum" if is_additive(metric) else "mean")
+    monthly = data[metric].resample(MONTH_END).agg("sum" if adds else "mean")
     rows = data[metric].resample(MONTH_END).count()
     first, last = covered(data.index)
     month = monthly.index.to_period("M")

@@ -158,7 +158,7 @@ def test_quick_insights_measure_trend_along_the_date_not_the_row_order():
     df = pd.DataFrame({"when": dates, "sales": np.r_[np.full(50, 100.0), np.full(50, 200.0)]})
     shuffled = df.sample(frac=1, random_state=1)
     titles = [i["title"] for i in generate_insights(shuffled)]
-    assert "'sales' is higher in the later half of the period" in titles
+    assert "Average 'sales' is higher in the later half of the period" in titles
 
 
 def test_quick_insights_do_not_name_a_leader_on_a_tie():

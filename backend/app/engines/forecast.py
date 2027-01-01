@@ -215,7 +215,7 @@ def _monthly_source(df: pd.DataFrame):
     """(measure, aggregation, monthly series, rows a month, data, date
     column, the scorecard's label for the measure or None) over complete
     months, or None."""
-    from app.engines.chart_exporter import is_additive
+    from app.engines.chart_exporter import adds_up
     from app.engines.domains.general_depth import _complete_months
     from app.engines.domains.plans import readable
     from app.engines.scorecard import build_scorecard
@@ -232,7 +232,8 @@ def _monthly_source(df: pd.DataFrame):
         return None
     data = df[[date_col, measure]].copy()
     data[measure] = pd.to_numeric(data[measure], errors="coerce")
-    monthly, rows = _complete_months(data, measure, date_col)
+    adds = adds_up(df, measure)
+    monthly, rows = _complete_months(data, measure, date_col, adds)
     # A gap month (no rows) would read as a zero sale; the series must be
     # unbroken to be forecast.
     if len(monthly) < MIN_MONTHS or (rows <= 0).any():
@@ -240,7 +241,7 @@ def _monthly_source(df: pd.DataFrame):
     idx = pd.date_range(monthly.index[0], monthly.index[-1], freq=monthly.index.freq or "ME")
     if len(idx) != len(monthly):
         return None
-    return (measure, ("total" if is_additive(measure) else "average"), monthly, rows,
+    return (measure, ("total" if adds else "average"), monthly, rows,
             data, date_col, label)
 
 

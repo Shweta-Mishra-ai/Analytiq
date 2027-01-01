@@ -37,7 +37,7 @@ import pandas as pd  # noqa: E402
 
 from app.engines.domains.base import (  # noqa: E402
     group_columns, is_calendar_number, is_id_column, labels_as_text)
-from app.i18n import column_name, month_year, tr  # noqa: E402
+from app.i18n import column_name, full_stop, month_year, tr  # noqa: E402
 from app.services.columns import (  # noqa: E402
     PERSONAL, PLANS, RUNNING, _periods_from, cost_column, covered, event_date, is_rate, money_column, named,
     profit_column, summary_of, words)
@@ -47,6 +47,7 @@ logger = logging.getLogger(__name__)
 
 
 from app.services.stat_guards import HEADLINE_P, p_eq  # noqa: E402
+from app.services.wording import once  # noqa: E402
 
 @dataclass
 class ReportChart:
@@ -134,6 +135,14 @@ def is_additive(col) -> bool:
     return bool(_words(col) & _ADDITIVE) and not is_rate(col)
 
 
+def adds_up(df: pd.DataFrame, col) -> bool:
+    """Whether a total of this column of `df` means something: by its name, or
+    because it is the money the file is about. The scorecard added up a shop's
+    'Total' as its revenue, and every exhibit, tile and forecast averaged it.
+    In a table of marks the same name is not money."""
+    return is_additive(col) or col == money_column(df)[0]
+
+
 def fmt(x: float, money: bool = False) -> str:
     """A figure as a reader writes it: 1,250 · 3.4M · 0.42."""
     if x is None or not np.isfinite(x):
@@ -177,10 +186,26 @@ def fmt_pair(a: float, b: float) -> tuple:
         small = min((abs(x) for x in (a, b) if x), default=0.0)
         dec = max(2, 1 - int(np.floor(np.log10(small)))) if small else 2
         return "{:.{d}f}".format(a, d=dec), "{:.{d}f}".format(b, d=dec)
+    if a is not None and b is not None and np.isfinite(a) and np.isfinite(b):
+        top, less = max(abs(a), abs(b)), min(abs(a), abs(b))
+        if less < (1e9 if top >= 1e9 else 1e6) <= top:       # "1.1M" beside "985,370"
+            return _alike(a, top), _alike(b, top)
     one, other = fmt(a), fmt(b)
     if "." in one + other and all(x is not None and .1 <= abs(x) < 100 or not x for x in (a, b)):
         return "{:.2f}".format(a), "{:.2f}".format(b)
     return one, other
+
+
+def _alike(x: float, top: float) -> str:
+    """`x` in the unit of `top`, the largest figure beside it, unless less than
+    two digits would be left of it: 2.0M · 0.71M, but 2.0M · 9,300."""
+    unit = 1e9 if abs(top) >= 1e9 else 1e6 if abs(top) >= 1e6 else np.inf
+    return fmt_scaled(x, top) if x is not None and abs(x) >= 0.1 * unit else fmt(x)
+
+
+def _off(x: float) -> str:
+    """How far from a plan or an earlier figure: "+6.3%", "-2.4%", "0.0%"."""
+    return "0.0%" if abs(x) < 0.05 else "{:+.1f}%".format(x)
 
 
 def _millions(x: float, div: float, places: int) -> str:
@@ -328,7 +353,7 @@ def _bars(T, labels, values, value_label, ref=None, ref_label="",
     """Horizontal bars, largest at the top: readable for any label length."""
     n = len(values)
     with _drawing(T):
-        fig, ax = plt.subplots(figsize=(7.6, max(1.6, 0.36 * n + 0.7)))
+        fig, ax = plt.subplots(figsize=(7.6, max(1.6, 0.31 * n + 0.7)))
         y = np.arange(n)[::-1]
         ax.barh(y, values, color=T["accent"], height=0.62)
         ax.set_yticks(y)
@@ -336,7 +361,8 @@ def _bars(T, labels, values, value_label, ref=None, ref_label="",
         low, top = min([0, *values]), max([0, *values])
         span = (top - low) or 1
         for yi, v in zip(y, values):
-            ax.text(v + (0.01 if v >= 0 else -0.01) * span, yi, (_pct(v) if percent else fmt(v)),
+            ax.text(v + (0.01 if v >= 0 else -0.01) * span, yi,
+                    _pct(v) if percent else _alike(v, max(top, -low)),
                     va="center", ha="left" if v >= 0 else "right", fontsize=8.5, color=T["text"])
         if ref is not None:
             ax.axvline(ref, color=T["text_muted"], linestyle="--", linewidth=0.9)
@@ -358,7 +384,7 @@ def _measures(df: pd.DataFrame) -> List[str]:
     """Measure columns, most useful first: money and recognised business
     measures, then anything with a known good direction, then the rest."""
     from app.engines.benchmarking import metric_direction
-    scored = []
+    scored, money = [], money_column(df)[0]
     for c in df.select_dtypes(include="number").columns:
         s = df[c]
         if pd.api.types.is_bool_dtype(s) or is_id_column(c, s) or is_calendar_number(c, s):
@@ -369,7 +395,7 @@ def _measures(df: pd.DataFrame) -> List[str]:
         if len(s) < 5 or s.nunique() <= 2:
             continue      # constant, or a 0/1 flag — a rate, not a measure
         w = _words(c)
-        score = 0.0
+        score = 50.0 if c == money else 0.0      # what the scorecard leads with
         if w & _MONEY:
             score += 20
         if w & _ADDITIVE:
@@ -481,7 +507,7 @@ def _bands(s: pd.Series) -> Optional[Tuple[pd.Series, list]]:
 
 def _by_group(df, T, metric, group, summary=None) -> Optional[ReportChart]:
     from scipy import stats as st
-    additive = is_additive(metric)
+    additive = adds_up(df, metric)
     data = df[[group, metric]].dropna()
     counts = data[group].value_counts()
     # An average of two or three records is not the group's.
@@ -496,8 +522,8 @@ def _by_group(df, T, metric, group, summary=None) -> Optional[ReportChart]:
     if len(agg) < 2:
         return None
     m_lbl = _mid(_label(metric))
-    what = tr("Total {measure}", measure=m_lbl) if additive \
-        else tr("Average {measure}", measure=m_lbl)
+    what = once(tr("Total {measure}", measure=m_lbl) if additive
+                else tr("Average {measure}", measure=m_lbl))
     png = _bars(T, list(agg.index), agg.values, what)
 
     hi, lo = agg.index[0], agg.index[-1]
@@ -680,7 +706,7 @@ _ABOVE = ("It was above {{budget}} in all {{n}} {unit}s.",
 def _by_period(df, metric, date_col, summary):
     """(the totals or averages by period, each period's name, "month",
     "quarter" or "year", whether periods were left out as unfinished)."""
-    how = "sum" if is_additive(metric) else "mean"
+    how = "sum" if adds_up(df, metric) else "mean"
     if summary is not None and (summary.unit != "month" or not date_col):
         values = df[metric].groupby(summary.at).agg(how).dropna().sort_index()
         return values, [summary.names[int(k)] for k in values.index], summary.unit, False
@@ -700,7 +726,7 @@ def _by_period(df, metric, date_col, summary):
 def _plan_by_period(plan, values, date_col, summary):
     """What was planned for each of these periods, or None: a quota for the
     quarter or the year has no month of its own."""
-    if plan is None or plan.lines or not is_additive(plan.result):
+    if plan is None or plan.lines or not adds_up(plan.rows, plan.result):
         return None
     if summary is not None and (summary.unit != "month" or not date_col):
         if plan.once is not None:
@@ -721,11 +747,11 @@ def _trend(df, T, metric, date_col, plan=None, summary=None, beside=()) -> Optio
     values, names, unit, cut = _by_period(df, metric, date_col, summary)
     if len(values) < 4:
         return None
-    additive = is_additive(metric)
+    additive = adds_up(df, metric)
     # "Monthly average avg response hours" of a sheet with one row a month.
     own = summary is not None and len(summary.names) == len(df)
     what = _label(metric) if own else \
-        tr(_BY[unit][0 if additive else 1], measure=_mid(_label(metric)))
+        once(tr(_BY[unit][0 if additive else 1], measure=_mid(_label(metric))))
     planned = _plan_by_period(plan, values, date_col, summary)
     others = {} if planned is not None else {
         c: _by_period(df, c, date_col, summary)[0].reindex(values.index) for c in beside}
@@ -734,7 +760,7 @@ def _trend(df, T, metric, date_col, plan=None, summary=None, beside=()) -> Optio
     # by its last day, which put January's value beside the February tick.
     x = values.index.to_period("M").to_timestamp() if dates else values.index.to_numpy(dtype=float)
     with _drawing(T):
-        fig, ax = plt.subplots(figsize=(7.6, 3.0))
+        fig, ax = plt.subplots(figsize=(7.6, 2.7))
         dots = dict(marker="o", markersize=3.2) if len(values) <= 24 else {}
         ax.plot(x, values.values, color=T["accent"], linewidth=1.8, label=_label(metric), **dots)
         if planned is not None:
@@ -793,7 +819,7 @@ def _lines_apart(T, apart) -> ReportChart:
     rest = sorted((w for w in apart.lines if all(w is not t for t, _ in told)),
                   key=lambda w: -float(w.values.abs().mean()))[:6]
     measure, unit = _label(apart.measure), apart.whole.unit
-    what = _BY[unit][0 if is_additive(apart.measure) else 1]
+    what = _BY[unit][0 if apart.adds else 1]
     index = apart.whole.values.index
     dates = isinstance(index, pd.DatetimeIndex)
 
@@ -802,7 +828,7 @@ def _lines_apart(T, apart) -> ReportChart:
         return at.to_period("M").to_timestamp() if dates else at.to_numpy(dtype=float)
 
     with _drawing(T):
-        fig, ax = plt.subplots(figsize=(7.6, 3.2))
+        fig, ax = plt.subplots(figsize=(7.6, 2.8))
         for k, w in enumerate(rest):
             ax.plot(x(w), w.values.values, color=T["text_muted"], alpha=0.45, linewidth=1.3, zorder=1,
                     label=str(w.name) if len(rest) == 1 else tr("Others") if not k else None)
@@ -810,7 +836,7 @@ def _lines_apart(T, apart) -> ReportChart:
             ax.plot(x(w), w.values.values, color=color, linewidth=2.0, label=str(w.name), zorder=3)
         ax.legend(loc="lower left", bbox_to_anchor=(0, 1.0), frameon=False, fontsize=8.5, ncol=3,
                   borderaxespad=0.2)
-        ax.set_ylabel(tr(what, measure=_mid(measure)))
+        ax.set_ylabel(once(tr(what, measure=_mid(measure))))
         _value_axis(ax, T, horizontal=False)
         low = min(float(w.values.min()) for w in apart.lines)
         high = max(float(w.values.max()) for w in apart.lines)
@@ -829,15 +855,17 @@ def _period_axis(ax, x, names, dates: bool) -> None:
     """The periods under a line: months as dates, anything else by its name."""
     if dates:
         import matplotlib.dates as mdates
-        from matplotlib.ticker import FuncFormatter
         ax.xaxis.set_major_locator(mdates.AutoDateLocator(maxticks=8))
-        ax.xaxis.set_major_formatter(FuncFormatter(
-            lambda v, _: month_year(mdates.num2date(v)) if len(names) <= 36
-            else str(mdates.num2date(v).year)))
+        low, high = ax.get_xlim()
+        at = [t for t in ax.get_xticks() if low <= t <= high]
+        days = [mdates.num2date(t) for t in at]
+        said = [month_year(d) if len(names) <= 36 else str(d.year) for d in days]
     else:
         every = max(1, int(np.ceil(len(names) / 12)))
-        ax.set_xticks(x[::every])
-        ax.set_xticklabels([n[:10] for n in names[::every]])
+        at, said = x[::every], [n[:10] for n in names[::every]]
+    # Hung from their tops, Hindi names of months stand at different heights.
+    ax.set_xticks(at, said, va="baseline")
+    ax.tick_params(axis="x", pad=11)
 
 
 def _trend_caption(what: str, values: pd.Series, names: List[str], unit: str = "month",
@@ -920,9 +948,9 @@ def _marketing(df, T, returns: bool) -> Optional[ReportChart]:
 
 def _off_bars(T, off: pd.Series, bad: pd.Series, axis: str, percent: bool = True) -> bytes:
     """A bar for each group to the left or the right of 0."""
-    said, n = "{:+.1f}%".format if percent else lambda v: ("+" if v > 0 else "") + fmt(v), len(off)
+    said, n = _off if percent else lambda v: ("+" if v > 0 else "") + fmt(v), len(off)
     with _drawing(T):
-        fig, ax = plt.subplots(figsize=(7.6, max(1.6, 0.36 * n + 0.7)))
+        fig, ax = plt.subplots(figsize=(7.6, max(1.6, 0.31 * n + 0.7)))
         y = np.arange(n)[::-1]
         ax.barh(y, off.values, height=0.62,
                 color=[T["negative"] if b >= 10 else T["accent"] for b in bad])
@@ -960,7 +988,7 @@ def _what_changed(df, T, x) -> Optional[ReportChart]:
     bad = -off * pd.Series([(lines[1].get(k) or -named(k, *_OUTGOING)) if lines else x.good for k in off.index],
                            index=off.index)
     bad = bad if percent else bad / max(float(g["was"].abs().sum()), 1e-9) * 100
-    k, said, n = bad.idxmax() if bad.max() >= 2 else off.abs().idxmax(), "{:+.1f}%".format, len(off)
+    k, said, n = bad.idxmax() if bad.max() >= 2 else off.abs().idxmax(), _off, len(off)
     rest = off.drop(k)
     if not percent:
         k = off.abs().idxmax()
@@ -979,7 +1007,7 @@ def _what_changed(df, T, x) -> Optional[ReportChart]:
         title=tr("{actual} against {budget} by {group}", actual=_label(x.after), budget=_label(x.before),
                  group=_mid(_label(by))),
         png=_off_bars(T, off, bad, tr("% change") if percent else tr("Change"), percent),
-        caption=head + "." + whole, kind="change",
+        caption=head + full_stop() + whole, kind="change",
         columns=(x.after, x.before, by))
 
 
@@ -1001,7 +1029,7 @@ def _against_plan(found, T, first=None) -> Optional[ReportChart]:
     off = g["pct"]
     # Over budget is bad of a cost, short of the plan of an income.
     bad = (-g["good"] * off).where(g["good"] != 0, 0)
-    said = "{:+.1f}%".format
+    said = _off
     if off.abs().max() < 2:
         far = "{:.1f}".format(off.abs().max())
         head = (tr("Every group is within {far}% of its budget", far=far) if found.noun == "budget"
@@ -1021,7 +1049,7 @@ def _against_plan(found, T, first=None) -> Optional[ReportChart]:
                 else tr("the others run from {low} to {high}", low=said(rest.min()), high=said(rest.max())))
     png = _off_bars(T, off, bad, tr("% from budget") if found.noun == "budget" else tr("% from plan"))
     if found.lines:                # revenue and costs have no total
-        caption = head + "."
+        caption = head + full_stop()
     else:
         caption = tr("{said}. Overall, {actual} is {total} against {budget}.", said=head,
                      actual=_mid(_label(actual)), budget=_mid(_label(budget)),
@@ -1038,7 +1066,7 @@ def _distribution(df, T, metric) -> Optional[ReportChart]:
         return None
     q1, med, q3 = (float(v) for v in s.quantile([0.25, 0.5, 0.75]))
     with _drawing(T):
-        fig, ax = plt.subplots(figsize=(7.6, 2.9))
+        fig, ax = plt.subplots(figsize=(7.6, 2.6))
         bins = min(30, max(8, int(np.sqrt(len(s)))))
         if s.nunique() <= 25 and pd.api.types.is_integer_dtype(s):
             bins = np.arange(s.min() - 0.5, s.max() + 1.5, 1)
@@ -1178,7 +1206,7 @@ def _top_items(df, T, metric, item) -> Optional[ReportChart]:
     top = agg.sort_values(ascending=False).iloc[:10]
     labels = [str(x)[:38] for x in top.index]
     m_lbl = _mid(_label(metric))
-    png = _bars(T, labels, top.values, tr("Total {measure}", measure=m_lbl))
+    png = _bars(T, labels, top.values, once(tr("Total {measure}", measure=m_lbl)))
     share = float(top.sum()) / total * 100
     items = _plural_items(item)
     caption = tr("The ten largest of {n} {items} bring {share} of total {measure}; the "
@@ -1203,7 +1231,7 @@ def _money_by_month(T, months: pd.DataFrame) -> Optional[ReportChart]:
         return None
     names, x = [month_year(m.start_time) for m in months.index], np.arange(len(months))
     with _drawing(T):
-        fig, ax = plt.subplots(figsize=(7.6, 3.0))
+        fig, ax = plt.subplots(figsize=(7.6, 2.7))
         for name, off, color in ((CAME, -0.2, T["accent"]), (WENT, 0.2, T["text_muted"])):
             ax.bar(x + off, months[name].to_numpy(), 0.38, color=color, label=_label(name))
         ax.legend(loc="lower left", bbox_to_anchor=(0, 1.0), frameon=False, fontsize=8.5, ncol=2,
@@ -1218,7 +1246,7 @@ def _money_by_month(T, months: pd.DataFrame) -> Optional[ReportChart]:
     gap = months[WENT] - months[CAME]
     k, n = int((gap > 0).sum()), len(months)
     caption = (tr("More came in than went out in each of the {n} months.", n=n) if not k else
-               tr("More went out than came in in {k} of {n} months, most in {month} (by {gap}).", k=k, n=n,
+               tr("In {k} of {n} months more went out than came in, most in {month} (by {gap}).", k=k, n=n,
                   month=names[int(gap.to_numpy().argmax())], gap=fmt(float(gap.max()))))
     return ReportChart(title=tr("Money in and money out by month"), png=png, caption=caption, kind="cash",
                        columns=(CAME, WENT))
@@ -1254,7 +1282,7 @@ def _balance_by_day(df, st, T) -> Optional[ReportChart]:
     def on(t):
         return "{} {}".format(t.day, month_year(t))
     with _drawing(T):
-        fig, ax = plt.subplots(figsize=(7.6, 3.0))
+        fig, ax = plt.subplots(figsize=(7.6, 2.7))
         ax.step(day.index, day.to_numpy(), where="post", color=T["accent"], linewidth=1.6)
         ax.plot([low_at], [day[low_at]], marker="o", markersize=5, color=T["negative"])
         ax.axhline(0, color=T["text_muted"], linewidth=0.9)
@@ -1367,12 +1395,12 @@ def build_report_charts(df: pd.DataFrame, theme_name: str = "", domain: str = "g
         plan += across_time
     if primary and group:
         # A total is worth seeing by the main grouping whatever the gaps are.
-        across = group if is_additive(primary) else \
+        across = group if adds_up(df, primary) else \
             next((g for m, g in gaps if m == primary), group)
         plan.append(lambda: _by_group(df, T, primary, across, summary))
     for metric, g in gaps[:2]:
         plan.append(lambda metric=metric, g=g: _by_group(df, T, metric, g, summary))
-    if primary and item and is_additive(primary):
+    if primary and item and adds_up(df, primary):
         plan.append(lambda: _top_items(df, T, primary, item))
     if primary and summary is None:
         plan.append(lambda: _distribution(df, T, primary))
@@ -1393,6 +1421,7 @@ def build_report_charts(df: pd.DataFrame, theme_name: str = "", domain: str = "g
         if c is None or (c.kind, c.columns) in drawn:
             continue
         drawn.add((c.kind, c.columns))
+        c.title, c.caption = once(c.title), once(c.caption)
         (charts if c.shows else spare).append(c)
     return (charts + spare[:max(3 - len(charts), 0)])[:max_charts]
 

@@ -182,6 +182,10 @@ _SOLD = ("order", "product", "item", "sku", "quantity", "price", "discount", "ca
 _PROSPECTS = {"lead", "leads", "company", "industry", "employees", "prospect"}
 _SPENT = ("vendor", "supplier", "payee", "expense", "expenditure", "budget", "reimbursement",
           "procurement", "ledger", "gl", "cost center", "cost centre")
+# Who and where sells. Nobody lists what they bought by salesperson or city
+# and leaves out whom they bought it from.
+_SELLS = ("salesperson", "salesman", "cashier", "buyer", "branch", "store", "outlet", "counter",
+          "territory", "region", "city", "state", "zone", "district")
 
 
 def is_rate(name) -> bool:
@@ -190,7 +194,8 @@ def is_rate(name) -> bool:
     return named(name, *RATES, "price") or named(name, "unit cost")
 
 
-def _what_a_sale_comes_to(name) -> bool:
+def what_a_sale_comes_to(name) -> bool:
+    """"Total", "Grand Total", "Invoice Value", "Total bill (incl. GST)"."""
     ws = set(words(name))
     if ws & _TAXES and ws & _WITH_TAX:
         ws -= _WITH_TAX | _TAXES                       # "Total (incl. GST)"
@@ -224,24 +229,36 @@ def money_column(df: pd.DataFrame) -> Tuple[Optional[str], str]:
                                     "team")))
     if found:
         return _latest(df, found), "Revenue"
-    others = [c for c in df.columns if not _what_a_sale_comes_to(c)]
+    others = [c for c in df.columns if not what_a_sale_comes_to(c)]
     # Customers who come back make a list of sales; one row for each makes
     # a list of customers, whose card spending is not our revenue.
     who = customer_column(df)
     sold = (any(named(c, *_SOLD) for c in others)
             or who is not None and df[who].nunique() < 0.9 * df[who].notna().sum())
     out = any(named(c, *_SPENT) for c in others)
-    amount = _best(df, _what_a_sale_comes_to)
+    amount = _best(df, what_a_sale_comes_to)
     if amount:
         whose = any(named(c, "customer", "client", "shopper", "sale") for c in others)
         if out and not whose:
             return amount, "Spend"
-        if sold or named(amount, "sale", "order", "invoice", "bill", "charge", "purchase"):
+        # An invoice of a department may be one it got.
+        ours = not any(named(c, "department", "dept") for c in others)
+        if sold or named(amount, "sale", "order", "bill", "charge", "purchase") or (
+                ours and named(amount, "invoice")):
             return amount, "Revenue"
-        if named(amount, "spend", "spent") or any(named(c, "cost", "invoice") for c in others):
+        sells = any(named(c, *_SELLS) for c in others)
+        if named(amount, "spend", "spent"):
             return amount, "Spend"
-        if named(amount, "amount"):
-            return amount, "Amount"
+        costs = [c for c in others if named(c, "cost")]
+        if costs:
+            # "Branch, Total, Total Cost" is what was sold beside what it
+            # cost; "Branch, Cost Type, Amount" is a list of costs.
+            return amount, "Revenue" if sells and any(_is(df, c, "number") for c in costs) else "Spend"
+        if named(amount, "amount", "invoice") or any(named(c, "invoice", "bill") for c in others):
+            # Invoices sent or received? A shop's "Invoice No, Branch,
+            # Salesperson, Total" was spending, and its growth bad news.
+            bills = named(amount, "invoice") or any(named(c, "invoice", "bill") for c in others)
+            return amount, "Revenue" if bills and ours and sells else "Amount"
     if pick(df, "cost", "expense", "expenditure", "cogs", kind="number", but=PERSONAL):
         income = _best(df, lambda c: named(c, "income") and not named(
             c, *_NOT_ALL, *PERSONAL, "net", "gross", "operating"))

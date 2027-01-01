@@ -23,7 +23,7 @@ from typing import List, Optional
 import numpy as np
 import pandas as pd
 
-from app.engines.domains.cash import CAME, LEFT, WENT
+from app.engines.domains.cash import CAME, LEFT, WENT, as_printed
 from app.services.columns import (
     cost_column, covered, customer_column, discount_rate, event_date, money_column, named,
     order_column, pick, profit_column, summary_of)
@@ -420,15 +420,17 @@ def _money_in_and_out(df: pd.DataFrame, sc: Scorecard, bounds, filtered: bool) -
     left, for the latest months against the ones before."""
     sc.date_col, summary = event_date(df), summary_of(df)
     data = df[[CAME, WENT]].astype(float).fillna(0.0)
-    data[LEFT] = data[CAME] - data[WENT]
+
+    def of(rows) -> dict:
+        return dict(zip((CAME, WENT, LEFT), as_printed(rows[CAME].sum(), rows[WENT].sum())))
     periods = (_periods(df[sc.date_col], bounds, summary) if sc.date_col else
                _summed(summary) if summary and not filtered else None)
     if periods:
         cur, pri, sc.period, sc.prior_period = periods
-        sc.metrics = [Metric(c, "money", float(data.loc[cur, c].sum()), float(data.loc[pri, c].sum()))
-                      for c in data]
+        now, before = of(data.loc[cur]), of(data.loc[pri])
+        sc.metrics = [Metric(c, "money", now[c], before[c]) for c in now]
     else:
-        sc.metrics = [Metric(c, "money", float(data[c].sum())) for c in data]
+        sc.metrics = [Metric(c, "money", v) for c, v in of(data).items()]
     return sc
 
 

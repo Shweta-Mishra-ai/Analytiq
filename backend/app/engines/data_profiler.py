@@ -22,6 +22,7 @@ from app.engines.outliers import HEAVY_SKEW  # noqa: E402
 # ══════════════════════════════════════════════════════════
 
 from app.services.dtypes import text_columns
+from app.services.columns import PLANS, named
 from app.services.duplicates import repeated_rows
 from app.services.wording import agree, count
 
@@ -54,6 +55,7 @@ class ColumnProfile:
     has_outliers:     bool = False
     outlier_count:    int  = 0
     outlier_pct:      float = 0.0
+    far_outliers:     int  = 0       # beyond Tukey's far fences as well
 
     # Categorical stats
     top_value:        Optional[str]  = None
@@ -203,6 +205,7 @@ def _profile_column(df: pd.DataFrame, col: str) -> ColumnProfile:
     has_outliers  = False
     outlier_count = 0
     outlier_pct   = 0.0
+    far_outliers  = 0
     top_value     = None
     top_value_pct = None
     value_counts  = {}
@@ -235,6 +238,8 @@ def _profile_column(df: pd.DataFrame, col: str) -> ColumnProfile:
                     outlier_count = _outliers.count(pd.Series(arr))
                     has_outliers  = outlier_count > 0
                     outlier_pct   = round(outlier_count / max(n, 1) * 100, 1)
+                    if outlier_pct > 5:
+                        far_outliers = _outliers.count(pd.Series(arr), 3.0)
 
             # Skewness
             try:
@@ -327,6 +332,7 @@ def _profile_column(df: pd.DataFrame, col: str) -> ColumnProfile:
         has_outliers=has_outliers,
         outlier_count=outlier_count,
         outlier_pct=outlier_pct,
+        far_outliers=far_outliers,
         top_value=top_value,
         top_value_pct=top_value_pct,
         value_counts=value_counts,
@@ -391,6 +397,7 @@ def _generate_recommendations(
     n_rows:       int,
     identifiers:  set,
     totals:       bool = False,
+    balance:      Optional[str] = None,
 ) -> List[str]:
     """
     Senior analyst level recommendations.
@@ -432,7 +439,9 @@ def _generate_recommendations(
     id_gaps = []
     for p in profiles:
         if p.is_constant:
-            const_cols.append(p.name)
+            # One target for all is what the results are measured against.
+            if not named(p.name, *PLANS):
+                const_cols.append(p.name)
         elif p.name in identifiers:
             # "Customer ID" stored as a number with blanks is still an
             # identifier: "fill it with the median" would hand the blank
@@ -444,7 +453,11 @@ def _generate_recommendations(
             drop_cols.append((p.name, p.missing_pct))
         elif p.missing_pct > 5:
             impute_cols.append((p.name, p.missing_pct, p.inferred_type))
-        if p.has_outliers and p.outlier_pct > 5:
+        if p.name == balance:
+            continue        # a statement's balance goes up and down: no value of it is odd
+        # Of thirty ordinary values two or three lie outside the near fences
+        # now and then: that alone called one column of noise in twelve odd.
+        if p.outlier_pct > 5 and p.far_outliers >= 2:
             outlier_cols.append((p.name, p.outlier_count, p.outlier_pct))
         # A scale or a set of levels (discount steps, ratings) is left out:
         # its median can sit on one level and hide the rest.
@@ -479,8 +492,8 @@ def _generate_recommendations(
     # Missing — recommend imputation
     # Amounts are never filled in (the cleaner leaves them blank, and a
     # line above says so); only other numbers get the median advice.
-    from app.engines.chart_exporter import is_additive
-    numeric_impute = [(c,p) for c,p,t in impute_cols if t == "numeric" and not is_additive(c)]
+    from app.engines.data_cleaner import is_amount
+    numeric_impute = [(c,p) for c,p,t in impute_cols if t == "numeric" and not is_amount(c)]
     cat_impute     = [(c,p) for c,p,t in impute_cols if t != "numeric"]
 
     if numeric_impute:
@@ -636,12 +649,14 @@ def profile_dataset(df: pd.DataFrame) -> DatasetProfile:
 
     # ── Recommendations ───────────────────────────────────
     from app.engines.domains.base import is_id_column
+    from app.engines.domains.cash import statement_of
     from app.engines.domains.totals import held_totals
+    statement = statement_of(df)
     recs     = _generate_recommendations(
         col_profiles, dup_rows, repeats.alike, missing_cells, total_cells, len(df),
         identifiers={p.name for p in col_profiles
                      if p.is_id_like or is_id_column(p.name, df[p.name])},
-        totals=bool(held_totals(df)))
+        totals=bool(held_totals(df)), balance=statement.balance if statement else None)
     # A measure missing on many rows, said first: its totals and averages
     # cover only part of the data. "87.6% of cells are filled" hid a profit
     # column missing on 37% of rows and on 92% of one region's.

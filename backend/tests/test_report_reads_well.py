@@ -79,6 +79,13 @@ class _Report:
         self.pages = [" ".join(p.extract_text().split()) for p in PdfReader(io.BytesIO(self.pdf)).pages]
         self.text = " ".join(self.pages)
 
+    def as_read(self) -> str:
+        """The text as Chrome's reader gives it: pypdf shows Hindi by the
+        signs of the font."""
+        import pypdfium2
+        doc = pypdfium2.PdfDocument(self.pdf)
+        return " ".join(" ".join(page.get_textpage().get_text_range() for page in doc).split())
+
 
 @pytest.fixture(scope="module")
 def report():
@@ -368,3 +375,184 @@ def test_campaigns_add_up_to_the_whole():
         for field in ("spend", "impressions", "clicks", "conversions", "revenue"):
             assert sum(getattr(r, field) for r in rows) == pytest.approx(getattr(rep.total, field))
         assert [r.spend for r in rows] == sorted((r.spend for r in rows), reverse=True)
+
+
+# ── what a careful reader stumbles over ───────────────────
+
+def test_total_and_average_are_told_apart():
+    """"'Sales' shows no trend" stood below "Revenue grew 48%": the one is
+    about what an order is worth, the other about all of them."""
+    r = np.random.default_rng(8)
+    k = np.repeat(np.arange(24), np.linspace(60, 130, 24).astype(int))
+    df = pd.DataFrame({"Order Date": pd.Timestamp("2023-01-01") + pd.to_timedelta(k * 30.4 + r.uniform(0, 29, len(k)), "D"),
+                       "Region": r.choice(["North", "South"], len(k)), "Sales": r.gamma(6, 200, len(k)).round(2)})
+    story = generate_story(df)
+    assert re.match(r"Revenue grew \d+\.\d%", build_scorecard(df).messages[0].title)
+    assert any(f.startswith("Average 'Sales' shows no trend") for f in story.key_findings), story.key_findings
+
+
+def _targets():
+    r = np.random.default_rng(5)
+    rows = [(m, k, t, 500_000, round(500_000 * (.78 if k == "South" else 1) * r.normal(1, .05)))
+            for m in pd.date_range("2024-01-01", periods=12, freq="MS") for k in ("North", "South", "East") for t in "AB"]
+    return pd.DataFrame(rows, columns=["Month", "Region", "Team", "Sales Target", "Actual Sales"])
+
+
+def test_one_target_for_all_is_no_useless_column():
+    """"1 column holds a single value (Sales Target) and adds nothing to the
+    analysis", in a report whose main finding is measured against it."""
+    from app.engines.data_profiler import profile_dataset
+    from app.engines.readiness import assess_readiness
+    df = _targets()
+    assert "single value" not in " ".join(profile_dataset(df).recommendations)
+    assert not assess_readiness(df).issues
+    df["Country"] = "India"
+    assert "1 column holds a single value (Country)" in " ".join(profile_dataset(df).recommendations)
+
+
+@pytest.mark.parametrize("a,b,said", [
+    (1_131_000, 985_370, ("1.1M", "0.99M")), (863_834, 1_124_000, ("0.86M", "1.1M")),
+    (2_400_000, 9_300, ("2.4M", "9,300")), (1_200_000_000, 950_000_000, ("1.2B", "0.95B")),
+    (985_370, 811_700, ("985,370", "811,700")), (-1_300_000, 400_000, ("-1.3M", "0.40M"))])
+def test_two_figures_side_by_side_share_a_unit(a, b, said):
+    from app.engines.chart_exporter import fmt_pair
+    assert fmt_pair(a, b) == said
+
+
+def test_no_sign_before_nothing():
+    from app.engines.chart_exporter import _off
+    assert [_off(x) for x in (0, .04, -.04, .06, -2.44)] == ["0.0%", "0.0%", "0.0%", "+0.1%", "-2.4%"]
+
+
+def test_ordinary_values_are_not_called_unusual():
+    """Of files with 30 rows and ten columns of plain noise every second one
+    was told of values "far outside the rest of the column"."""
+    from app.engines.data_profiler import profile_dataset
+
+    def told(df):
+        return "unusual value" in " ".join(profile_dataset(df).recommendations)
+    noise = [pd.DataFrame(np.random.default_rng(s).normal(100, 15, (30, 10)).round(1)).add_prefix("M") for s in range(20)]
+    assert sum(map(told, noise)) <= 1
+    for df in noise[:5]:
+        df.loc[[3, 9, 17], "M4"] *= 10                # typed with a zero too many
+        assert told(df)
+
+
+def _branches():
+    r = np.random.default_rng(5)
+    rows = [(k, m, round(v * r.normal(1, .06))) for k, v in {"Mumbai": 340_000, "Delhi": 210_000, "Chennai": 160_000,
+            "Pune": 120_000}.items() for m in pd.date_range("2024-01-01", periods=6, freq="MS")]
+    return pd.DataFrame(rows, columns=["Branch", "Month", "Sales"])
+
+
+def test_a_sheet_by_branch_says_who_holds_how_much():
+    """Under "nothing here stands out by more than chance" stood, two pages
+    on, that one branch sells 2.8 times as much as another."""
+    assert any(re.match(r"Sales by 'Branch': 'Mumbai' 4\d%, 'Delhi' 2\d%, ", f) for f in
+               generate_story(_branches()).key_findings)
+    text = _Report(_branches(), "en").text
+    assert "only the differences between groups stand out by more than chance" in text
+    assert "nothing here stands out" not in text and "larger than chance" in text
+
+
+def test_a_picture_gives_way_before_the_page_does():
+    """A chart a few millimetres too tall left half a page empty."""
+    from PIL import Image as Pic
+    from reportlab.lib.styles import ParagraphStyle
+    from reportlab.platypus import Image, Paragraph, SimpleDocTemplate, Spacer
+
+    def laid(before):
+        """(pages, width of the picture) when `before` points stand above it."""
+        png = io.BytesIO()
+        Pic.new("RGB", (400, 200), "red").save(png, "PNG")
+        shown = Image(io.BytesIO(png.getvalue()), width=400, height=200)
+        out = io.BytesIO()
+        doc = SimpleDocTemplate(out, pagesize=(500, 500), leftMargin=6, rightMargin=6, topMargin=6, bottomMargin=6)
+        head = Paragraph("Exhibits", ParagraphStyle("h", fontSize=10, leading=20, keepWithNext=1))
+        doc.multiBuild(pdf_builder._bind_headings(
+            [Spacer(1, before), head, pdf_builder._Exhibit([shown, Spacer(1, 14)])]))
+        return doc.page, round(shown.drawWidth), round(shown.drawHeight)
+    room = 500 - 2 * 12 - 20                          # the frame keeps 6 points on each side as well
+    assert laid(room - 214) == (1, 400, 200)          # fits
+    assert laid(room - 202) == (1, 400, 200)          # but for the space below it
+    pages, wide, high = laid(room - 170)              # 30 points too tall
+    assert pages == 1 and 166 <= high < 172 and wide == pytest.approx(2 * high, abs=1)
+    assert laid(room - 120) == (2, 400, 200)          # it would have to give up too much
+
+
+def test_a_name_that_begins_with_total_is_not_totalled_twice():
+    """Of a column 'Total Revenue' the exhibits, tiles and cards spoke of the
+    "Monthly total total revenue"."""
+    from fastapi.testclient import TestClient
+    from app.main import app
+    r = np.random.default_rng(3)
+    n = 900
+    df = pd.DataFrame({"Date": pd.Timestamp("2023-01-01") + pd.to_timedelta(np.sort(r.integers(0, 700, n)), "D"),
+                       "Branch": r.choice(list("ABC"), n), "Total": r.gamma(4, 50, n).round(2),
+                       "Total Cost": r.gamma(4, 30, n).round(2), "Average Rating": r.normal(4, .3, n).round(1)})
+    client = TestClient(app)
+    r = client.post("/api/datasets/upload", files={"file": ("t.csv", df.to_csv(index=False).encode(), "text/csv")})
+    at = "/api/charts/" + r.json()["meta"]["dataset_id"]
+    named = [t["title"] for t in client.get(at + "/auto-tiles").json()["tiles"]] + [
+        k["label"] for k in client.post(at + "/kpis", json={"filters": []}).json()["kpis"]]
+    report = _Report(df, "en").text
+    assert not re.search(r"(?i)total total|average average", " | ".join(named) + report)
+    assert {"Total by branch", "Total over time"} <= set(named), named
+    assert re.search(r"Monthly total (shows|rose|fell)", report)
+    hindi = _Report(df, "hi").as_read()
+    assert "मासिक कुल" in hindi and "कुल कुल" not in hindi and "औसत औसत" not in hindi
+
+
+@pytest.mark.parametrize("text,said", [
+    ("Monthly total total revenue", "Monthly total revenue"), ("'South' has the largest total total.", "'South' has the largest total."),
+    ("Average avg. price by region", "Average price by region"), ("Average total cost", "Average total cost"),
+    ("Total average order value", "Total average order value"), ("कुल कुल राजस्व", "कुल राजस्व")])
+def test_said_once(text, said):
+    from app.services.wording import once
+    assert once(text) == said
+
+
+FEMININE = ("बिक्री", "आय", "राशि", "लागत", "मात्रा", "संख्या", "कीमत")
+
+
+def test_hindi_verbs_suit_any_measure_and_sentences_end_as_hindi_does():
+    """"बिक्री 80% बढ़ा" and "… के बीच हैं." headed exhibits; "बेहतर सारांश है
+    है" stood below one."""
+    masculine = r"(बढ़ा|घटा|रहा|हुआ|था)(?=[\s,:;।]|$)"
+    open_name = r"(?:\{what\}|\{measure\}|'\{v\d+\}'|^\{v1\})(?:\{by\})?(?: \{\w+\}%?| \(\{\w+\}\))* "
+    for tpl in i18n.catalog("hi").by_english.values():
+        assert not re.search(open_name + masculine, tpl.target), tpl.target
+    r = np.random.default_rng(6)
+    growing = pd.DataFrame({"Order Date": pd.Timestamp("2023-01-01") + pd.to_timedelta(np.sort(r.triangular(0, 729, 730, 2400)), "D"),
+                            "Region": r.choice(["North", "South"], 2400), "Sales": r.gamma(3, 400, 2400).round(2)})
+    sheet = pd.DataFrame({"Particulars": ["Revenue", "Cost of goods sold", "Gross profit", "Salaries", "Rent", "Net profit"],
+                          "FY24": [24_500_000, 14_210_000, 10_290_000, 4_100_000, 1_200_000, 4_990_000],
+                          "FY23": [20_800_000, 11_440_000, 9_360_000, 3_350_000, 1_200_000, 4_810_000]})
+    for df in (growing, sheet):
+        text = _Report(df, "hi").as_read()
+        assert not re.search("(?:{}) [\\d.,]+% {}".format("|".join(FEMININE), masculine), text)
+        assert not re.search(r"(?<!\S)([ऀ-ॿ]+) \1(?![ऀ-ॿ])", text)
+        assert not re.search(r"[ऀ-ॿ]{2}\.(?=\s)", text), re.search(r".{40}[ऀ-ॿ]{2}\.(?=\s)", text)
+        assert ("मासिक कुल बिक्री में" if df is growing else "के बीच हैं।") in text
+
+
+def test_what_the_scorecard_adds_up_is_added_up_everywhere():
+    """A shop's 'Total' was its revenue in the scorecard, and every exhibit,
+    tile and forecast showed the average invoice. In a table of marks the
+    same name is no money."""
+    from app.api.charts import auto_tiles
+    from app.engines.forecast import monthly_series
+    r = np.random.default_rng(3)
+    n = 1500
+    shop = pd.DataFrame({"Invoice No": [f"I{i}" for i in range(n)], "Date": pd.date_range("2023-01-01", periods=n, freq="12h"),
+                         "Branch": r.choice(list("ABC"), n, p=[.6, .3, .1]), "Total": r.gamma(4, 50, n).round(2)})
+    assert build_scorecard(shop).metrics[0].label == "Revenue"
+    measure, how, monthly = monthly_series(shop)
+    assert (measure, how) == ("Total", "total") and monthly.sum() > shop["Total"].sum() * .8
+    titles = [c.title for c in build_report_charts(shop)]
+    assert titles[:2] == ["Monthly total", "Total by branch"]
+    assert all(t["agg"] == "sum" for t in auto_tiles(shop) if t.get("y") == "Total")
+    marks = pd.DataFrame({"Student": [f"S{i}" for i in range(n)], "Class": r.choice(["8A", "8B", "9A"], n),
+                          "Maths": r.integers(20, 100, n), "Physics": r.integers(20, 100, n), "Total": r.integers(60, 200, n)})
+    assert not any(t.startswith("Total") for t in [c.title for c in build_report_charts(marks)] + [
+        t["title"] for t in auto_tiles(marks)])

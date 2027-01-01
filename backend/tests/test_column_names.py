@@ -247,3 +247,28 @@ def test_a_yes_no_column_has_no_range_in_percent_of_its_values():
     """Quantiles of a yes/no column stored as booleans failed, and with them
     the whole report."""
     assert lookup_benchmark("hr", "Attrition", series=pd.Series([True, False] * 50)) is not None
+
+
+# ── sent or received? ─────────────────────────────────────
+
+def _invoices(**more):
+    r = np.random.default_rng(8)
+    n = 300
+    return pd.DataFrame({"Invoice No": [f"INV-{i}" for i in range(n)], "Invoice Date": pd.date_range("2024-01-01", periods=n),
+                         **{k: r.choice(v, n) for k, v in more.items()}, "Total": r.gamma(4, 500, n).round(2)})
+
+
+@pytest.mark.parametrize("more,label", [
+    (dict(Branch=["A", "B"], Salesperson=["X", "Y"]), "Revenue"), (dict(City=["Pune", "Agra"]), "Revenue"),
+    (dict(Vendor=["V1", "V2"]), "Spend"), (dict(Branch=["A", "B"], Supplier=["V1", "V2"]), "Spend"),
+    (dict(Project=["P1", "P2"]), "Amount"), (dict(Department=["IT", "HR"], City=["Pune", "Agra"]), "Amount")])
+def test_an_invoice_list_says_whose_invoices_they_are(more, label):
+    """A shop's "Invoice No, Branch, Salesperson, Total" was read as spending,
+    so its growth stood in red; where nothing tells, it is an amount."""
+    assert columns.money_column(_invoices(**more)) == ("Total", label)
+
+
+def test_a_cost_beside_the_total_is_not_what_the_total_is():
+    df = _invoices(Branch=["A", "B"]).drop(columns="Invoice No").rename(columns={"Invoice Date": "Date"})
+    assert columns.money_column(df.assign(**{"Total Cost": df["Total"] * .7})) == ("Total", "Revenue")
+    assert columns.money_column(df.assign(**{"Cost Type": "Rent"}).rename(columns={"Total": "Amount"})) == ("Amount", "Spend")

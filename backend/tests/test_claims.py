@@ -119,7 +119,7 @@ def test_the_exploration_page_and_the_report_see_the_same():
     # The page took the first date column, and followed amounts over dates of birth.
     page = run_eda(df).time_series
     assert [t.date_col for t in page] == ["order_date"]
-    assert _run(trend_over_time, df)["findings"][0].startswith("'amount' is rising")
+    assert _run(trend_over_time, df)["findings"][0].startswith("Average 'amount' is rising: ")
     assert page[0].trend == "Upward trend"
     flat = df.assign(amount=_amounts(4)[1].round(2))
     assert "no trend" in _run(trend_over_time, flat)["findings"][0]

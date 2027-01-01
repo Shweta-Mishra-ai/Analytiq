@@ -23,7 +23,7 @@ from typing import Dict, List
 
 import pandas as pd
 from app.services.duplicates import repeated_rows
-from app.services.wording import agree, count
+from app.services.wording import agree, count, once
 
 logger = logging.getLogger(__name__)
 
@@ -333,7 +333,7 @@ def build_insights(df: pd.DataFrame, niche: str) -> list:
                 insights.append(_ins(
                     "MARGIN",
                     "'{}' less '{}' leaves {:.1f}% of revenue".format(rev_col, cost_col, margin),
-                    "Total {} {}, total {} {}.".format(rev_col, fmt(rev), cost_col, fmt(cost)),
+                    once("Total {} {}, total {} {}.".format(rev_col, fmt(rev), cost_col, fmt(cost))),
                     "Break '{}' down by category to see which lines drive it.".format(cost_col),
                     "critical" if margin < 0 else "warning" if margin < 15 else "info"
                 ))

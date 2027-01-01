@@ -5,7 +5,7 @@ model names a tool and columns, the figures and the words come from here.
 import logging
 import pandas as pd
 
-from app.engines.chart_exporter import fmt, is_additive
+from app.engines.chart_exporter import adds_up, fmt
 from dataclasses import dataclass
 from typing import Optional, Any
 from app.engines import chart_engine
@@ -306,7 +306,7 @@ def _figures_for(df, p, x, y):
     else:
         agg = p.get("agg")
         if agg not in _WHAT:
-            agg = ("count" if is_categorical_like(df[y]) else "sum" if is_additive(y) else "mean")
+            agg = ("count" if is_categorical_like(df[y]) else "sum" if adds_up(df, y) else "mean")
         name = f"{_WHAT[agg]} {y}"
         name = name[0].upper() + name[1:]
     res = chart_engine.aggregate(df, x, y, agg)
@@ -357,7 +357,7 @@ def _plot_histogram(df, p):
 def _plot_pie(df, p):
     x, y = p["names_col"], p.get("values_col")
     if y and not is_categorical_like(df[y]) and (
-            not is_additive(y) if p.get("agg") not in _WHAT else p["agg"] not in ("sum", "count")):
+            not adds_up(df, y) if p.get("agg") not in _WHAT else p["agg"] not in ("sum", "count")):
         bar = _plot_bar(df, {**p, "x": x, "y": y})
         bar.text_output = (f"{y} does not add up to a whole that could be shared out, so this is "
                            f"a bar chart. " + (bar.text_output or ""))

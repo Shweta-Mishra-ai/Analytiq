@@ -35,7 +35,7 @@ import numpy as np
 import pandas as pd
 
 from app.engines.domains.base import is_id_column
-from app.services.columns import named, order_column
+from app.services.columns import PLANS, named, order_column
 from app.services.dtypes import is_text_dtype, text_columns
 from app.services.duplicates import MINOR_SHARE, repeated_rows
 from app.services.wording import agree, count
@@ -315,9 +315,11 @@ def _check_shape(df: pd.DataFrame, issues: List[ReadinessIssue]) -> None:
 
     # An all-empty column is already reported by the missing-data check;
     # listing it again as "holds a single value" is the same defect twice.
+    # A target that is the same for all is what the results are measured
+    # against, not a column that "cannot explain any difference".
     constant = [str(c) for c in df.columns
                 if len(df) > 1 and df[c].nunique(dropna=True) <= 1
-                and not df[c].isna().all()]
+                and not df[c].isna().all() and not named(c, *PLANS)]
     if constant:
         issues.append(ReadinessIssue(
             column=", ".join(constant[:6]),

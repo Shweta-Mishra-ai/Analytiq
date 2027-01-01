@@ -370,6 +370,12 @@ def is_done(text: str) -> bool:
     return acc == ""
 
 
+def full_stop() -> str:
+    """What ends a sentence in the report's language: "." or "।"."""
+    lang = _LANG.get()
+    return "." if lang == DEFAULT else catalog(lang).exact.get(".", ".")
+
+
 def _tr(text: str, values: dict, cat: "_Catalog") -> str:
     if values:
         tpl = cat.by_english.get(_norm(text))
@@ -512,7 +518,7 @@ _KEPT_WORDS = {"SQL", "Analytiq", "Unknown", "Gini", "Kruskal", "Wallis", "Mann"
                "Whitney", "Spearman", "Pearson", "Iglewicz", "Hoaglin", "COGS",
                "RFM", "IQR", "ROC", "AUC", "MAE", "RMSE", "XGBoost", "True", "False",
                # Names of sources, kept as they publish themselves.
-               "SHRM", "Baymard", "BLS", "NRF"}
+               "SHRM", "Baymard", "BLS", "NRF", "ATM"}
 
 
 def _check_value(out: str, source: str) -> None:

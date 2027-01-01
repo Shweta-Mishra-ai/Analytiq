@@ -37,6 +37,7 @@ from reportlab.platypus import (
     Paragraph, Spacer, Table, TableStyle,
     Image, HRFlowable, PageBreak, KeepTogether, CondPageBreak,
 )
+from reportlab.pdfbase.pdfmetrics import stringWidth
 from reportlab.pdfgen import canvas as CV
 from app.engines.report_blueprints import blueprint_for
 from app.services.blanks import missing_pct
@@ -74,6 +75,7 @@ def _styles(T: dict) -> dict:
     def ps(name, **kw):
         return ParagraphStyle(name, **kw)
 
+    bullet = stringWidth("\u2022 ", FONT_REG, 9)        # the lines below start under the first
     return {
         "h1":    ps("h1",   fontName=FONT_BOLD, fontSize=17,
                     textColor=_c(T["primary"]),    spaceAfter=4),
@@ -97,7 +99,7 @@ def _styles(T: dict) -> dict:
                     textColor=_c(T["text_muted"]), leading=11,  spaceAfter=2),
         "bl":    ps("bl",   fontName=FONT_REG,      fontSize=9,
                     textColor=_c(T["text"]),       leading=13,  spaceAfter=3,
-                    leftIndent=10, firstLineIndent=-10),
+                    leftIndent=bullet, firstLineIndent=-bullet),
         "toc":   ps("toc",  fontName=FONT_REG,      fontSize=10,
                     textColor=_c(T["text"]),       leading=16,  spaceAfter=3),
         "wh":    ps("wh",   fontName=FONT_REG,      fontSize=9,
@@ -641,7 +643,33 @@ def _together(flowables: list) -> KeepTogether:
     flat: list = []
     for f in flowables:
         flat += _together(f._content)._content if isinstance(f, KeepTogether) else [f]
-    return KeepTogether(flat)
+    return (_Exhibit if any(isinstance(f, _Exhibit) for f in flowables) else KeepTogether)(flat)
+
+
+class _Exhibit(KeepTogether):
+    """An exhibit whose picture gives up to a fifth of its size rather than
+    leave the rest of a page empty: a few millimetres too many took it to the
+    next one."""
+
+    GIVES = 0.2
+
+    def wrap(self, aW, aH):
+        picture = next((f for f in self._content if isinstance(f, Image)), None)
+        if picture is not None:              # a report is laid out twice
+            self._full = getattr(self, "_full", (picture.drawWidth, picture.drawHeight))
+            picture.drawWidth, picture.drawHeight = self._full
+        self._picture = picture
+        return super().wrap(aW, aH)
+
+    def split(self, aW, aH):
+        self.wrap(aW, aH)
+        below = self._content[-1].height if isinstance(self._content[-1], Spacer) else 0
+        over = self._H - below - aH + 1      # the space below it is for what follows
+        if self._picture is None or self._H <= aH or over > self.GIVES * self._full[1]:
+            return super().split(aW, aH)
+        scale = 1 - max(over, 0) / self._full[1]
+        self._picture.drawWidth, self._picture.drawHeight = (x * scale for x in self._full)
+        return self._content[:-1] if below else self._content[:]
 
 
 def _bind_headings(story: list) -> list:
@@ -765,6 +793,7 @@ def _exec_summary(story, s, T, summary, findings, risks, opps, CW, scorecard=Non
         story.append(Spacer(1, 4*mm))
     elif summary:
         _narrative_box(story, s, T, summary)
+        findings = [f for f in findings or [] if str(f) not in str(summary)]
     if getattr(scorecard, "metrics", None):
         _scorecard_table(story, s, T, scorecard, CW)
     if findings:
@@ -835,7 +864,8 @@ def _scorecard_table(story, s, T, sc, CW):
 #  TOP INSIGHTS
 # ══════════════════════════════════════════════════════════
 
-def _top_insights(story, s, T, insights, CW, domain: str = "general", key_messages: bool = False):
+def _top_insights(story, s, T, insights, CW, domain: str = "general", key_messages: bool = False,
+                  groups_differ: bool = False):
     """Findings under the headings the domain's reader expects.
 
     A flat "Top Insights" list is a tool's default output. A finance
@@ -858,7 +888,15 @@ def _top_insights(story, s, T, insights, CW, domain: str = "general", key_messag
              "What the data shows, why it matters, and what to check next")
         # Under a key message that a region loses money it said that nothing
         # had met the threshold.
+        # `groups_differ`: under "nothing stands out" stood, two pages on, that
+        # one branch sells 2.8 times as much as another, "larger than chance".
         story.append(Paragraph(
+            ("Beyond the key messages of the executive summary, only the differences between "
+             "groups stand out by more than chance. They are listed under Business Intelligence. "
+             if key_messages else
+             "Only the differences between groups stand out by more than chance. They are listed "
+             "under Business Intelligence. ") + "The trends and the links between measures were "
+            "tested as well." if groups_differ else
             ("Beyond the key messages of the executive summary, nothing here stands out "
              "by more than chance. " if key_messages else
              "Nothing in this dataset stands out by more than chance. ") +
@@ -1643,7 +1681,7 @@ def _charts_section(story, s, T, chart_data, CW, source: str = ""):
         if source:
             block.append(Paragraph(_clean(source), s["source"]))
         block.append(Spacer(1, 5 * mm))
-        story.append(KeepTogether(block))
+        story.append(_Exhibit(block))
 
 
 # ══════════════════════════════════════════════════════════
@@ -2027,7 +2065,9 @@ def build_pdf(
     # step-by-step preparation and its SQL are reference material and sit at
     # the back (they pushed the findings to page 6 of a ten-page report).
     _top_insights(story, s, T, top_insights, CW, domain=domain,
-                  key_messages=bool(getattr(scorecard, "messages", None)))
+                  key_messages=bool(getattr(scorecard, "messages", None)),
+                  groups_differ=not lines and any(
+                      c.matters for c in getattr(bi_report, "cohorts", None) or []))
     if attrition:
         _attrition_page(story, s, T, attrition, CW)
     _charts_section(story, s, T, chart_data, CW, source=_source_line(df, config))

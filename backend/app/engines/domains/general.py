@@ -11,7 +11,7 @@ import pandas as pd
 
 from app.engines.domains.base import build_insight, from_one_to_the_next
 from app.engines.domains.general_depth import run_general_depth
-from app.engines.chart_exporter import fmt_pair, is_additive
+from app.engines.chart_exporter import adds_up, fmt_pair, is_additive
 from app.engines.outliers import is_discrete
 from app.services.columns import PLANS, money_column, named, row_word, summary_of, words
 from app.services.stat_guards import p_eq
@@ -169,7 +169,7 @@ def _insights_general(df: pd.DataFrame, stats: Dict, corrs: List, compared=()) -
     # differ by region". The exhibits show what each adds up to.
     segs, mixed = _segment_differences(
         df.drop(columns=list(outcomes)),
-        [c for c in num_cols if totals is None or not is_additive(c)], compared)
+        [c for c in num_cols if totals is None or not adds_up(df, c)], compared)
     if mixed:
         mixed = {**mixed, "lo_txt": _num(mixed["lo"]), "hi_txt": _num(mixed["hi"])}
         insights.append(build_insight(
@@ -319,7 +319,7 @@ def _is_product_mix(cat: str, num: str) -> bool:
     differ with what they are, rather than units that perform (regions,
     teams). A rating or a return rate of a product is its performance."""
     return named(cat, "product", "category", "subcategory", "sku", "item", "brand", "line") and (
-        is_additive(num) or named(num, "price", "mrp", "value", "size", "weight"))
+        is_additive(num) or named(num, "price", "mrp", "value", "size", "weight", "total", "bill"))
 
 
 # Words that say what a column belongs to, not what it measures.

@@ -22,7 +22,7 @@ from app.engines.domains.base import build_insight, is_id_column, measure_column
 from app.engines.domains.plans import _TEAMS, _WHO, OFF, WORTH, Plan, _comes_in, _figures, grouping
 from app.services.columns import PLANS, RATES, money_column, named, summary_of, words
 from app.services.stat_guards import p_eq
-from app.services.wording import count
+from app.services.wording import count, once
 
 logger = logging.getLogger(__name__)
 
@@ -404,7 +404,7 @@ def _by_line(df, x: Change, lines: str, ways: Dict, out: Dict) -> None:
 # ── who brings how much ───────────────────────────────────
 
 def _leader(df: pd.DataFrame, labels: List[str], out: Dict) -> None:
-    from app.engines.chart_exporter import _groupings, _label, _mid, is_additive
+    from app.engines.chart_exporter import _groupings, _label, _mid, is_additive      # its first choice is the money
     measure = money_column(df)[0]
     measure = measure if measure is not None else next(
         (c for c in measure_columns(df) if is_additive(c) and not named(c, *_NO_SUM)), None)
@@ -417,8 +417,8 @@ def _leader(df: pd.DataFrame, labels: List[str], out: Dict) -> None:
     share = g / g.sum() * 100
     lead, total = _figures(float(g.iloc[0]), float(g.sum()))
     out["insights"].append(build_insight(
-        title="'{}' has the largest total {}: {}, {:.0f}% of {}".format(
-            g.index[0], _mid(_label(measure)), lead, share.iloc[0], total),
+        title=once("'{}' has the largest total {}: {}, {:.0f}% of {}".format(
+            g.index[0], _mid(_label(measure)), lead, share.iloc[0], total)),
         problem="'{}' comes to {} in all: {}{}.".format(
             measure, total, ", ".join("'{}' {:.0f}%".format(k, v) for k, v in share.head(5).items()),
             " and {} more".format(len(share) - 5) if len(share) > 5 else ""),

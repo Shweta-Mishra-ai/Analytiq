@@ -115,7 +115,9 @@ def test_the_catalog_is_consistent():
     allowed = {"SQL", "Analytiq", "Unknown", "revenue", "cost", "profit", "budget",
                "actual", "period", "category",
                # sources, named as they publish themselves
-               "SHRM", "Baymard", "BLS", "NRF"}
+               "SHRM", "Baymard", "BLS", "NRF",
+               # written so in India too
+               "ATM"}
     for en, hi in cat.exact.items():
         words = set(re.findall(r"[A-Za-z]{2,}", hi)) - allowed
         assert not words, (en, hi)

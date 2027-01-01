@@ -465,7 +465,7 @@ def generate_story(df: pd.DataFrame) -> StoryReport:
     raw["opportunities"] = totals["opportunities"] + list(raw.get("opportunities", []))
     raw["compared"] = set(raw.get("compared", ())) | planned.get("compared", set()) | totals["compared"]
     # A sheet with a row a month is about where its figures went.
-    moved = over_time_insights(df, raw["compared"])
+    moved = over_time_insights(df, raw["compared"], raw["findings"])
     for key in ("insights", "findings", "risks", "opportunities"):
         raw[key] = list(raw.get(key, [])) + moved[key]
     raw["compared"] |= moved["compared"]

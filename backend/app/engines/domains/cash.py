@@ -199,9 +199,28 @@ _LETTERS = r"(?:[^\W_]|[\u0900-\u0D7F])+"
 _NAME = re.compile(_LETTERS + r"(?:[.&']" + _LETTERS + r")*")
 
 
+# Cash from a machine, as Indian banks write it. "ATW-512967XXXXXX1234-
+# S1ANMU12-MUMBAI" (HDFC) was money paid to somebody called Mumbai.
+ATM = "ATM"
+_ATM = re.compile(r"^\W*(?:to\s+)?(?:(?:atw|nwd|eaw)\b|atm[-/ :]+[\dx*])"
+                  r"|\b(?:atm|nfs)\W*(?:wdl|wdr|wd|w/d|cash|withdrawal)\b", re.IGNORECASE)
+_FEE = re.compile(r"\b(?:charges?|chgs?|fees?|gst)\b", re.IGNORECASE)
+
+
+def as_printed(came: float, went: float) -> Tuple[float, float, float]:
+    """(came in, went out, left), and the third is what the first two leave
+    as they are printed: 679,144 less 447,074 was given as 232,071."""
+    came, went = float(came), float(went)
+    if max(came, went) >= 100:               # a smaller figure is printed with its decimals
+        came, went = float(round(came)), float(round(went))
+    return came, went, came - went
+
+
 def _who(text) -> str:
     """"UPI-SWIGGY-swiggy@icici-412345678901-ORDER" → "SWIGGY": the first
     part that is neither a way of paying nor a reference."""
+    if _ATM.search(str(text)) and not _FEE.search(str(text)):
+        return ATM
     for part in re.split(r"[-/|:*;,\\]+|\s{2,}", str(text)):
         if "@" in part:
             continue
@@ -281,8 +300,8 @@ def cash_insights(df: pd.DataFrame) -> Dict:
 def _what_was_left(df, st: Statement, out: Dict) -> None:
     from app.engines.chart_exporter import fmt_scaled
     from app.services.columns import period_name
-    came, went = float(st.came.sum()), float(st.went.sum())
-    left, days = came - went, df[st.date].dropna()
+    came, went, left = as_printed(st.came.sum(), st.went.sum())
+    days = df[st.date].dropna()
     months = by_month(df, st)
     short = months[months[WENT] > months[CAME]]
     names = [period_name(m) for m in short.index]
@@ -371,7 +390,9 @@ def _where_it_went(df, st: Statement, out: Dict) -> None:
         title="'{}' took {:.0f}% of what went out".format(top, share.iloc[0]),
         problem="Most went to {}.".format(listed),
         cause="Names are taken from '{}'; payments written in different words are counted "
-              "apart.".format(_told(df, st.columns)),
+              "apart.".format(_told(df, st.columns)) + (
+                  " 'ATM' is cash taken out: the statement cannot show what it was spent on."
+                  if ATM in table.index[:3] else ""),
         evidence="{} to {} in all.".format(count(int(table["times"].sum()), "payment"),
                                            count(len(table), "name")),
         action="1. Check that each of the largest is still needed  2. Ask for a better price where the "

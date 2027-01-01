@@ -290,10 +290,13 @@ def auto_clean(df: pd.DataFrame) -> tuple[pd.DataFrame, CleaningReport]:
     return df, report
 
 
-def _is_amount(col) -> bool:
-    """A column whose values are added up: money, quantities, hours."""
+def is_amount(col) -> bool:
+    """A column whose values are added up: money, quantities, hours. So are
+    "Total", "Invoice Value" and "Charges": the median in their blanks made
+    up a tenth of a shop's revenue."""
     from app.engines.chart_exporter import is_additive
-    return is_additive(col)
+    from app.services.columns import is_rate, named, what_a_sale_comes_to
+    return is_additive(col) or what_a_sale_comes_to(col) or named(col, "charge") and not is_rate(col)
 
 
 def _merge_case_variants(df: pd.DataFrame, col: str, report: CleaningReport) -> None:
@@ -413,7 +416,7 @@ def _clean_column(df: pd.DataFrame, col: str, report: CleaningReport, none=froze
             return
 
         amount = (pd.api.types.is_numeric_dtype(s) and not pd.api.types.is_bool_dtype(s)
-                  and _is_amount(col))
+                  and is_amount(col))
         if missing_pct > 60 and not amount:
             # Too many missing — drop the column. Not an amount: a refund on
             # one sale in five is money, and its total went with it.

@@ -33,6 +33,7 @@ def generate_insights(df: pd.DataFrame) -> List[Dict]:
     from app.engines.domains.over_time import _better
     from app.services.columns import event_date
     from app.services.stat_guards import HEADLINE_P
+    from app.services.wording import once
     df = labels_as_text(df)
     num_cols  = measure_columns(df)
     # Groups with something to compare: a share "across 1,200 narrations" is none.
@@ -91,8 +92,8 @@ def generate_insights(df: pd.DataFrame) -> List[Dict]:
             better = _better(col, s)
             good = None if not better else (change > 0) == (better > 0)
             insights.append({
-                "title": f"'{col}' is {direction} in the later half of the period",
-                "body":  (f"Average {change:+.1f}% in the second half of the "
+                "title": f"Average '{col}' is {direction} in the later half of the period",
+                "body":  (f"{change:+.1f}% in the second half of the "
                           f"'{time_col}' range versus the first."),
                 "type":  "info" if good is None else "positive" if good else "negative",
                 "icon":  "📈" if change > 0 else "📉"
@@ -101,8 +102,8 @@ def generate_insights(df: pd.DataFrame) -> List[Dict]:
     # ── 3. Top category ───────────────────────────────────
     # Totals only of a measure that adds up: the total of a price or an age
     # is no figure anyone can use. Any other is compared by its typical value.
-    from app.engines.chart_exporter import is_additive
-    summed = next((c for c in num_cols if is_additive(c)), None)
+    from app.engines.chart_exporter import adds_up
+    summed = next((c for c in num_cols if adds_up(df, c)), None)
     if cat_cols and num_cols and not summed:
         from app.engines.eda_engine import compare_groups
         for g in compare_groups(df, num_cols[:1], cat_cols[:1])[0]:
@@ -128,7 +129,7 @@ def generate_insights(df: pd.DataFrame) -> List[Dict]:
                 pct     = grp.max() / total * 100
                 if _totals_differ(df, cat_cols[0], summed):
                     insights.append({
-                        "title": f"'{top}' has the largest total {summed}",
+                        "title": once(f"'{top}' has the largest total {summed}"),
                         "body":  (f"{pct:.1f}% of the total across {len(grp)} "
                                   f"'{cat_cols[0]}' values."),
                         "type":  "info",

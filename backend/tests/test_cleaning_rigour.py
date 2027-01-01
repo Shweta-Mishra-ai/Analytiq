@@ -298,3 +298,22 @@ def test_upload_warns_when_a_label_is_written_several_ways():
     assert any("'Region' has labels written in more than one way" in w for w in warnings), warnings
     clean = pd.DataFrame({"Region": ["South"] * 40 + ["North"] * 40, "v": range(80)})
     assert not any("more than one way" in w for w in validate_dataframe(clean).warnings)
+
+
+@pytest.mark.parametrize("name", ["Amount", "Total", "Grand Total", "Invoice Value", "order_value", "TotalCharges",
+                                  "total_bill", "Net Value", "Charges", "Bill Amount", "Payment"])
+def test_an_amount_is_never_made_up_whatever_it_is_called(name):
+    """Only names with a word like "amount" or "revenue" in them were left
+    blank: the median in the blanks of a 'Total' added a tenth to the sales."""
+    from app.engines.data_profiler import profile_dataset
+    r = np.random.default_rng(1)
+    df = pd.DataFrame({"Invoice No": [f"I{i}" for i in range(400)], "City": r.choice(list("AB"), 400),
+                       "Delivery Days": r.integers(1, 9, 400).astype(float), name: r.gamma(3, 100, 400).round(2)})
+    blank = r.choice(400, 40, False)
+    df.loc[blank, name] = np.nan
+    df.loc[r.choice(400, 30, False), "Delivery Days"] = np.nan
+    cleaned, report = auto_clean(df.copy())
+    assert cleaned[name].isna().sum() == 40 and cleaned[name].sum() == pytest.approx(df[name].sum())
+    assert list(report.imputed_columns) == ["Delivery Days"]
+    advice = [x for x in profile_dataset(df).recommendations if "median" in x and "filling" in x]
+    assert not any("'{}'".format(name) in x for x in advice), advice

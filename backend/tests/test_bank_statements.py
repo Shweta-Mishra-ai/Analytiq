@@ -8,6 +8,7 @@ auto-clean deleted its deposits as "too sparse", and its report ended with
 from __future__ import annotations
 
 import io
+import re
 
 import numpy as np
 import pandas as pd
@@ -212,3 +213,62 @@ def test_the_dashboard_shows_money_in_and_out(client):
     for t in tiles:
         body = {k: t[k] for k in ("type", "x", "y", "agg", "title", "apart") if t.get(k) is not None}
         assert client.post(f"/api/charts/{ds}/build", json={**body, "filters": []}).status_code == 200
+
+
+# ── read as an accountant reads it ────────────────────────
+
+def _passbook(n=300):
+    """A year of an HDFC account, with paise."""
+    r = np.random.default_rng(4)
+    day = np.sort(r.choice(pd.date_range("2024-04-01", "2025-03-31").values, n))
+    out = np.where(r.random(n) < .85, r.lognormal(6.6, 1, n), 0).round(2)
+    came = np.where(out == 0, r.lognormal(9.6, .5, n), 0).round(2)
+    who = r.choice(["UPI-SWIGGY-swiggy@icici-4412", "ATW-512967XXXXXX1234-S1ANMU12-MUMBAI", "POS 512967XXXXXX AMAZON",
+                    "NWD-512967XXXXXX1234-00551-PUNE", "ACH D- LIC OF INDIA-77120"], n)
+    return pd.DataFrame({"Date": pd.DatetimeIndex(day).strftime("%d/%m/%y"),
+                         "Narration": np.where(out > 0, who, "NEFT CR-CITI0000-ACME PVT LTD-SALARY"),
+                         "Withdrawal Amt.": np.where(out > 0, out, np.nan), "Deposit Amt.": np.where(came > 0, came, np.nan),
+                         "Closing Balance": (120_000 + np.cumsum(came - out)).round(2)})
+
+
+def test_what_is_left_is_what_the_printed_figures_leave():
+    """679,144 less 447,074 was given as 232,071."""
+    off = 0
+    for seed in range(12):
+        df = _passbook().sample(frac=.9, random_state=seed).sort_index()
+        df["Date"] = pd.to_datetime(df["Date"], dayfirst=True, format="%d/%m/%y")
+        said = next(f for f in generate_story(df).key_findings if " was left over." in f)
+        came, went, left = (int(x.replace(",", "")) for x in
+                            re.match(r"([\d,]+) came in and ([\d,]+) went out .*: ([\d,]+) was left over", said).groups())
+        assert came - went == left, said
+        off += round(df["Deposit Amt."].sum() - df["Withdrawal Amt."].sum()) != left
+        for of in ("value", "prior"):
+            money_in, money_out, rest = (getattr(m, of) for m in build_scorecard(apart(df)[0]).metrics)
+            assert money_in - money_out == rest and rest == int(rest)
+    assert off                                         # the sums with paise say otherwise
+
+
+def test_a_statement_in_lakhs_keeps_its_decimals():
+    from app.engines.domains.cash import as_printed
+    assert as_printed(12.5, 10.2) == (12.5, 10.2, pytest.approx(2.3))
+    assert as_printed(679_144.4, 447_073.6) == (679_144, 447_074, 232_070)
+
+
+@pytest.mark.parametrize("text,who", [
+    ("ATW-512967XXXXXX1234-S1ANMU12-MUMBAI", "ATM"), ("NWD-512967XXXXXX1234-00551-PUNE", "ATM"),
+    ("TO ATM WDL-ATM CASH 2211 DELHI", "ATM"), ("NFS/CASH WDL/02-04-24/4471", "ATM"), ("ATM-512967XX-AGRA", "ATM"),
+    ("ATM WDL CHARGES", "CHARGES"), ("UPI-SWIGGY-swiggy@icici-4412", "SWIGGY"), ("UPI-ATMA RAM-atma@oksbi", "ATMA RAM"),
+    ("POS 512967XXXXXX AMAZON", "AMAZON")])
+def test_cash_from_a_machine_is_paid_to_nobody(text, who):
+    """"'MUMBAI' took 18% of what went out" was the cash drawn there."""
+    assert _who(text) == who
+
+
+def test_a_balance_has_no_entry_errors():
+    from app.engines.data_profiler import profile_dataset
+    df = _passbook()
+    df["Date"] = pd.to_datetime(df["Date"], dayfirst=True, format="%d/%m/%y")
+    df["Closing Balance"] += np.where(np.arange(len(df)) > 260, 900_000, 0)      # a loan came in
+    df.loc[261, "Deposit Amt."] = df.loc[261, ["Deposit Amt."]].fillna(0).iloc[0] + 900_000
+    df.loc[261, "Withdrawal Amt."] = np.nan
+    assert "Closing Balance" not in " ".join(profile_dataset(df).recommendations)

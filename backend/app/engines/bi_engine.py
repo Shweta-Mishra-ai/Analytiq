@@ -619,11 +619,11 @@ _COUNTED = {"complaint", "defect", "error", "return", "refund", "ticket", "call"
             "deal", "absence", "incident", "accident", "cancellation", "signup", "count"}
 
 
-def _adds_up(col: str) -> bool:
+def _adds_up(df: pd.DataFrame, col: str) -> bool:
     """Whether a total of this measure means something: revenue and
     complaints do, a price, an age and an average do not."""
-    from app.engines.chart_exporter import _words, is_additive, is_rate
-    return is_additive(col) or (not is_rate(col)
+    from app.engines.chart_exporter import _words, adds_up, is_rate
+    return adds_up(df, col) or (not is_rate(col)
                                 and any(w.rstrip("s") in _COUNTED for w in _words(col)))
 
 
@@ -928,7 +928,7 @@ def run_bi(df: pd.DataFrame) -> BIReport:
     #    never negative, and need enough groups for "the top 20%" to be one
     #    or more of them.
     group = best_grouping(at_least=5)
-    addable = [c for c in measures if _adds_up(c) and not (df[c] < 0).any()]
+    addable = [c for c in measures if _adds_up(df, c) and not (df[c] < 0).any()]
     for col in addable[:2] if group else []:
         try:
             report.pareto.append(analyze_pareto(df, group, col, "sum"))
